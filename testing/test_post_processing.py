@@ -7101,6 +7101,398 @@ class TestUrls2AuditFixes(unittest.TestCase):
         self.assertFalse(traj.deltas[4].action.metadata.get("corrupted", False))
         self.assertFalse(traj.deltas[5].action.metadata.get("corrupted", False))
 
+    def test_ante1_round1_buffoon_pack_start_bootstrap_and_transitions(self) -> None:
+        from classifiers.inference import HudRecognitionOutput
+
+        d = {
+            "key": {
+                "Select Card": 0,
+                "Next Round": 1,
+                "Select Blind": 2,
+                "Play Hand": 3,
+            },
+            "frames": {
+                "100": {"action": 0, "box": [845, 575, 935, 625]},  # Choose 1 of 2 Jokers
+                "200": {"action": 1, "box": [330, 390, 420, 450]},  # Next Round in Shop
+                "260": {"action": 2, "box": [480, 310, 580, 370]},  # Select Big Blind
+                "320": {"action": 3, "box": [705, 907, 912, 1032]},  # Play Hand in Big Blind
+            },
+        }
+        img0 = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        dummy = {f: img0 for f in (98, 198, 258, 320)}
+
+        def fake_shops(frames, mode="shop", **kwargs):
+            outs = []
+            for _, f, ts in frames:
+                out = ShopRecognitionOutput(frame_index=f, timestamp_seconds=ts, mode=mode)
+                if f == 98:
+                    out.pack_items = [
+                        _make_shop_item("j_joker", "Joker", [820, 370, 960, 560]),
+                        _make_shop_item("j_lusty_joker", "Joker", [1020, 370, 1160, 560]),
+                    ]
+                elif f >= 198:
+                    out.joker_bar = [_make_shop_item("j_joker", "Joker", [360, 40, 490, 210])]
+                    if f == 198:
+                        out.boosters = [_make_shop_item("p_arcana_normal_1", "Booster", [900, 740, 1040, 920])]
+                outs.append(out)
+            return outs
+
+        def fake_hands(frames, **kwargs):
+            return [
+                HandRecognitionOutput(
+                    frame_index=f,
+                    timestamp_seconds=ts,
+                    cards=[_make_card_res("Ace", "Spades", selected=True)] if f == 320 else [],
+                )
+                for _, f, ts in frames
+            ]
+
+        def fake_hud(frames, fields_by_frame=None, **kwargs):
+            outs = []
+            for _, f, ts in frames:
+                flds = list((fields_by_frame or {}).get(f, ()))
+                vals = {k: None for k in flds}
+                if f == 98:
+                    vals.update({"hud_ante": 1, "hud_round": 1, "hud_money": 5})
+                elif f in (198, 258):
+                    vals.update({"hud_ante": 1, "hud_round": 1, "hud_money": 5})
+                elif f == 320:
+                    vals.update(
+                        {
+                            "hud_ante": 1,
+                            "hud_round": 2,
+                            "hud_money": 5,
+                            "hud_hands": 4,
+                            "hud_discards": 3,
+                            "hud_blind_target": 450,
+                        }
+                    )
+                outs.append(HudRecognitionOutput(frame_index=f, timestamp_seconds=ts, values=vals))
+            return outs
+
+        with (
+            patch("classifiers.inference.batch_recognize_shops", side_effect=fake_shops),
+            patch("classifiers.inference.batch_recognize_hands", side_effect=fake_hands),
+            patch("classifiers.inference.batch_recognize_hud", side_effect=fake_hud),
+        ):
+            st, traj, plan = pp._build_run_trajectory_with_plan(
+                d,
+                deck=bm.Deck.RED_DECK,
+                stake=bm.Stake.GOLD,
+                seed="BUFFOON1",
+                preloaded_frames=dummy,
+                fps=60.0,
+                expressive=True,
+                rescan_shop_transitions=False,
+            )
+
+        diag = plan["diagnostics"]
+        self.assertIsNotNone(diag["early_ante1_start"])
+        self.assertEqual(diag["early_ante1_start"]["start_location"], "pack")
+        self.assertEqual(len(traj.get_state(0).full_deck), 52)
+        self.assertEqual([j.name for j in st.inventory.jokers], [bm.JokerName.JOKER])
+        self.assertEqual(st.ante, 1)
+        self.assertEqual(st.round, 2)
+        self.assertEqual(st.current_blind, bm.BlindName.BIG)
+        self.assertEqual(st.target_chips, 450)
+        self.assertEqual(diag["location_mismatches"], [])
+        self.assertEqual(diag["unexpected_shop_transitions"], [])
+        self.assertEqual(diag["corrupted_actions"], [])
+
+    def test_ante1_round1_shop_cashout_and_big_select_starts_and_midrun_guard(self) -> None:
+        from classifiers.inference import HudRecognitionOutput
+
+        img0 = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        def _run_case(d, hud_map, shop_map=None):
+            needed = sorted({int(k) for k in d["frames"]} | set(hud_map.keys()))
+            dummy = {f: img0 for f in needed}
+
+            def fake_shops(frames, mode="shop", **kwargs):
+                return [
+                    (shop_map or {}).get(f)
+                    or ShopRecognitionOutput(frame_index=f, timestamp_seconds=ts, mode=mode)
+                    for _, f, ts in frames
+                ]
+
+            def fake_hands(frames, **kwargs):
+                return [HandRecognitionOutput(frame_index=f, timestamp_seconds=ts, cards=[]) for _, f, ts in frames]
+
+            def fake_hud(frames, fields_by_frame=None, **kwargs):
+                outs = []
+                for _, f, ts in frames:
+                    flds = list((fields_by_frame or {}).get(f, ()))
+                    vals = {k: None for k in flds}
+                    vals.update(hud_map.get(f, {}))
+                    outs.append(HudRecognitionOutput(frame_index=f, timestamp_seconds=ts, values=vals))
+                return outs
+
+            with (
+                patch("classifiers.inference.batch_recognize_shops", side_effect=fake_shops),
+                patch("classifiers.inference.batch_recognize_hands", side_effect=fake_hands),
+                patch("classifiers.inference.batch_recognize_hud", side_effect=fake_hud),
+            ):
+                return pp._build_run_trajectory_with_plan(
+                    d,
+                    deck=bm.Deck.RED_DECK,
+                    stake=bm.Stake.WHITE,
+                    seed="EARLYCASE",
+                    preloaded_frames=dummy,
+                    fps=60.0,
+                    expressive=True,
+                    rescan_shop_transitions=False,
+                )
+
+        # 1. Ante 1 Round 1 Shop start
+        d_shop = {
+            "key": {"Next Round": 0, "Select Blind": 1},
+            "frames": {
+                "100": {"action": 0, "box": [330, 390, 420, 450]},
+                "180": {"action": 1, "box": [480, 310, 580, 370]},
+            },
+        }
+        st_s, _, plan_s = _run_case(
+            d_shop,
+            {
+                98: {"hud_ante": 1, "hud_round": 1, "hud_money": 9},
+                178: {"hud_ante": 1, "hud_round": 1, "hud_money": 9},
+            },
+            shop_map={
+                98: ShopRecognitionOutput(
+                    frame_index=98,
+                    timestamp_seconds=98 / 60.0,
+                    mode="shop",
+                    boosters=[_make_shop_item("p_buffoon_normal_1", "Booster", [900, 740, 1040, 920])],
+                )
+            },
+        )
+        self.assertEqual(plan_s["diagnostics"]["early_ante1_start"]["start_location"], "shop")
+        self.assertEqual(st_s.current_blind, bm.BlindName.BIG)
+        self.assertEqual(st_s.target_chips, 450)
+        self.assertEqual(plan_s["diagnostics"]["location_mismatches"], [])
+        self.assertEqual(plan_s["diagnostics"]["unexpected_shop_transitions"], [])
+
+        # 2. Ante 1 Round 1 Cash Out start
+        d_co = {
+            "key": {"Cash Out": 0, "Next Round": 1},
+            "frames": {
+                "100": {"action": 0, "box": [400, 300, 600, 370]},
+                "180": {"action": 1, "box": [330, 390, 420, 450]},
+            },
+        }
+        st_co, _, plan_co = _run_case(
+            d_co,
+            {
+                98: {"hud_ante": 1, "hud_round": 1, "hud_money": 4},
+                178: {"hud_ante": 1, "hud_round": 1, "hud_money": 11},
+            },
+        )
+        self.assertEqual(plan_co["diagnostics"]["early_ante1_start"]["start_location"], bm.Location.CASH_OUT.value)
+        self.assertEqual(plan_co["diagnostics"]["cashout_without_round_won"], [])
+        self.assertEqual(plan_co["diagnostics"]["location_mismatches"], [])
+        self.assertEqual(st_co.current_blind, bm.BlindName.BIG)
+
+        # 3. Ante 1 Round 1 Big Blind Select start
+        d_sel = {
+            "key": {"Select Blind": 0},
+            "frames": {"100": {"action": 0, "box": [480, 310, 580, 370]}},
+        }
+        st_sel, _, plan_sel = _run_case(
+            d_sel, {98: {"hud_ante": 1, "hud_round": 1, "hud_money": 8}}
+        )
+        self.assertEqual(plan_sel["diagnostics"]["early_ante1_start"]["start_location"], "select")
+        self.assertEqual(st_sel.current_blind, bm.BlindName.BIG)
+        self.assertEqual(st_sel.target_chips, 450)
+
+        # 4. Negative guard: mid-run start (Ante 3, Round 7) must NOT bootstrap and MUST flag location_mismatch
+        _, _, plan_mid = _run_case(
+            d_shop, {98: {"hud_ante": 3, "hud_round": 7, "hud_money": 25}}
+        )
+        self.assertIsNone(plan_mid["diagnostics"]["early_ante1_start"])
+        self.assertTrue(plan_mid["diagnostics"]["location_mismatches"])
+
+        # 5. Normal fresh-run start (Select Small Blind with Ante 1, Round 0) must NOT bootstrap
+        st_fresh, _, plan_fresh = _run_case(
+            d_sel, {98: {"hud_ante": 1, "hud_round": 0, "hud_money": 4}}
+        )
+        self.assertIsNone(plan_fresh["diagnostics"]["early_ante1_start"])
+        self.assertEqual(st_fresh.current_blind, bm.BlindName.SMALL)
+        self.assertEqual(st_fresh.target_chips, 300)
+
+    def test_overslot_one_frame_phantom_joker_ignored_when_slots_full(self) -> None:
+        st = gs.GameState(deck=bm.Deck.RED_DECK, stake=bm.Stake.GOLD, seed="OVERSLOT1")
+        for jn in (
+            bm.JokerName.DNA,
+            bm.JokerName.PHOTOGRAPH,
+            bm.JokerName.BRAINSTORM,
+            bm.JokerName.HANGING_CHAD,
+            bm.JokerName.GOLDEN_JOKER,
+        ):
+            st.inventory.jokers.append(bm.Joker(name=jn))
+        st.ensure_joker_ids()
+
+        # Frame shows 5 real jokers + 1 blurry non-Negative phantom 6th joker that vanishes on next frame
+        raw_bar = [
+            _make_shop_item("j_dna", "Joker", [300, 40, 400, 200]),
+            _make_shop_item("j_photograph", "Joker", [420, 40, 520, 200]),
+            _make_shop_item("j_brainstorm", "Joker", [540, 40, 640, 200]),
+            _make_shop_item("j_hanging_chad", "Joker", [660, 40, 760, 200]),
+            _make_shop_item("j_golden", "Joker", [780, 40, 880, 200]),
+            _make_shop_item("j_marble", "Joker", [900, 40, 1000, 200]),
+        ]
+        shop_out = ShopRecognitionOutput(frame_index=500, timestamp_seconds=500 / 60.0, mode="shop", joker_bar=raw_bar)
+        next_counts = pp.Counter(
+            {
+                bm.JokerName.DNA: 1,
+                bm.JokerName.PHOTOGRAPH: 1,
+                bm.JokerName.BRAINSTORM: 1,
+                bm.JokerName.HANGING_CHAD: 1,
+                bm.JokerName.GOLDEN_JOKER: 1,
+            }
+        )
+        diag = pp._init_diagnostics()
+        act = bm.Action(type=bm.ActionType.REROLL_SHOP, frame_idx=500)
+        pp._sync_bars_into_state(
+            st,
+            shop_out,
+            act,
+            diag=diag,
+            next_obs_joker_counts=next_counts,
+            preserve_joker_flickers=True,
+            sync_jokers=True,
+            sync_consumables=False,
+        )
+        self.assertEqual(len(st.inventory.jokers), 5)
+        self.assertNotIn(bm.JokerName.MARBLE_JOKER, [j.name for j in st.inventory.jokers])
+        self.assertEqual(diag["unexplained_joker_changes"], [])
+
+    def test_in_place_foil_swap_and_black_deck_amber_acorn(self) -> None:
+        # 1. 5/5 bar where Golden Joker shimmers into Marble Joker on 1 frame & returns to Golden
+        st = gs.GameState(deck=bm.Deck.ERRATIC_DECK, stake=bm.Stake.GOLD, seed="FOILSWAP1")
+        for jn in (
+            bm.JokerName.DNA,
+            bm.JokerName.PHOTOGRAPH,
+            bm.JokerName.BRAINSTORM,
+            bm.JokerName.HANGING_CHAD,
+            bm.JokerName.GOLDEN_JOKER,
+        ):
+            st.inventory.jokers.append(bm.Joker(name=jn))
+        st.ensure_joker_ids()
+
+        raw_bar = [
+            _make_shop_item("j_dna", "Joker", [300, 40, 400, 200]),
+            _make_shop_item("j_photograph", "Joker", [420, 40, 520, 200]),
+            _make_shop_item("j_brainstorm", "Joker", [540, 40, 640, 200]),
+            _make_shop_item("j_hanging_chad", "Joker", [660, 40, 760, 200]),
+            _make_shop_item("j_marble", "Joker", [780, 40, 880, 200]),
+        ]
+        shop_out = ShopRecognitionOutput(
+            frame_index=600, timestamp_seconds=10.0, mode="shop", joker_bar=raw_bar
+        )
+        next_counts = pp.Counter(
+            {
+                bm.JokerName.DNA: 1,
+                bm.JokerName.PHOTOGRAPH: 1,
+                bm.JokerName.BRAINSTORM: 1,
+                bm.JokerName.HANGING_CHAD: 1,
+                bm.JokerName.GOLDEN_JOKER: 1,
+            }
+        )
+        diag = pp._init_diagnostics()
+        act = bm.Action(type=bm.ActionType.REROLL_SHOP, frame_idx=600)
+        pp._sync_bars_into_state(
+            st,
+            shop_out,
+            act,
+            diag=diag,
+            next_obs_joker_counts=next_counts,
+            preserve_joker_flickers=True,
+            sync_jokers=True,
+            sync_consumables=False,
+        )
+        self.assertEqual(
+            [j.name for j in st.inventory.jokers],
+            [
+                bm.JokerName.DNA,
+                bm.JokerName.PHOTOGRAPH,
+                bm.JokerName.BRAINSTORM,
+                bm.JokerName.HANGING_CHAD,
+                bm.JokerName.GOLDEN_JOKER,
+            ],
+        )
+        self.assertEqual(diag["unexplained_joker_changes"], [])
+
+        # 2. Black-deck Ante 8 Amber Acorn (0 detected jokers on consecutive BLIND frames)
+        st2 = gs.GameState(deck=bm.Deck.BLACK_DECK, stake=bm.Stake.GOLD, seed="AMBERBLK1")
+        st2.ante = 8
+        st2.location = bm.Location.BLIND
+        for jn in (
+            bm.JokerName.BLUEPRINT,
+            bm.JokerName.PHOTOGRAPH,
+            bm.JokerName.HANGING_CHAD,
+            bm.JokerName.HACK,
+        ):
+            st2.inventory.jokers.append(bm.Joker(name=jn))
+        st2.ensure_joker_ids()
+        shop_empty = ShopRecognitionOutput(
+            frame_index=700, timestamp_seconds=12.0, mode="blind", joker_bar=[]
+        )
+        diag2 = pp._init_diagnostics()
+        pp._sync_bars_into_state(
+            st2,
+            shop_empty,
+            bm.Action(type=bm.ActionType.PLAY_HAND, frame_idx=700),
+            diag=diag2,
+            next_obs_joker_counts=pp.Counter(),
+            sync_jokers=True,
+            sync_consumables=False,
+        )
+        self.assertEqual(len(st2.inventory.jokers), 4)
+        self.assertEqual(diag2["unexplained_joker_changes"], [])
+
+        # 3. Phantom-only full_deck_synced only flags unexpected_adds step, not clean span
+        traj3 = gs.RunTrajectory()
+        traj3.record_step(st, None)
+        for k in range(1, 6):
+            traj3.record_step(
+                st, bm.Action(type=bm.ActionType.NEXT_ROUND, frame_idx=k * 100)
+            )
+        recs3 = [
+            {
+                "step_idx": k,
+                "round_key": (4, 10),
+                "location": bm.Location.SHOP,
+                "round_won": False,
+                "hand_over_15": False,
+                "unexpected_adds": 1 if k in (2, 3) else 0,
+                "full_deck_synced": (k == 4),
+                "full_deck_sync_phantom_only": (k == 4),
+                "unobserved_deck_tarot": False,
+                "fd_deck_tarot": False,
+                "unexplained_joker": [],
+                "unexplained_cons": [],
+                "unmatched_target": False,
+                "location_mismatch": False,
+                "cashout_no_round_won": False,
+                "empty_hand_cv": False,
+                "missing_shop_cv": False,
+                "large_ocr_override": False,
+            }
+            for k in range(6)
+        ]
+        # Mark step 1 too via Rule C1a on step 1 & 2 while step 2 was clean -> wait: step 1 has 0 adds, step 2 has 1, step 3 has 1
+        # Check step 1 stays clean when step 1 triggers via window or step 2..3 are the only adds:
+        recs3[1]["unexpected_adds"] = 1
+        recs3[2]["unexpected_adds"] = 0
+        recs3[3]["unexpected_adds"] = 1
+        diag3 = pp._init_diagnostics()
+        wm3 = pp._scan_and_quarantine_corrupted_segments(traj3, recs3, diag=diag3)
+        self.assertIsNone(wm3)
+        self.assertTrue(traj3.deltas[1].action.metadata.get("corrupted"))
+        self.assertFalse(traj3.deltas[2].action.metadata.get("corrupted", False))
+        self.assertTrue(traj3.deltas[3].action.metadata.get("corrupted"))
+        self.assertFalse(traj3.deltas[4].action.metadata.get("corrupted", False))
+
 
 def _convert_for_test(raw):
     from game.engine.cv_stubs import _convert_card_result_to_hand_card

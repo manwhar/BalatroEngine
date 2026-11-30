@@ -393,64 +393,75 @@ def extract_seed_from_video(
     pipeline: SeedOcrPipeline | None = None,
     *,
     device: str | None = None,
-    scan_tail_seconds: float = 420.0,
-    sample_interval_sec: float = 1.0,
+    scan_tail_seconds: float = 900.0,
+    sample_interval_sec: float = 0.5,
     burst_frames: int = 12,
     min_conf: float = DEFAULT_SEED_CONF_THRESHOLD,
 ) -> SeedExtractionResult | None:
-    """Reverse-scans the tail of a VOD for the Win/Game Over `Copy` modal and decodes its Seed."""
+    """Sequentially scans the tail of a VOD for the Win/Game Over `Copy` modal and decodes its Seed."""
     pipe = pipeline or SeedOcrPipeline(device=device)
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         return None
+    clustered_crops: list[list[tuple[int, np.ndarray]]] = []
     try:
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 60.0)
         if total <= 0:
             return None
         step = max(1, int(round(fps * sample_interval_sec)))
+        burst_step = max(1, int(round(fps * 0.25)))
+        burst_window_frames = max(step, int(round(fps * 4.5)))
+        cluster_gap_frames = max(step * 4, int(round(fps * 6.0)))
         start_limit = max(0, total - int(round(fps * scan_tail_seconds)))
 
-        anchor_frame: int | None = None
-        for fid in range(total - 1, start_limit - 1, -step):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, fid)
-            ok, img = cap.read()
-            if ok and detect_copy_button_box(img) is not None:
-                anchor_frame = fid
-                break
-        if anchor_frame is None:
-            return None
-
-        # Sample a burst around the detected modal frame for consensus voting across DynaText float
-        half_span = int(round(fps * 4.0))
-        lo = max(0, anchor_frame - half_span)
-        hi = min(total - 1, anchor_frame + half_span)
-        stride = max(1, (hi - lo) // max(1, burst_frames - 1))
-        probe_ids = list(range(lo, hi + 1, stride))[:burst_frames]
-
-        crops: list[np.ndarray] = []
-        for fid in probe_ids:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, fid)
-            ok, img = cap.read()
+        # Seek once and grab sequentially: avoids second-pass cap.set() keyframe snaps on H.264 VODs.
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_limit)
+        fid = start_limit
+        burst_until = -1
+        last_hit_fid: int | None = None
+        while fid < total:
+            ok = cap.grab()
             if not ok:
-                continue
-            crop_rgb, _, used_anchor = crop_seed_from_frame(img)
-            if used_anchor:
-                crops.append(crop_rgb)
+                break
+            in_burst = fid <= burst_until
+            due_normal = (fid - start_limit) % step == 0
+            due_burst = in_burst and ((fid - start_limit) % burst_step == 0)
+            if due_normal or due_burst:
+                ret, img = cap.retrieve()
+                if ret and detect_copy_button_box(img) is not None:
+                    burst_until = max(burst_until, fid + burst_window_frames)
+                    crop_rgb, _, used_anchor = crop_seed_from_frame(img)
+                    if used_anchor:
+                        if (
+                            last_hit_fid is None
+                            or (fid - last_hit_fid) > cluster_gap_frames
+                        ):
+                            clustered_crops.append([])
+                        clustered_crops[-1].append((fid, crop_rgb))
+                        last_hit_fid = fid
+            fid += 1
     finally:
         cap.release()
 
-    if not crops:
-        return None
-
-    preds = pipe.predict_crops(crops, conf_threshold=min_conf * 0.65)
-    seed, conf, matched, top_cands = _aggregate_seed_predictions(preds)
-    if not seed or conf < min_conf * 0.70:
-        return None
-    return SeedExtractionResult(
-        seed=seed,
-        confidence=conf,
-        matched_frames=matched,
-        sampled_frames=len(crops),
-        top_candidates=top_cands,
-    )
+    # Evaluate temporal clusters from latest to earliest so a later stray blue flash
+    # cannot shadow the actual end-of-run Win/Game Over modal.
+    for cluster in reversed(clustered_crops):
+        if len(cluster) > burst_frames:
+            idxs = np.linspace(0, len(cluster) - 1, burst_frames, dtype=int)
+            crops = [cluster[int(i)][1] for i in idxs]
+        else:
+            crops = [c for _, c in cluster]
+        if not crops:
+            continue
+        preds = pipe.predict_crops(crops, conf_threshold=min_conf * 0.65)
+        seed, conf, matched, top_cands = _aggregate_seed_predictions(preds)
+        if seed and conf >= min_conf * 0.70:
+            return SeedExtractionResult(
+                seed=seed,
+                confidence=conf,
+                matched_frames=matched,
+                sampled_frames=len(crops),
+                top_candidates=top_cands,
+            )
+    return None

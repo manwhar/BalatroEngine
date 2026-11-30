@@ -133,43 +133,40 @@ def _extract_video_frames_decord(
             del vr
 
 
-def extract_video_frames(
+def _extract_video_frames_cv2_slice(
     video_path: Path | str,
-    frame_indices: Iterable[int],
+    requested: Sequence[int],
+    *,
+    total_frames: int,
     sequential_grab_threshold: int = 240,
     progress_callback: Callable[[int], None] | None = None,
+    cb_lock: threading.Lock | None = None,
 ) -> dict[int, np.ndarray]:
-    """Extracts specific BGR frames in one pass over a video file.
-
-    Uses `cv2.VideoCapture` with `cap.grab()` for intra-GOP steps (matching `main.py`
-    frame-for-frame; `decord.VideoReader` exhibits H.264 Open-GOP seeking drift on
-    YouTube MP4s and is intentionally bypassed).
-    Returns `{requested_frame_idx: bgr_ndarray}`.
-    """
-    requested = sorted({int(idx) for idx in frame_indices})
-    if not requested:
-        return {}
-
+    """Extracts a sorted slice of BGR frame indices using one dedicated `cv2.VideoCapture`."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video file: {video_path}")
 
     frames: dict[int, np.ndarray] = {}
     try:
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap_total = total_frames if total_frames > 0 else int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         cur_pos: int | None = None
         last_clamped: int | None = None
         last_frame: np.ndarray | None = None
 
         for orig_idx in requested:
             target = max(0, orig_idx)
-            if total_frames > 0:
-                target = min(total_frames - 1, target)
+            if cap_total > 0:
+                target = min(cap_total - 1, target)
 
             if last_clamped == target and last_frame is not None:
                 frames[orig_idx] = last_frame
                 if progress_callback is not None:
-                    progress_callback(1)
+                    if cb_lock is not None:
+                        with cb_lock:
+                            progress_callback(1)
+                    else:
+                        progress_callback(1)
                 continue
 
             if (
@@ -196,9 +193,74 @@ def extract_video_frames(
             last_clamped = target
             last_frame = frame
             if progress_callback is not None:
-                progress_callback(1)
+                if cb_lock is not None:
+                    with cb_lock:
+                        progress_callback(1)
+                else:
+                    progress_callback(1)
     finally:
         cap.release()
+
+    return frames
+
+
+def extract_video_frames(
+    video_path: Path | str,
+    frame_indices: Iterable[int],
+    sequential_grab_threshold: int = 240,
+    progress_callback: Callable[[int], None] | None = None,
+    max_workers: int = 6,
+) -> dict[int, np.ndarray]:
+    """Extracts specific BGR frames in one or more parallel OpenCV VideoCapture passes.
+
+    Uses `cv2.VideoCapture` with `cap.grab()` for intra-GOP steps (matching `main.py`
+    frame-for-frame; `decord.VideoReader` exhibits H.264 Open-GOP seeking drift on
+    YouTube MP4s and is intentionally bypassed).
+    Returns `{requested_frame_idx: bgr_ndarray}`.
+    """
+    requested = sorted({int(idx) for idx in frame_indices})
+    if not requested:
+        return {}
+
+    n_workers = min(max(1, int(max_workers)), len(requested) // 16)
+    if len(requested) < 32 or n_workers <= 1:
+        return _extract_video_frames_cv2_slice(
+            video_path,
+            requested,
+            total_frames=0,
+            sequential_grab_threshold=sequential_grab_threshold,
+            progress_callback=progress_callback,
+        )
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video file: {video_path}")
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    cap.release()
+
+    k, m = divmod(len(requested), n_workers)
+    slices = [
+        requested[i * k + min(i, m) : (i + 1) * k + min(i + 1, m)]
+        for i in range(n_workers)
+    ]
+    cb_lock = threading.Lock()
+    frames: dict[int, np.ndarray] = {}
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        futures = [
+            pool.submit(
+                _extract_video_frames_cv2_slice,
+                video_path,
+                sl,
+                total_frames=total_frames,
+                sequential_grab_threshold=sequential_grab_threshold,
+                progress_callback=progress_callback,
+                cb_lock=cb_lock,
+            )
+            for sl in slices
+            if sl
+        ]
+        for fut in futures:
+            frames.update(fut.result())
 
     return frames
 

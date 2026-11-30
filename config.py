@@ -40,6 +40,7 @@ class Config:
     coarse_to_fine: bool = True
     coarse_margin: float = 0.04
     max_workers: int = field(default_factory=_default_max_workers)
+    match_device: str | None = None
 
     debug_plot: bool = False
     setup_mode: bool = False
@@ -97,6 +98,7 @@ def get_config() -> Config:
         "--coarse-margin", type=float, default=default_cfg.coarse_margin
     )
     parser.add_argument("--max-workers", type=int, default=default_cfg.max_workers)
+    parser.add_argument("--match-device", type=str, default=default_cfg.match_device)
     parser.add_argument(
         "--debug-plot",
         action=argparse.BooleanOptionalAction,
@@ -130,6 +132,7 @@ def get_config() -> Config:
         coarse_to_fine=args.coarse_to_fine,
         coarse_margin=args.coarse_margin,
         max_workers=max(1, int(args.max_workers)),
+        match_device=args.match_device,
         debug_plot=args.debug_plot,
         setup_mode=args.setup_mode,
         run_benchmark=args.run_benchmark,

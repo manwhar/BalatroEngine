@@ -3,8 +3,9 @@ Coarse screen-state tracker for template gating in `main.py`.
 
 Maintains a conservative state machine over Balatro's visible UI screens so frame
 scanning only evaluates templates that can legitimately appear and be clicked in
-the current screen state. Starting mid-run is out of scope: tracking starts at
-run initialization / Ante 1 (`PRE_GAME`).
+the current screen state. Supports both fresh-run starts (`PRE_GAME` -> `SELECT`)
+and Ante 1 Round 1 mid-starts (e.g., starting inside an Ante 1 Buffoon Pack, Shop,
+Cash Out, or Blind), locking into the narrow coarse state on the first gameplay click.
 """
 
 from __future__ import annotations
@@ -68,17 +69,6 @@ TEMPLATE_TO_ACTION: dict[str, ActionType | None] = {
 _UI_ALWAYS = frozenset({"Open Options Menu", "Open Run Info Menu", "Full Deck"})
 _HELD_ITEM_ACTIONS = frozenset({"Sell Card", "Use Consumable"})
 
-_PRE_GAME_BUTTONS = frozenset(
-    {
-        "Play Game",
-        "Select Blind",
-        "Skip Blind",
-        "Reroll Boss",
-        "Open Options Menu",
-        "Open Run Info Menu",
-        "Full Deck",
-    }
-)
 _SELECT_BUTTONS = (
     frozenset({"Select Blind", "Skip Blind", "Reroll Boss"})
     | _HELD_ITEM_ACTIONS
@@ -110,6 +100,13 @@ _PACK_BUTTONS = (
     frozenset({"Use In Pack", "Select Card", "Skip Pack"})
     | _HELD_ITEM_ACTIONS
     | _UI_ALWAYS
+)
+_PRE_GAME_BUTTONS = (
+    _SELECT_BUTTONS
+    | _BLIND_BUTTONS
+    | _SHOP_BUTTONS
+    | _PACK_BUTTONS
+    | frozenset({"Play Game"})
 )
 
 ALLOWED_TEMPLATES_BY_STATE: dict[CoarseScreenState, frozenset[str]] = {
@@ -190,8 +187,9 @@ def is_action_clickable_in_gamestate(state: GameState, template_name: str) -> bo
 class ScreenStateTracker:
     """Tracks conservative coarse Balatro UI state across detected template clicks.
 
-    Note: Starting mid-run is out of scope. Tracking begins in `PRE_GAME`, where only
-    pre-game / Ante 1 Blind Select templates are enabled until the run starts.
+    Tracking begins in `PRE_GAME`, allowing pre-game, Blind Select, and Ante 1 Round 1
+    post-Small-Blind entry screens (e.g., Shop Buffoon Pack, Shop, Cash Out) until the
+    first gameplay click narrows the active coarse screen state.
     """
 
     state: CoarseScreenState = CoarseScreenState.PRE_GAME
@@ -216,14 +214,18 @@ class ScreenStateTracker:
             )
             and frame_idx is not None
             and self.last_cash_out_frame is not None
-            and 0 <= (frame_idx - self.last_cash_out_frame) < self.shop_next_round_cooldown_frames
+            and 0
+            <= (frame_idx - self.last_cash_out_frame)
+            < self.shop_next_round_cooldown_frames
         ):
             allowed = allowed - {"Next Round"}
         if (
             self.state in (CoarseScreenState.BLIND, CoarseScreenState.CASH_OUT)
             and frame_idx is not None
             and self.last_held_item_action_frame is not None
-            and 0 <= (frame_idx - self.last_held_item_action_frame) < self.cash_out_after_held_item_cooldown_frames
+            and 0
+            <= (frame_idx - self.last_held_item_action_frame)
+            < self.cash_out_after_held_item_cooldown_frames
         ):
             allowed = allowed - {"Cash Out"}
         return allowed
@@ -299,6 +301,7 @@ class ScreenStateTracker:
             return self.state
 
         # Any concrete in-run gameplay click clears temporary Options/Main-Menu Play Game flag.
+        was_pre_game = self.state == CoarseScreenState.PRE_GAME
         self.allow_play_game = False
 
         if template_name == "Select Blind":
@@ -323,7 +326,12 @@ class ScreenStateTracker:
             self.pre_pack_location = None
             self.last_cash_out_frame = frame_idx
             self.last_held_item_action_frame = None
-        elif template_name in ("Buy Card", "Buy and Use", "Redeem Voucher", "Reroll Shop"):
+        elif template_name in (
+            "Buy Card",
+            "Buy and Use",
+            "Redeem Voucher",
+            "Reroll Shop",
+        ):
             self.state = CoarseScreenState.SHOP
             self.pre_pack_location = None
         elif template_name == "Open Pack":
@@ -335,28 +343,40 @@ class ScreenStateTracker:
             self.last_cash_out_frame = None
             self.last_held_item_action_frame = None
         elif template_name in ("Use In Pack", "Select Card"):
-            return_loc = self._resolve_pack_return_location()
-            self.pre_pack_location = return_loc
-            # Mega packs (choose=2) or Double-Tagged Skip Packs keep the player in PACK,
-            # while single-choice packs return immediately to return_loc.
-            if return_loc == Location.SHOP and frame_idx is not None:
-                self.last_cash_out_frame = frame_idx
-            self.state = (
-                CoarseScreenState.PACK_OR_SELECT
-                if return_loc == Location.SELECT
-                else CoarseScreenState.PACK_OR_SHOP
-            )
-        elif template_name == "Skip Pack":
-            return_loc = self._resolve_pack_return_location()
-            if return_loc == Location.SELECT:
-                # Double Tag can queue a second pack behind a Skip Tag pack.
-                self.state = CoarseScreenState.SELECT_OR_PACK
-                self.pre_pack_location = Location.SELECT
-            else:
-                self.state = CoarseScreenState.SHOP
+            if was_pre_game:
                 self.pre_pack_location = None
+                self.state = CoarseScreenState.SHOP_OR_SELECT_OR_PACK
                 if frame_idx is not None:
                     self.last_cash_out_frame = frame_idx
+            else:
+                return_loc = self._resolve_pack_return_location()
+                self.pre_pack_location = return_loc
+                # Mega packs (choose=2) or Double-Tagged Skip Packs keep the player in PACK,
+                # while single-choice packs return immediately to return_loc.
+                if return_loc == Location.SHOP and frame_idx is not None:
+                    self.last_cash_out_frame = frame_idx
+                self.state = (
+                    CoarseScreenState.PACK_OR_SELECT
+                    if return_loc == Location.SELECT
+                    else CoarseScreenState.PACK_OR_SHOP
+                )
+        elif template_name == "Skip Pack":
+            if was_pre_game:
+                self.pre_pack_location = None
+                self.state = CoarseScreenState.SHOP_OR_SELECT_OR_PACK
+                if frame_idx is not None:
+                    self.last_cash_out_frame = frame_idx
+            else:
+                return_loc = self._resolve_pack_return_location()
+                if return_loc == Location.SELECT:
+                    # Double Tag can queue a second pack behind a Skip Tag pack.
+                    self.state = CoarseScreenState.SELECT_OR_PACK
+                    self.pre_pack_location = Location.SELECT
+                else:
+                    self.state = CoarseScreenState.SHOP
+                    self.pre_pack_location = None
+                    if frame_idx is not None:
+                        self.last_cash_out_frame = frame_idx
         elif template_name in _HELD_ITEM_ACTIONS:
             # Selling or using a held consumable never leaves the current screen; block
             # immediate "Cash Out" false positives triggered by dissolving card/UI particles.

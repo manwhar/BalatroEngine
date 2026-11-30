@@ -100,8 +100,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--allow-ocr-seed-fallback",
-        action="store_true",
-        help="When seed is absent from description, allow downloading if seed_ocr.pt exists to read end screen",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="When seed is absent from description, allow downloading if seed_ocr.pt exists to read end screen (default: enabled)",
     )
     p.add_argument(
         "--stage1-workers",
@@ -139,6 +140,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Skip videos shorter than this duration in minutes (default: 30; set 0 to disable)",
     )
     p.add_argument("--device", type=str, default=None)
+    p.add_argument(
+        "--match-device",
+        type=str,
+        default="cuda",
+        help="Torch device for batched Stage-1 GPU template matching (default: cuda when available, or 'none' for CPU)",
+    )
     p.add_argument("--expressive", action="store_true")
     return p
 
@@ -149,6 +156,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     urls = _load_urls(args.urls, args.urls_file)
     if not urls:
         parser.error("Provide at least one URL via positional arguments or --urls-file")
+
+    raw_match_device = (args.match_device or "").strip()
+    if raw_match_device.lower() in ("", "none", "cpu_opencv", "opencv"):
+        resolved_match_device: str | None = None
+    else:
+        resolved_match_device = raw_match_device
+        if resolved_match_device == "cuda":
+            try:
+                import torch
+
+                if not torch.cuda.is_available():
+                    resolved_match_device = None
+            except Exception:
+                resolved_match_device = None
 
     cfg = PipelineConfig(
         work_dir=Path(args.work_dir),
@@ -178,6 +199,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         conf_ocr=float(args.conf_ocr),
         min_duration_sec=max(0.0, float(args.min_duration_minutes) * 60.0),
         device=args.device,
+        match_device=resolved_match_device,
         expressive=bool(args.expressive),
     )
     run_batch_pipeline(urls, cfg)

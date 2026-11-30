@@ -35,9 +35,13 @@ class TestScreenStateTracker(unittest.TestCase):
         self.assertIn("Play Game", pre_allowed)
         self.assertIn("Select Blind", pre_allowed)
         self.assertIn("Skip Blind", pre_allowed)
-        self.assertNotIn("Play Hand", pre_allowed)
-        self.assertNotIn("Buy Card", pre_allowed)
-        self.assertNotIn("Use In Pack", pre_allowed)
+        self.assertIn("Select Card", pre_allowed)
+        self.assertIn("Use In Pack", pre_allowed)
+        self.assertIn("Skip Pack", pre_allowed)
+        self.assertIn("Buy Card", pre_allowed)
+        self.assertIn("Next Round", pre_allowed)
+        self.assertIn("Cash Out", pre_allowed)
+        self.assertIn("Play Hand", pre_allowed)
 
         # Main menu PLAY -> Run setup PLAY -> Blind Select
         self.assertEqual(tracker.on_template_clicked("Play Game"), CoarseScreenState.SELECT)
@@ -357,6 +361,26 @@ class TestScreenStateTracker(unittest.TestCase):
         tracker.on_template_clicked("Play Hand", frame_idx=215)
         self.assertIsNone(tracker.last_held_item_action_frame)
         self.assertIn("Cash Out", tracker.allowed_template_names(frame_idx=216))
+
+    def test_pre_game_buffoon_pack_start_transitions_cleanly(self):
+        tracker = ScreenStateTracker()
+        self.assertEqual(
+            tracker.on_template_clicked("Select Card", frame_idx=120),
+            CoarseScreenState.SHOP_OR_SELECT_OR_PACK,
+        )
+        during_cd = tracker.allowed_template_names(frame_idx=150)
+        self.assertNotIn("Next Round", during_cd)
+        for name in ("Buy Card", "Open Pack", "Select Blind", "Use In Pack", "Skip Pack"):
+            self.assertIn(name, during_cd)
+
+        after_cd = tracker.allowed_template_names(frame_idx=180)
+        self.assertIn("Next Round", after_cd)
+
+        self.assertEqual(tracker.on_template_clicked("Buy Card", frame_idx=190), CoarseScreenState.SHOP)
+
+        tracker_nr = ScreenStateTracker()
+        tracker_nr.on_template_clicked("Select Card", frame_idx=120)
+        self.assertEqual(tracker_nr.on_template_clicked("Next Round", frame_idx=190), CoarseScreenState.SELECT)
 
     def test_blind_full_deck_tab_recovers_coarse_state_to_blind(self):
         tracker = ScreenStateTracker(state=CoarseScreenState.SHOP)

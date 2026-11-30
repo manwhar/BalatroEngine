@@ -2,6 +2,7 @@
 Evaluates a given template for a given frame.
 """
 
+from collections.abc import Sequence
 import json
 import logging
 from dataclasses import dataclass
@@ -68,7 +69,9 @@ def eval(
     config: Config,
     video_timestamp_str: str = "",
     img_gray_half: cv2.mat_wrapper.Mat | None = None,
+    matched: Sequence[tuple[TemplateMatch, tuple[int, int]]] | None = None,
 ) -> EvaluationResult:
+    """Evaluates `template` on `img`, optionally reusing precomputed `matched` per-variant results."""
     if img is None or img_gray is None:
         raise ValueError("Got None for image")
 
@@ -76,7 +79,7 @@ def eval(
     should_plot = config.debug_plot or (config.setup_mode and not template.adjusted)
     use_coarse = config.coarse_to_fine and not should_plot
 
-    if use_coarse and img_gray_half is None and img_w >= 16 and img_h >= 16:
+    if use_coarse and img_gray_half is None and matched is None and img_w >= 16 and img_h >= 16:
         img_gray_half = cv2.resize(
             img_gray, (img_w // 2, img_h // 2), interpolation=cv2.INTER_NEAREST
         )
@@ -90,7 +93,10 @@ def eval(
     )
     specs = template.get_compiled_specs(img_w, img_h, config.expand_roi_factor)
 
-    for spec in specs:
+    best_candidate: tuple[Any, TemplateMatch, tuple[int, int]] | None = None
+    best_miss_conf = -1.0
+
+    for variant, spec in enumerate(specs):
         w_inp = spec.template_size.width
         h_inp = spec.template_size.height
         x1, y1, x2, y2 = spec.x1, spec.y1, spec.x2, spec.y2
@@ -98,7 +104,9 @@ def eval(
         roi_img_gray = img_gray[y1:y2, x1:x2]
         roi_img = img[y1:y2, x1:x2]
 
-        if use_coarse and spec.can_coarse and img_gray_half is not None:
+        if matched is not None:
+            match, top_left = matched[variant]
+        elif use_coarse and spec.can_coarse and img_gray_half is not None:
             match, (dx, dy) = find_element_coarse_to_fine(
                 roi_img_gray,
                 roi_img,
@@ -129,151 +137,149 @@ def eval(
             )
             top_left = (match.top_left[0] + x1, match.top_left[1] + y1)
 
-        luminance_ratio: float | None = None
-        if match.found:
-            matched_gray = img_gray[
-                top_left[1] : top_left[1] + h_inp,
-                top_left[0] : top_left[0] + w_inp,
-            ]
-            if (
-                spec.interior_mask is not None
-                and matched_gray.shape == spec.interior_mask.shape
-            ):
-                roi_med = float(np.median(matched_gray[spec.interior_mask]))
-            elif matched_gray.size > 0:
-                roi_med = float(np.median(matched_gray))
-            else:
-                roi_med = spec.template_median_luma
-            luminance_ratio = (
-                roi_med / spec.template_median_luma
-                if spec.template_median_luma > 0.0
-                else 1.0
+        if not match.found:
+            if match.confidence > best_miss_conf:
+                best_miss_conf = match.confidence
+            continue
+
+        if should_plot or len(specs) == 1:
+            best_candidate = (spec, match, top_left)
+            break
+
+        if best_candidate is None or match.confidence > best_candidate[1].confidence:
+            best_candidate = (spec, match, top_left)
+
+    if best_candidate is None:
+        if debug_enabled:
+            logger.debug(
+                f"Did not find {template.name} in ROI; highest confidence of {best_miss_conf:.4f}"
             )
-            eff_min_luma = (
-                float(template.min_luminance_ratio)
-                if getattr(template, "min_luminance_ratio", None) is not None
-                else config.min_luminance_ratio
-            )
-            eff_max_luma = (
-                float(template.max_luminance_ratio)
-                if getattr(template, "max_luminance_ratio", None) is not None
-                else config.max_luminance_ratio
-            )
-            luma_ok = (not config.use_luminance_check) or (
-                eff_min_luma <= luminance_ratio <= eff_max_luma
-            )
+        return EvaluationResult(
+            template_name=template.name,
+            found=False,
+            match=None,
+            clicked=None,
+            template_filename=None,
+        )
 
-            bottom_left = (top_left[0], top_left[1] + h_inp)
-            bottom_right = (top_left[0] + w_inp, top_left[1] + h_inp)
+    spec, match, top_left = best_candidate
+    w_inp = spec.template_size.width
+    h_inp = spec.template_size.height
+    x1, y1, x2, y2 = spec.x1, spec.y1, spec.x2, spec.y2
 
-            dy = template.shadow_dy
-            dw = template.shadow_dw
-            dh = template.shadow_dh
-            height = config.shadow_region_height
-            shadow_region = PixelROI(
-                x_min=bottom_left[0],
-                y_min=bottom_left[1] + dy,
-                x_max=bottom_right[0] + dw,
-                y_max=bottom_right[1] + height + dy + dh,
-            )
+    matched_gray = img_gray[
+        top_left[1] : top_left[1] + h_inp,
+        top_left[0] : top_left[0] + w_inp,
+    ]
+    if spec.interior_mask is not None and matched_gray.shape == spec.interior_mask.shape:
+        roi_med = float(np.median(matched_gray[spec.interior_mask]))
+    elif matched_gray.size > 0:
+        roi_med = float(np.median(matched_gray))
+    else:
+        roi_med = spec.template_median_luma
+    luminance_ratio = (
+        roi_med / spec.template_median_luma if spec.template_median_luma > 0.0 else 1.0
+    )
+    eff_min_luma = (
+        float(template.min_luminance_ratio)
+        if getattr(template, "min_luminance_ratio", None) is not None
+        else config.min_luminance_ratio
+    )
+    eff_max_luma = (
+        float(template.max_luminance_ratio)
+        if getattr(template, "max_luminance_ratio", None) is not None
+        else config.max_luminance_ratio
+    )
+    luma_ok = (not config.use_luminance_check) or (
+        eff_min_luma <= luminance_ratio <= eff_max_luma
+    )
 
-            eff_shadow_threshold = (
-                template.shadow_threshold
-                if getattr(template, "shadow_threshold", None) is not None
-                else config.shadow_threshold
-            )
-            if not getattr(template, "check_shadow", True):
-                clicked = True
-            elif not luma_ok:
-                clicked = False
-            else:
-                shadow_img_gray = crop_image_to_roi(img_gray, shadow_region)
-                has_shadow = analyze_shadow_presence(
-                    shadow_img_gray, threshold=eff_shadow_threshold
-                )
-                clicked = not has_shadow
+    bottom_left = (top_left[0], top_left[1] + h_inp)
+    bottom_right = (top_left[0] + w_inp, top_left[1] + h_inp)
 
-            if info_enabled:
-                logger.info(
-                    f"FOUND {template.name} at {top_left} with confidence of {match.confidence:.4f}; "
-                    f"luma_ratio={luminance_ratio:.3f}; Clicked={clicked}"
-                )
-        else:
-            if debug_enabled:
-                logger.debug(
-                    f"Did not find {template.name} in ROI; highest confidence of {match.confidence:.4f}"
-                )
-            clicked = False
+    dy = template.shadow_dy
+    dw = template.shadow_dw
+    dh = template.shadow_dh
+    height = config.shadow_region_height
+    shadow_region = PixelROI(
+        x_min=bottom_left[0],
+        y_min=bottom_left[1] + dy,
+        x_max=bottom_right[0] + dw,
+        y_max=bottom_right[1] + height + dy + dh,
+    )
 
-        if should_plot and match.found:
-            plot_kwargs = {
-                "img": img,
-                "template": spec.image_bgr,
-                "roi": (x1, y1, x2, y2),
-                "found_target": match.found,
-                "match": match.score_map,
-                "top_left": top_left,
-                "max_val": match.confidence,
-                "clicked": clicked,
-                "label": template.name,
-                "shadow_threshold": eff_shadow_threshold,
-                "template_name": template.name,
-                "template_json_path": config.template_json_path,
-                "current_shadow_dy": template.shadow_dy,
-                "current_shadow_dw": template.shadow_dw,
-                "current_shadow_dh": template.shadow_dh,
-                "shadow_height": config.shadow_region_height,
-                "video_timestamp_str": video_timestamp_str,
-            }
-            if match.found:
-                plot_kwargs["shadow_region"] = shadow_region  # type:ignore
+    eff_shadow_threshold = (
+        template.shadow_threshold
+        if getattr(template, "shadow_threshold", None) is not None
+        else config.shadow_threshold
+    )
+    if not getattr(template, "check_shadow", True):
+        clicked = True
+    elif not luma_ok:
+        clicked = False
+    else:
+        shadow_img_gray = crop_image_to_roi(img_gray, shadow_region)
+        has_shadow = analyze_shadow_presence(
+            shadow_img_gray, threshold=eff_shadow_threshold
+        )
+        clicked = not has_shadow
 
-            plot(**plot_kwargs)
+    if info_enabled:
+        logger.info(
+            f"FOUND {template.name} at {top_left} with confidence of {match.confidence:.4f}; "
+            f"luma_ratio={luminance_ratio:.3f}; Clicked={clicked}"
+        )
 
-            try:
-                with open(config.template_json_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if template.name in data:
-                    template.adjusted = data[template.name].get(
-                        "adjusted", template.adjusted
+    if should_plot:
+        plot_kwargs = {
+            "img": img,
+            "template": spec.image_bgr,
+            "roi": (x1, y1, x2, y2),
+            "found_target": match.found,
+            "match": match.score_map,
+            "top_left": top_left,
+            "max_val": match.confidence,
+            "clicked": clicked,
+            "label": template.name,
+            "shadow_threshold": eff_shadow_threshold,
+            "template_name": template.name,
+            "template_json_path": config.template_json_path,
+            "current_shadow_dy": template.shadow_dy,
+            "current_shadow_dw": template.shadow_dw,
+            "current_shadow_dh": template.shadow_dh,
+            "shadow_height": config.shadow_region_height,
+            "video_timestamp_str": video_timestamp_str,
+            "shadow_region": shadow_region,
+        }
+        plot(**plot_kwargs)
+
+        try:
+            with open(config.template_json_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if template.name in data:
+                template.adjusted = data[template.name].get("adjusted", template.adjusted)
+                template.shadow_dy = data[template.name].get("shadow_dy", template.shadow_dy)
+                template.shadow_dw = data[template.name].get("shadow_dw", template.shadow_dw)
+                template.shadow_dh = data[template.name].get("shadow_dh", template.shadow_dh)
+                if "shadow_threshold" in data[template.name]:
+                    raw_t = data[template.name]["shadow_threshold"]
+                    template.shadow_threshold = (
+                        float(raw_t) if raw_t is not None else None
                     )
-                    template.shadow_dy = data[template.name].get(
-                        "shadow_dy", template.shadow_dy
-                    )
-                    template.shadow_dw = data[template.name].get(
-                        "shadow_dw", template.shadow_dw
-                    )
-                    template.shadow_dh = data[template.name].get(
-                        "shadow_dh", template.shadow_dh
-                    )
-                    if "shadow_threshold" in data[template.name]:
-                        raw_t = data[template.name]["shadow_threshold"]
-                        template.shadow_threshold = (
-                            float(raw_t) if raw_t is not None else None
-                        )
-            except Exception as e:
-                logger.error(f"Failed to reload template data for {template.name}: {e}")
-
-        if match.found:
-            return EvaluationResult(
-                template_name=template.name,
-                found=True,
-                match=match,
-                clicked=clicked,
-                template_filename=None,
-                box=(
-                    top_left[0],
-                    top_left[1],
-                    top_left[0] + w_inp,
-                    top_left[1] + h_inp,
-                ),
-                luminance_ratio=luminance_ratio,
-            )
+        except Exception as e:
+            logger.error(f"Failed to reload template data for {template.name}: {e}")
 
     return EvaluationResult(
         template_name=template.name,
-        found=False,
-        match=None,
-        clicked=None,
+        found=True,
+        match=match,
+        clicked=clicked,
         template_filename=None,
+        box=(
+            top_left[0],
+            top_left[1],
+            top_left[0] + w_inp,
+            top_left[1] + h_inp,
+        ),
+        luminance_ratio=luminance_ratio,
     )

@@ -18,6 +18,8 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
+from tqdm import tqdm
+
 from post_processing import parse_deck, parse_stake
 from vod_pipeline.metadata import (
     ExtractedRunMetadata,
@@ -67,6 +69,7 @@ class PipelineConfig:
     conf_shop: float = 0.15
     conf_ocr: float = 0.90
     device: str | None = None
+    match_device: str | None = None
     expressive: bool = False
     min_duration_sec: float = 1800.0
     metadata_timeout_sec: int = 60
@@ -397,6 +400,7 @@ def process_downloaded_video(
         str(cfg.conf_shop),
         "--conf-ocr",
         str(cfg.conf_ocr),
+        "--reprocess",
     ]
     if use_actions_json is not None:
         argv.extend(["--actions-json", str(use_actions_json)])
@@ -404,8 +408,12 @@ def process_downloaded_video(
         argv.extend(["--full-video", "--actions-out", str(actions_out)])
     if cfg.device:
         argv.extend(["--device", cfg.device])
+    if cfg.match_device:
+        argv.extend(["--match-device", cfg.match_device])
     if cfg.expressive:
         argv.append("--expressive")
+    else:
+        argv.append("--quiet")
 
     args = vod_main.build_cli_parser().parse_args(argv)
     t0 = time.perf_counter()
@@ -487,7 +495,10 @@ def _run_stage1_subprocess(
         str(cfg.skip_frames),
         "--max-workers",
         str(max(1, int(threads_per_worker))),
+        "--reprocess",
     ]
+    if cfg.match_device:
+        cmd.extend(["--match-device", str(cfg.match_device)])
     env = os.environ.copy()
     env.setdefault("OMP_NUM_THREADS", "1")
     env.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -551,9 +562,59 @@ def _try_ocr_seed_fallback(video_path: Path, cfg: PipelineConfig) -> tuple[str, 
         res = extract_seed_from_video(video_path, device=cfg.device)
         if res is not None and res.seed:
             return res.seed, float(res.confidence)
-    except Exception:
+    except Exception as exc:
+        print(
+            f"[WARN] Seed OCR fallback error on {video_path.name}: {exc}",
+            file=sys.stderr,
+        )
         return None
     return None
+
+
+_PROCESSED_RUNS_LOCK = threading.Lock()
+
+
+def load_processed_runs(path: Path) -> dict[str, dict[str, Any]]:
+    """Loads processed run metadata keyed by `video_id` from `path`."""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def record_processed_run(
+    path: Path,
+    *,
+    video_id: str,
+    seed: str,
+    deck: str,
+    stake: str,
+    video_url: str,
+    video_title: str,
+    trajectory_json: str | None = None,
+) -> dict[str, Any]:
+    """Upserts a completed run's metadata entry into `path` and returns the written entry."""
+    entry: dict[str, Any] = {
+        "video_id": video_id,
+        "seed": seed,
+        "deck": deck,
+        "stake": stake,
+        "video_url": video_url,
+        "video_title": video_title,
+        "trajectory_json": trajectory_json,
+        "processed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    with _PROCESSED_RUNS_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = load_processed_runs(path)
+        data[video_id] = entry
+        tmp_path = path.with_suffix(f"{path.suffix}.tmp")
+        tmp_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp_path.replace(path)
+    return entry
 
 
 def _append_manifest_row(manifest_path: Path, row: dict[str, Any]) -> None:
@@ -747,11 +808,17 @@ def run_batch_pipeline(
         except Exception:
             seed_ocr_weights_available = False
 
+    processed_runs_path = work_dir / "processed_runs.json"
+    processed_registry = load_processed_runs(processed_runs_path)
+
     eligible: list[ExtractedRunMetadata] = []
     skipped: list[dict[str, Any]] = []
     for _raw, meta in fetched:
         traj_path = trajectories_dir / f"{meta.video_id}_trajectory.json"
-        if cfg.resume and traj_path.exists() and traj_path.stat().st_size > 0:
+        if cfg.resume and (
+            (traj_path.exists() and traj_path.stat().st_size > 0)
+            or meta.video_id in processed_registry
+        ):
             row = meta.to_dict()
             row["skip_reason"] = "already_processed"
             row["trajectory_json"] = str(traj_path)
@@ -833,6 +900,21 @@ def run_batch_pipeline(
         ] = queue.Queue()
         stop_event = threading.Event()
         lock = threading.Lock()
+        pbar = tqdm(
+            total=len(eligible),
+            desc="Vids processed",
+            unit="vid",
+            disable=bool(cfg.expressive),
+        )
+
+        def _advance_pbar() -> None:
+            pbar.update(1)
+            pbar.set_postfix(
+                ok=len(processed),
+                skip=len(skipped),
+                fail=len(failed),
+                refresh=False,
+            )
 
         prev_sigint = signal.getsignal(signal.SIGINT)
         interrupted = [False]
@@ -856,6 +938,7 @@ def run_batch_pipeline(
                     with lock:
                         skipped.append(skip_row)
                         _append_manifest_row(manifest_path, {"status": "skipped", **skip_row})
+                        _advance_pbar()
                     return False
                 if hasattr(deck_match, "deck"):
                     item.deck = deck_match.deck
@@ -879,6 +962,7 @@ def run_batch_pipeline(
                     with lock:
                         skipped.append(skip_row)
                         _append_manifest_row(manifest_path, {"status": "skipped", **skip_row})
+                        _advance_pbar()
                     return False
                 item.seed, conf = ocr_res
                 item.seed_source = f"seed_ocr(conf={conf:.2f})"
@@ -903,6 +987,7 @@ def run_batch_pipeline(
                 with lock:
                     failed.append(fail_row)
                     _append_manifest_row(manifest_path, {"status": "failed", **fail_row})
+                    _advance_pbar()
             finally:
                 if not handed_off:
                     slot_sem.release()
@@ -970,6 +1055,7 @@ def run_batch_pipeline(
                     with lock:
                         failed.append(fail_row)
                         _append_manifest_row(manifest_path, {"status": "failed", **fail_row})
+                        _advance_pbar()
                 finally:
                     if not handed_off:
                         if not cfg.keep_videos and vpath.exists():
@@ -1046,6 +1132,17 @@ def run_batch_pipeline(
                         with lock:
                             processed.append(ok_row)
                             _append_manifest_row(manifest_path, {"status": "processed", **ok_row})
+                            record_processed_run(
+                                processed_runs_path,
+                                video_id=item.video_id,
+                                seed=item.seed,
+                                deck=item.deck.value if item.deck else "",
+                                stake=item.stake.value,
+                                video_url=item.url,
+                                video_title=item.title,
+                                trajectory_json=ok_row.get("trajectory_json"),
+                            )
+                            _advance_pbar()
                     except Exception as exc:
                         fail_row = {
                             **item.to_dict(),
@@ -1057,6 +1154,7 @@ def run_batch_pipeline(
                         with lock:
                             failed.append(fail_row)
                             _append_manifest_row(manifest_path, {"status": "failed", **fail_row})
+                            _advance_pbar()
                     finally:
                         _release_runtime_memory()
                         if not cfg.keep_videos and vpath.exists():
@@ -1085,8 +1183,20 @@ def run_batch_pipeline(
                             "download_sec": round(dl_sec, 2),
                             **stats,
                         }
-                        processed.append(ok_row)
-                        _append_manifest_row(manifest_path, {"status": "processed", **ok_row})
+                        with lock:
+                            processed.append(ok_row)
+                            _append_manifest_row(manifest_path, {"status": "processed", **ok_row})
+                            record_processed_run(
+                                processed_runs_path,
+                                video_id=item.video_id,
+                                seed=item.seed,
+                                deck=item.deck.value if item.deck else "",
+                                stake=item.stake.value,
+                                video_url=item.url,
+                                video_title=item.title,
+                                trajectory_json=ok_row.get("trajectory_json"),
+                            )
+                            _advance_pbar()
                     except Exception as exc:
                         fail_row = {
                             **item.to_dict(),
@@ -1097,6 +1207,7 @@ def run_batch_pipeline(
                         with lock:
                             failed.append(fail_row)
                             _append_manifest_row(manifest_path, {"status": "failed", **fail_row})
+                            _advance_pbar()
                     finally:
                         _release_runtime_memory()
                         if not cfg.keep_videos and vpath.exists():
@@ -1123,6 +1234,7 @@ def run_batch_pipeline(
             disp_thread.join(timeout=10.0)
             if s1_feeder_thread is not None:
                 s1_feeder_thread.join(timeout=15.0)
+            pbar.close()
             if threading.current_thread() is threading.main_thread():
                 signal.signal(signal.SIGINT, prev_sigint)
 
@@ -1149,6 +1261,7 @@ def run_batch_pipeline(
         "skipped": skipped,
         "failed": failed,
         "report_path": str(report_path),
+        "processed_runs_json": str(processed_runs_path),
     }
     with report_path.open("w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)

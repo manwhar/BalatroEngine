@@ -174,6 +174,55 @@ class TestSeedOcr(unittest.TestCase):
         self.assertEqual(seed_box[3], 58)
         self.assertGreater((crop_rgb.mean(axis=2) > 200).sum(), 200)
 
+    def test_extract_seed_from_video_sequential_tail_scan(self) -> None:
+        from unittest.mock import MagicMock
+        import numpy as np
+        from classifiers.seed_ocr.pipeline import SeedOcrResult, extract_seed_from_video
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vpath = Path(tmp) / "tail_test.mp4"
+            writer = cv2.VideoWriter(str(vpath), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (1920, 1080))
+            self.assertTrue(writer.isOpened())
+            try:
+                blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+                modal = blank.copy()
+                # Draw blue Copy button box at (976, 764, 191, 34) in BGR (B=230, G=140, R=30)
+                modal[764:798, 976:1167] = (230, 140, 30)
+                # Real modal frames 15..30, plus a later stray blue false-hit at frames 110..112
+                for idx in range(120):
+                    if 15 <= idx <= 30 or 110 <= idx <= 112:
+                        writer.write(modal)
+                    else:
+                        writer.write(blank)
+            finally:
+                writer.release()
+
+            fake_pipe = MagicMock()
+
+            def _fake_predict(crops, **_kwargs):
+                # First call (latest cluster around 110..112) fails; second call (15..30) succeeds
+                if _fake_predict.calls == 0:
+                    _fake_predict.calls += 1
+                    return [
+                        SeedOcrResult(text="", is_valid_seed=False, confidence=0.10, top_candidates=[])
+                    ] * len(crops)
+                return [
+                    SeedOcrResult(text="SW93B1SV", is_valid_seed=True, confidence=0.99, top_candidates=[("SW93B1SV", 0.99)])
+                ] * len(crops)
+
+            _fake_predict.calls = 0
+            fake_pipe.predict_crops.side_effect = _fake_predict
+            res = extract_seed_from_video(
+                vpath,
+                pipeline=fake_pipe,
+                scan_tail_seconds=20.0,
+                sample_interval_sec=0.5,
+                burst_frames=8,
+            )
+            self.assertIsNotNone(res)
+            self.assertEqual(res.seed, "SW93B1SV")
+            self.assertGreater(res.confidence, 0.90)
+
 
 if __name__ == "__main__":
     unittest.main()

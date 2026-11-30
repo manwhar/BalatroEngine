@@ -96,7 +96,8 @@
   "Cash Out": {
     "label": "Cash Out",
     "filenames": [
-      "cash_out.png"
+      "cash_out.png",
+      "cash_out_generic.png"
     ],
     "rois": [
       [
@@ -118,6 +119,16 @@
         "path": "assets/testing/cash_out/frame_7387_pressed_false.jpg",
         "pressed": false,
         "frame_idx": 7387
+      },
+      {
+        "path": "assets/testing/cash_out/vanilla_sSK_5430_pressed_false.jpg",
+        "pressed": false,
+        "frame_idx": 5430
+      },
+      {
+        "path": "assets/testing/cash_out/vanilla_sSK_5468_pressed_true.jpg",
+        "pressed": true,
+        "frame_idx": 5468
       }
     ],
     "adjusted": true
@@ -159,7 +170,8 @@
   "Next Round": {
     "label": "Next Round",
     "filenames": [
-      "next_round.png"
+      "next_round.png",
+      "next_round_generic.png"
     ],
     "rois": [
       [
@@ -218,6 +230,16 @@
         "path": "assets/testing/next_round/frame_11649_pressed_false.jpg",
         "pressed": false,
         "frame_idx": 11649
+      },
+      {
+        "path": "assets/testing/next_round/vanilla_sSK_5520_pressed_false.jpg",
+        "pressed": false,
+        "frame_idx": 5520
+      },
+      {
+        "path": "assets/testing/next_round/vanilla_sSK_7760_pressed_true.jpg",
+        "pressed": true,
+        "frame_idx": 7760
       }
     ],
     "shadow_dh": -3,
@@ -226,7 +248,8 @@
   "Open Pack": {
     "label": "Open Pack",
     "filenames": [
-      "open.png"
+      "open.png",
+      "open_generic.png"
     ],
     "rois": [
       [
@@ -269,6 +292,26 @@
         "path": "assets/testing/open_pack/frame_23015_pressed_true.jpg",
         "pressed": true,
         "frame_idx": 23015
+      },
+      {
+        "path": "assets/testing/open_pack/vanilla_sSK_7000_pressed_false.jpg",
+        "pressed": false,
+        "frame_idx": 7000
+      },
+      {
+        "path": "assets/testing/open_pack/vanilla_sSK_7005_pressed_true.jpg",
+        "pressed": true,
+        "frame_idx": 7005
+      },
+      {
+        "path": "assets/testing/open_pack/vanilla_JlR_12330_pressed_false.jpg",
+        "pressed": false,
+        "frame_idx": 12330
+      },
+      {
+        "path": "assets/testing/open_pack/vanilla_JlR_12393_pressed_true.jpg",
+        "pressed": true,
+        "frame_idx": 12393
       }
     ],
     "adjusted": true,
@@ -295,7 +338,8 @@
   "Play Hand": {
     "label": "Play Hand",
     "filenames": [
-      "play_hand.png"
+      "play_hand.png",
+      "play_hand_generic.png"
     ],
     "rois": [
       [
@@ -344,6 +388,16 @@
         "path": "assets/testing/play_hand/frame_20351_pressed_true.jpg",
         "pressed": true,
         "frame_idx": 20351
+      },
+      {
+        "path": "assets/testing/play_hand/vanilla_sSK_4615_pressed_false.jpg",
+        "pressed": false,
+        "frame_idx": 4615
+      },
+      {
+        "path": "assets/testing/play_hand/vanilla_sSK_4628_pressed_true.jpg",
+        "pressed": true,
+        "frame_idx": 4628
       }
     ]
   },
@@ -432,7 +486,8 @@
   "Reroll Shop": {
     "label": "Reroll Shop",
     "filenames": [
-      "reroll.png"
+      "reroll.png",
+      "reroll_generic.png"
     ],
     "rois": [
       [
@@ -475,6 +530,11 @@
         "path": "assets/testing/reroll_shop/frame_33550_pressed_false.jpg",
         "pressed": false,
         "frame_idx": 33550
+      },
+      {
+        "path": "assets/testing/reroll_shop/vanilla_sSK_5520_pressed_false.jpg",
+        "pressed": false,
+        "frame_idx": 5520
       }
     ]
   },
@@ -748,7 +808,8 @@
   "Skip Blind": {
     "label": "Skip Blind",
     "filenames": [
-      "skip_blind.png"
+      "skip_blind.png",
+      "skip_blind_generic.png"
     ],
     "rois": [
       [
@@ -807,6 +868,11 @@
         "path": "assets/testing/skip_blind/frame_2009_pressed_false.jpg",
         "pressed": false,
         "frame_idx": 2009
+      },
+      {
+        "path": "assets/testing/skip_blind/vanilla_sSK_3060_pressed_false.jpg",
+        "pressed": false,
+        "frame_idx": 3060
       }
     ]
   },

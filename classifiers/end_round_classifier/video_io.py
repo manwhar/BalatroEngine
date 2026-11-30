@@ -255,52 +255,44 @@ def _read_video_segments_rgb_batch_decord(
             del vr
 
 
-def read_video_segments_rgb_batch(
+def _read_video_segments_cv2_slice(
     video_path: Path | str,
-    segments: Sequence[tuple[int, int]],
+    ordered_segs: Sequence[tuple[int, tuple[int, int]]],
     *,
+    src_fps: float,
+    total_frames: int,
     target_fps: float = TARGET_FPS,
     already_cropped: bool = False,
     roi_base_1080p: dict[str, float] | None = None,
     out_width: int = INPUT_WIDTH,
     out_height: int = INPUT_HEIGHT,
     progress_callback: Callable[[int], None] | None = None,
-) -> tuple[list[torch.Tensor], float, list[list[int]]]:
-    """Decode multiple `[start_frame, end_frame)` segments using OpenCV VideoCapture.
-
-    Uses OpenCV directly because `decord.VideoReader` exhibits H.264 Open-GOP
-    seeking drift on YouTube MP4s (`_read_video_segments_rgb_batch_decord` is
-    kept defined for compatibility).
-    """
-    if not segments:
-        return [], 60.0, []
-
+    cb_lock: threading.Lock | None = None,
+) -> list[tuple[int, torch.Tensor, list[int]]]:
+    """Decodes a monotonic slice of segments via one dedicated `cv2.VideoCapture`."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video: {video_path}")
 
+    results: list[tuple[int, torch.Tensor, list[int]]] = []
     try:
-        src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 60.0)
-        if src_fps <= 0:
-            src_fps = 60.0
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        cap_fps = src_fps if src_fps > 0 else float(cap.get(cv2.CAP_PROP_FPS) or 60.0)
+        if cap_fps <= 0:
+            cap_fps = 60.0
+        cap_total = total_frames if total_frames > 0 else int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
 
-        tensors_out: list[torch.Tensor | None] = [None] * len(segments)
-        indices_out: list[list[int]] = [[] for _ in segments]
-
-        ordered_segs = sorted(enumerate(segments), key=lambda item: (int(item[1][0]), int(item[1][1])))
         cur_pos = 0
         has_started = False
 
         for orig_idx, (raw_start, raw_end) in ordered_segs:
             s_frame = max(0, int(raw_start))
             e_frame = int(raw_end)
-            if total_frames > 0:
-                e_frame = min(total_frames, e_frame)
+            if cap_total > 0:
+                e_frame = min(cap_total, e_frame)
             if e_frame <= s_frame:
                 raise ValueError(f"Empty video segment [{s_frame}, {e_frame}) for {video_path}")
 
-            sampled = resample_frame_indices(s_frame, e_frame, src_fps, target_fps)
+            sampled = resample_frame_indices(s_frame, e_frame, cap_fps, target_fps)
             if not sampled:
                 raise ValueError(f"No frames sampled from [{s_frame}, {e_frame}) in {video_path}")
 
@@ -343,14 +335,103 @@ def read_video_segments_rgb_batch(
                 raise RuntimeError(f"Failed to decode any frames from {video_path} [{s_frame}, {e_frame})")
 
             arr = np.stack(out_frames, axis=0)
-            tensors_out[orig_idx] = torch.from_numpy(np.ascontiguousarray(arr.transpose(0, 3, 1, 2)))
-            indices_out[orig_idx] = actual_indices
+            tensor = torch.from_numpy(np.ascontiguousarray(arr.transpose(0, 3, 1, 2)))
+            results.append((orig_idx, tensor, actual_indices))
             if progress_callback is not None:
-                progress_callback(1)
-
-        return [t for t in tensors_out if t is not None], src_fps, indices_out
+                if cb_lock is not None:
+                    with cb_lock:
+                        progress_callback(1)
+                else:
+                    progress_callback(1)
     finally:
         cap.release()
+
+    return results
+
+
+def read_video_segments_rgb_batch(
+    video_path: Path | str,
+    segments: Sequence[tuple[int, int]],
+    *,
+    target_fps: float = TARGET_FPS,
+    already_cropped: bool = False,
+    roi_base_1080p: dict[str, float] | None = None,
+    out_width: int = INPUT_WIDTH,
+    out_height: int = INPUT_HEIGHT,
+    progress_callback: Callable[[int], None] | None = None,
+    max_workers: int = 6,
+) -> tuple[list[torch.Tensor], float, list[list[int]]]:
+    """Decode multiple `[start_frame, end_frame)` segments in parallel using OpenCV VideoCapture.
+
+    Uses OpenCV directly because `decord.VideoReader` exhibits H.264 Open-GOP
+    seeking drift on YouTube MP4s (`_read_video_segments_rgb_batch_decord` is
+    kept defined for compatibility).
+    """
+    if not segments:
+        return [], 60.0, []
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video: {video_path}")
+    src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 60.0)
+    if src_fps <= 0:
+        src_fps = 60.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    cap.release()
+
+    ordered_segs = sorted(enumerate(segments), key=lambda item: (int(item[1][0]), int(item[1][1])))
+    tensors_out: list[torch.Tensor | None] = [None] * len(segments)
+    indices_out: list[list[int]] = [[] for _ in segments]
+
+    n_workers = min(max(1, int(max_workers)), len(ordered_segs))
+    if len(ordered_segs) < 4 or n_workers <= 1:
+        decoded = _read_video_segments_cv2_slice(
+            video_path,
+            ordered_segs,
+            src_fps=src_fps,
+            total_frames=total_frames,
+            target_fps=target_fps,
+            already_cropped=already_cropped,
+            roi_base_1080p=roi_base_1080p,
+            out_width=out_width,
+            out_height=out_height,
+            progress_callback=progress_callback,
+        )
+    else:
+        k, m = divmod(len(ordered_segs), n_workers)
+        slices = [
+            ordered_segs[i * k + min(i, m) : (i + 1) * k + min(i + 1, m)]
+            for i in range(n_workers)
+        ]
+        cb_lock = threading.Lock()
+        decoded = []
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futures = [
+                pool.submit(
+                    _read_video_segments_cv2_slice,
+                    video_path,
+                    sl,
+                    src_fps=src_fps,
+                    total_frames=total_frames,
+                    target_fps=target_fps,
+                    already_cropped=already_cropped,
+                    roi_base_1080p=roi_base_1080p,
+                    out_width=out_width,
+                    out_height=out_height,
+                    progress_callback=progress_callback,
+                    cb_lock=cb_lock,
+                )
+                for sl in slices
+                if sl
+            ]
+            for fut in futures:
+                decoded.extend(fut.result())
+
+    for orig_idx, tensor, actual_indices in decoded:
+        tensors_out[orig_idx] = tensor
+        indices_out[orig_idx] = actual_indices
+
+    return [t for t in tensors_out if t is not None], src_fps, indices_out
 
 
 def frames_sequence_to_tensor(

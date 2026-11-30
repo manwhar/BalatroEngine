@@ -6,8 +6,10 @@ video frames into batched CV observations and a deterministic `(GameState, RunTr
 sequence.
 
 Scope notes:
-- Starting mid-run is out of scope; replay reconstruction assumes a fresh run
-  starting at Ante 1, Small Blind (`Location.SELECT`).
+- Fresh runs starting at Ante 1 Small Blind (`Location.SELECT`) are the primary path;
+  runs that begin past the Small Blind (such as inside an Ante 1 Buffoon Pack, Shop,
+  Cash Out, or Big Blind Select) are also supported when HUD OCR confirms
+  `ante == 1` and `round == 1`, using the standard fresh-run deck/stake baseline.
 - Endless mode is out of scope; once OCR and simulation agree the ante has
   ticked over to Ante 9, processing stops immediately and truncates to the end
   of Ante 8.
@@ -598,8 +600,10 @@ def plan_action_pipeline(d: dict[str, Any]) -> dict[str, Any]:
     pack_cv_queue: dict[int, ActionType] = {}
     hud_ocr_queue: dict[int, ActionType] = {}
     scheduled_actions: list[ScheduledAction] = []
-    pre_pack_loc: Location | None = None
-    blind_idx_in_ante = 0  # 0=Small, 1=Big, 2=Boss
+    pre_pack_loc: Location | None = Location.SHOP if location == Location.PACK else None
+    blind_idx_in_ante = (
+        1 if location in (Location.PACK, Location.SHOP, Location.CASH_OUT) else 0
+    )  # 0=Small, 1=Big, 2=Boss
 
     for idx, (frame_id, frame_entry, action) in enumerate(parsed_frames):
         button_box = _extract_box(frame_entry)
@@ -1066,6 +1070,8 @@ def _init_diagnostics() -> dict[str, Any]:
         "quarantine_watermark": None,
         "quarantined_downstream_count": 0,
         "stopped_at_ante_9": None,
+        "halted_second_run_frame": None,
+        "early_ante1_start": None,
         "deck_constrained_remaps": 0,
         "face_down_plays_resolved": 0,
         "inferred_cash_outs": 0,
@@ -1157,6 +1163,13 @@ def _print_expressive_report(diag: dict[str, Any]) -> None:
         print(
             f"Filtered false early Cash Out detections (<=15f after held-item click): "
             f"{len(early_co)} (frames {early_co[:10]})"
+        )
+
+    early_start = diag.get("early_ante1_start")
+    if isinstance(early_start, dict):
+        print(
+            f"Early Ante 1 Round 1 start bootstrap: loc={early_start.get('start_location')}, "
+            f"blind={early_start.get('initial_blind')}, money=${early_start.get('initial_money')}"
         )
 
     missing_frames = diag.get("missing_frames", [])
@@ -2018,8 +2031,10 @@ def _preserve_flickering_jokers(
     obs_jokers: Sequence[Joker],
     prev_jokers: Sequence[Joker],
     next_obs_joker_counts: Counter[Any],
+    *,
+    allow_drop_unconfirmed_swaps: bool = True,
 ) -> list[Joker]:
-    """Restores transient missing Jokers (e.g. END_ROUND modal fade) in original slot order."""
+    """Restores transient missing Jokers (e.g. shimmer/fade) and drops 1-frame swap ghosts."""
     effective = list(obs_jokers)
     obs_counts = Counter(j.name for j in effective)
     prev_counts = Counter(j.name for j in prev_jokers)
@@ -2029,6 +2044,31 @@ def _preserve_flickering_jokers(
         if obs_counts[name] < expected_keep:
             missing[name] = expected_keep - obs_counts[name]
     if missing:
+        drop_budget = sum(missing.values())
+        if allow_drop_unconfirmed_swaps and drop_budget > 0:
+            # Drop unconfirmed non-Negative extra detections (e.g. 1-frame Foil shimmer swap)
+            # before restoring the missing prev_jokers so a 5-slot bar doesn't inflate to 6.
+            seen_counts: Counter[Any] = Counter()
+            drop_indices: list[int] = []
+            for idx, oj in enumerate(effective):
+                is_extra = seen_counts[oj.name] >= prev_counts[oj.name]
+                unconfirmed_next = (
+                    next_obs_joker_counts[oj.name] <= prev_counts[oj.name]
+                )
+                if (
+                    is_extra
+                    and unconfirmed_next
+                    and oj.edition != Edition.NEGATIVE
+                    and len(drop_indices) < drop_budget
+                ):
+                    drop_indices.append(idx)
+                else:
+                    seen_counts[oj.name] += 1
+            if drop_indices:
+                drop_set = set(drop_indices)
+                effective = [
+                    oj for idx, oj in enumerate(effective) if idx not in drop_set
+                ]
         for orig_idx, prev_j in enumerate(prev_jokers):
             if missing[prev_j.name] > 0:
                 effective.insert(min(orig_idx, len(effective)), copy.deepcopy(prev_j))
@@ -2057,6 +2097,9 @@ def _looks_like_face_down_joker_bar(
     obs_joker_counts: Counter[Any],
     held_jokers: Sequence[Joker],
     location: Location,
+    *,
+    ante: int | None = None,
+    next_obs_joker_counts: Counter[Any] | None = None,
 ) -> bool:
     """Detects Amber Acorn / face-down joker bars when blind tracking missed Amber Acorn."""
     if location != Location.BLIND or len(held_jokers) < 2:
@@ -2069,6 +2112,16 @@ def _looks_like_face_down_joker_bar(
         max(0, cnt - obs_joker_counts.get(name, 0)) for name, cnt in held_counts.items()
     )
     if missing_total >= 3 and sum(obs_joker_counts.values()) >= len(held_jokers) - 1:
+        return True
+    # Non-Red deck backs (e.g. Black Deck) produce 0 YOLO boxes when Amber Acorn flips all jokers.
+    if (
+        ante is not None
+        and ante >= 8
+        and len(held_jokers) >= 3
+        and sum(obs_joker_counts.values()) == 0
+        and next_obs_joker_counts is not None
+        and sum(next_obs_joker_counts.values()) == 0
+    ):
         return True
     return False
 
@@ -2119,12 +2172,41 @@ def _sync_bars_into_state(
             next_obs_joker_counts,
         )
         effective_obs_jokers = (
-            _preserve_flickering_jokers(obs_jokers, prev_jokers, next_obs_joker_counts)
+            _preserve_flickering_jokers(
+                obs_jokers,
+                prev_jokers,
+                next_obs_joker_counts,
+                allow_drop_unconfirmed_swaps=(action.type != ActionType.SELL_CARD),
+            )
             if preserve_joker_flickers
             and next_obs_joker_counts is not None
             and prev_jokers
             else obs_jokers
         )
+        if (
+            action.type != ActionType.SELL_CARD
+            and state.inventory is not None
+            and next_obs_joker_counts is not None
+            and len(effective_obs_jokers) > state.inventory.max_jokers
+        ):
+            prev_j_counts = Counter(j.name for j in prev_jokers)
+            kept_obs_j: list[Joker] = []
+            seen_j_counts: Counter[Any] = Counter()
+            for oj in effective_obs_jokers:
+                is_extra = seen_j_counts[oj.name] >= prev_j_counts[oj.name]
+                unconfirmed_next = (
+                    next_obs_joker_counts[oj.name] <= prev_j_counts[oj.name]
+                )
+                if (
+                    is_extra
+                    and unconfirmed_next
+                    and oj.edition != Edition.NEGATIVE
+                    and len(kept_obs_j) >= state.inventory.max_jokers
+                ):
+                    continue
+                kept_obs_j.append(oj)
+                seen_j_counts[oj.name] += 1
+            effective_obs_jokers = kept_obs_j
 
         if state.inventory and state.inventory.jokers:
             eff_joker_counts = Counter(j.name for j in effective_obs_jokers)
@@ -2133,7 +2215,11 @@ def _sync_bars_into_state(
                 and not state.boss_disabled
                 and any(j.facing_back for j in state.inventory.jokers)
             ) or _looks_like_face_down_joker_bar(
-                eff_joker_counts, state.inventory.jokers, state.location
+                eff_joker_counts,
+                state.inventory.jokers,
+                state.location,
+                ante=state.ante,
+                next_obs_joker_counts=next_obs_joker_counts,
             ):
                 # Amber Acorn flips owned jokers face-down, hiding their faces from CV;
                 # Stage 2 forces red card backs into bogus classes so preserve tracked jokers.
@@ -2309,7 +2395,10 @@ def _sync_bars_into_state(
                         inflation=state.inflation,
                         astronomer=has_astro,
                     )
-                    if est_cost > 0 and abs((state.money - int(hud_money_val)) - est_cost) <= 1:
+                    if (
+                        est_cost > 0
+                        and abs((state.money - int(hud_money_val)) - est_cost) <= 1
+                    ):
                         state.money -= est_cost
                         gained_cons = []
                         diag["inferred_joker_buys"] += 1
@@ -3600,8 +3689,25 @@ def _scan_and_quarantine_corrupted_segments(
         if u_adds_by_step[s] >= 2:
             _flag_step(s, "unexpected_deck_addition")
     for b_start, b_end in bounded_deck_ranges:
-        for s in range(b_start, b_end):
-            _flag_step(s, "deck_drift_before_full_deck_resync")
+        sync_rec = step_records[b_end]
+        span_clean_of_other_deck_triggers = not any(
+            step_records[k].get("unobserved_deck_tarot")
+            or step_records[k].get("fd_deck_tarot")
+            or step_records[k].get("hand_over_15")
+            or step_records[k].get("unexplained_cons")
+            or step_records[k].get("large_ocr_override")
+            for k in range(b_start, b_end + 1)
+        )
+        if (
+            sync_rec.get("full_deck_sync_phantom_only")
+            and span_clean_of_other_deck_triggers
+        ):
+            for s in range(b_start, b_end):
+                if u_adds_by_step[s] > 0:
+                    _flag_step(s, "unexpected_deck_addition")
+        else:
+            for s in range(b_start, b_end):
+                _flag_step(s, "deck_drift_before_full_deck_resync")
 
     # Scope B (round-scoped through end of current round)
     round_scoped_reasons = (
@@ -4044,6 +4150,88 @@ def _read_valid_hud_ante(hud_out: Any) -> int | None:
     return ante_int if 1 <= ante_int <= 39 else None
 
 
+def _detect_early_ante1_mid_start(
+    scheduled_actions: Sequence[ScheduledAction],
+    hud_res_by_frame: dict[int, Any],
+) -> dict[str, Any] | None:
+    """Detects a recording starting in Ante 1 Round 1 (past Small Blind or mid-Blind) via HUD OCR."""
+    if not scheduled_actions:
+        return None
+
+    start_loc = scheduled_actions[0].ambient_location
+    obs_ante: int | None = None
+    obs_round: int | None = None
+    obs_money: int | None = None
+    obs_hands: int | None = None
+    obs_discards: int | None = None
+    obs_blind_target: int | float | None = None
+
+    checked = 0
+    for sa in scheduled_actions:
+        if sa.action_type in (ActionType.SORT_RANK, ActionType.SORT_SUIT):
+            continue
+        checked += 1
+        hud_out = hud_res_by_frame.get(sa.target_frame)
+        if hud_out is not None:
+            if obs_ante is None:
+                obs_ante = _read_valid_hud_ante(hud_out)
+            if obs_round is None:
+                raw_round = _get_hud_val(hud_out, "hud_round")
+                if raw_round is not None:
+                    try:
+                        r_int = int(raw_round)
+                    except (TypeError, ValueError):
+                        r_int = -1
+                    if 0 <= r_int <= 99:
+                        obs_round = r_int
+            if obs_money is None:
+                raw_money = _get_hud_val(hud_out, "hud_money")
+                if raw_money is not None:
+                    try:
+                        obs_money = int(raw_money)
+                    except (TypeError, ValueError):
+                        pass
+            if obs_hands is None:
+                raw_hands = _get_hud_val(hud_out, "hud_hands")
+                if raw_hands is not None:
+                    try:
+                        obs_hands = int(raw_hands)
+                    except (TypeError, ValueError):
+                        pass
+            if obs_discards is None:
+                raw_discards = _get_hud_val(hud_out, "hud_discards")
+                if raw_discards is not None:
+                    try:
+                        obs_discards = int(raw_discards)
+                    except (TypeError, ValueError):
+                        pass
+            if obs_blind_target is None:
+                obs_blind_target = _get_hud_val(hud_out, "hud_blind_target")
+
+        if (obs_ante is not None and obs_round is not None) or checked >= 6:
+            break
+        if sa.action_type in (
+            ActionType.SELECT_BLIND,
+            ActionType.SKIP_BLIND,
+            ActionType.END_ROUND,
+            ActionType.CASH_OUT,
+        ):
+            break
+
+    if obs_ante != 1 or obs_round != 1:
+        return None
+
+    return {
+        "start_location": start_loc,
+        "hud_ante": 1,
+        "hud_round": 1,
+        "hud_money": obs_money,
+        "hud_hands": obs_hands,
+        "hud_discards": obs_discards,
+        "hud_blind_target": obs_blind_target,
+    }
+
+
 def _sim_is_in_ante_9(state: GameState) -> bool:
     """Returns True once the simulated run has reached Ante 9 / Endless Mode."""
     return state.ante >= 9 or _effective_ante(state) >= 9
@@ -4262,25 +4450,74 @@ def _rescan_unexpected_shop_windows(
     if not active_tmpls:
         return None, stats
 
+    workers = max(1, int(getattr(cfg, "max_workers", 4)))
+    gpu_matched_by_frame: dict[int, tuple[Any, Any, dict[str, Any]]] = {}
+    try:
+        import torch
+        from matcher_gpu import GpuMatcher
+
+        if (
+            torch.cuda.is_available()
+            and cfg.coarse_to_fine
+            and cfg.matching_method == cv2.TM_CCORR_NORMED
+            and len(candidate_frames) >= 8
+        ):
+            gpu_matcher = GpuMatcher("cuda", cfg)
+            valid_fids = [fid for fid in candidate_frames if imgs.get(fid) is not None]
+            for start_i in range(0, len(valid_fids), 64):
+                chunk_fids = valid_fids[start_i : start_i + 64]
+                chunk_imgs = [imgs[fid] for fid in chunk_fids]
+                grays = [cv2.cvtColor(im, cv2.COLOR_BGR2GRAY) for im in chunk_imgs]
+                halves = [
+                    cv2.resize(
+                        g,
+                        (g.shape[1] // 2, g.shape[0] // 2),
+                        interpolation=cv2.INTER_NEAREST,
+                    )
+                    for g in grays
+                ]
+                gpu_frames = list(zip(chunk_imgs, grays, halves))
+                matched_list = gpu_matcher.match(gpu_frames, active_tmpls)
+                for fid, g, h, m in zip(chunk_fids, grays, halves, matched_list):
+                    gpu_matched_by_frame[fid] = (g, h, m)
+    except Exception:
+        gpu_matched_by_frame = {}
+
     def _scan_one(f_idx: int) -> tuple[int, str | None, list[int] | None]:
         img = imgs.get(f_idx)
         if img is None:
             return f_idx, None, None
-        img_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        img_gray_half = (
-            cv2.resize(
-                img_gray,
-                (img_gray.shape[1] // 2, img_gray.shape[0] // 2),
-                interpolation=cv2.INTER_NEAREST,
+        cached_gpu = gpu_matched_by_frame.get(f_idx)
+        if cached_gpu is not None:
+            img_gray, img_gray_half, gpu_matches = cached_gpu
+        else:
+            img_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            img_gray_half = (
+                cv2.resize(
+                    img_gray,
+                    (img_gray.shape[1] // 2, img_gray.shape[0] // 2),
+                    interpolation=cv2.INTER_NEAREST,
+                )
+                if cfg.coarse_to_fine
+                else None
             )
-            if cfg.coarse_to_fine
-            else None
-        )
+            gpu_matches = {}
         best_conf = -1.0
         best_name: str | None = None
         best_box: list[int] | None = None
         for t in active_tmpls:
-            res = eval_tmpl(t, img, img_gray, cfg, img_gray_half=img_gray_half)
+            m_val = gpu_matches.get(t.name)
+            if m_val is not None:
+                res = eval_tmpl(
+                    t,
+                    img,
+                    img_gray,
+                    cfg,
+                    img_gray_half=img_gray_half,
+                    matched=m_val,
+                )
+            else:
+                res = eval_tmpl(t, img, img_gray, cfg, img_gray_half=img_gray_half)
             if res.found and res.clicked:
                 cand_conf = (
                     float(res.match.confidence) if res.match is not None else 1.0
@@ -4291,7 +4528,6 @@ def _rescan_unexpected_shop_windows(
                     best_box = list(res.box) if res.box is not None else None
         return f_idx, best_name, best_box
 
-    workers = max(1, int(getattr(cfg, "max_workers", 4)))
     if workers > 1 and len(candidate_frames) > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             scan_results = list(pool.map(_scan_one, candidate_frames))
@@ -4449,6 +4685,142 @@ def _build_run_trajectory_with_plan(
         location=Location.SELECT,
         apply_deck_stake_on_init=True,
     )
+    init_shop_visit_active = False
+    init_shop_visit_opens = 0
+    early_start = _detect_early_ante1_mid_start(scheduled_actions, hud_res_by_frame)
+    if early_start is not None:
+        start_loc = early_start["start_location"]
+        if (
+            early_start["hud_money"] is not None
+            and 0 <= int(early_start["hud_money"]) <= 100
+        ):
+            state.money = int(early_start["hud_money"])
+        if start_loc == Location.PACK:
+            state.location = Location.PACK
+            state.pre_pack_location = Location.SHOP
+            state.ante = 1
+            state.round = 2
+            state.round_advanced = True
+            state.current_blind = BlindName.SMALL
+            state.pending_blind_advance = True
+            init_shop_visit_active = True
+            init_shop_visit_opens = 1
+        elif start_loc == Location.SHOP:
+            state.location = Location.SHOP
+            state.ante = 1
+            state.round = 2
+            state.round_advanced = True
+            state.current_blind = BlindName.SMALL
+            state.pending_blind_advance = True
+            init_shop_visit_active = True
+            init_shop_visit_opens = 1
+        elif start_loc == Location.CASH_OUT:
+            state.location = Location.BLIND
+            state.ante = 1
+            state.round = 2
+            state.round_advanced = True
+            state.current_blind = BlindName.SMALL
+            state.round_won = True
+            state.pending_blind_advance = False
+        elif start_loc == Location.SELECT:
+            state.location = Location.SELECT
+            state.ante = 1
+            state.round = 2
+            state.round_advanced = True
+            state.current_blind = BlindName.BIG
+            state.pending_blind_advance = False
+            state.target_chips = state.compute_target_chips()
+        elif start_loc == Location.BLIND:
+            state.location = Location.BLIND
+            state.ante = 1
+            state.round = 1
+            state.round_advanced = False
+            state.current_blind = BlindName.SMALL
+            state.pending_blind_advance = False
+            state.target_chips = state.compute_target_chips()
+            if early_start["hud_hands"] is not None and early_start["hud_hands"] >= 0:
+                state.hands_left = int(early_start["hud_hands"])
+            if (
+                early_start["hud_discards"] is not None
+                and early_start["hud_discards"] >= 0
+            ):
+                state.discards_left = int(early_start["hud_discards"])
+
+        if scheduled_actions and state.inventory is not None:
+            shop_out0 = shop_res_by_frame.get(scheduled_actions[0].target_frame)
+            if shop_out0 is not None:
+                obs_j0 = _convert_items_of_type(
+                    [
+                        rj
+                        for rj in (getattr(shop_out0, "joker_bar", None) or ())
+                        if _is_high_conf_bar_det(rj)
+                    ],
+                    Joker,
+                )
+                if obs_j0 and not state.inventory.jokers:
+                    for oj in obs_j0:
+                        new_j = copy.deepcopy(oj)
+                        state.inventory.jokers.append(new_j)
+                        on_joker_added(state, new_j)
+                    state.ensure_joker_ids()
+
+                if state.inventory.consumables:
+                    obs_c0 = _convert_items_of_type(
+                        [
+                            rc
+                            for rc in (getattr(shop_out0, "consumeables", None) or ())
+                            if _is_high_conf_bar_det(rc)
+                        ],
+                        (Tarot, Planet, Spectral),
+                    )
+                    c0_counts = Counter(_consumable_sig(c) for c in obs_c0)
+                    init_c_counts = Counter(
+                        _consumable_sig(c) for c in state.inventory.consumables
+                    )
+                    if any(
+                        init_c_counts[sig] > c0_counts[sig] for sig in init_c_counts
+                    ):
+                        next_shop_out = next(
+                            (
+                                shop_res_by_frame.get(act_nxt.target_frame)
+                                for act_nxt in scheduled_actions[1:]
+                                if shop_res_by_frame.get(act_nxt.target_frame)
+                                is not None
+                            ),
+                            None,
+                        )
+                        confirmed_gone = next_shop_out is None
+                        if next_shop_out is not None:
+                            obs_c1 = _convert_items_of_type(
+                                [
+                                    rc
+                                    for rc in (
+                                        getattr(next_shop_out, "consumeables", None)
+                                        or ()
+                                    )
+                                    if _is_high_conf_bar_det(rc)
+                                ],
+                                (Tarot, Planet, Spectral),
+                            )
+                            c1_counts = Counter(_consumable_sig(c) for c in obs_c1)
+                            confirmed_gone = all(
+                                init_c_counts[sig] > c1_counts[sig]
+                                for sig in init_c_counts
+                                if init_c_counts[sig] > c0_counts[sig]
+                            )
+                        if confirmed_gone:
+                            state.inventory.consumables = [
+                                copy.deepcopy(c) for c in obs_c0
+                            ]
+
+        if diag is not None:
+            diag["early_ante1_start"] = {
+                "start_location": start_loc.value,
+                "hud_ante": 1,
+                "hud_round": 1,
+                "initial_blind": state.current_blind.value,
+                "initial_money": state.money,
+            }
     trajectory = RunTrajectory()
     step_records: list[dict[str, Any]] = []
     _tracked_diag_keys = (
@@ -4482,6 +4854,18 @@ def _build_run_trajectory_with_plan(
         new_slices = {k: diag[k][_diag_cursor[k] :] for k in _tracked_diag_keys}
         for k in _tracked_diag_keys:
             _diag_cursor[k] = len(diag[k])
+        fd_sum = (
+            act.metadata.get("full_deck_synced")
+            if act is not None
+            and isinstance(act.metadata.get("full_deck_synced"), dict)
+            else None
+        )
+        fd_phantom_only = bool(
+            fd_sum is not None
+            and int(fd_sum.get("added", 0)) == 0
+            and int(fd_sum.get("updated", 0)) == 0
+            and int(fd_sum.get("removed", 0)) > 0
+        )
         step_records.append(
             {
                 "step_idx": len(trajectory.deltas) - 1,
@@ -4491,6 +4875,7 @@ def _build_run_trajectory_with_plan(
                 "hand_over_15": bool(new_slices["hand_size_over_15_actions"]),
                 "unexpected_adds": int(unexpected_adds),
                 "full_deck_synced": bool(full_deck_synced),
+                "full_deck_sync_phantom_only": fd_phantom_only,
                 "unobserved_deck_tarot": bool(unobserved_deck_tarot),
                 "fd_deck_tarot": bool(fd_deck_tarot),
                 "unexplained_joker": [
@@ -4566,6 +4951,28 @@ def _build_run_trajectory_with_plan(
             trigger_sa_idx=cur_sa_idx,
             total_scheduled=len(scheduled_actions),
         )
+        return True
+
+    def _maybe_halt_second_run(
+        cur_sa_idx: int, cur_sa: ScheduledAction, cur_hud_out: Any
+    ) -> bool:
+        if state.ante < 2 or state.round < 3:
+            return False
+        cur_a = _read_valid_hud_ante(cur_hud_out)
+        cur_r = _get_hud_val(cur_hud_out, "hud_round")
+        if cur_a != 1 or cur_r not in (0, 1):
+            return False
+        if cur_sa_idx + 1 >= len(scheduled_actions):
+            return False
+        nxt_hud = hud_res_by_frame.get(scheduled_actions[cur_sa_idx + 1].target_frame)
+        nxt_a = _read_valid_hud_ante(nxt_hud)
+        nxt_r = _get_hud_val(nxt_hud, "hud_round")
+        if nxt_a != 1 or nxt_r not in (0, 1):
+            return False
+        if expressive and hasattr(action_iter, "close"):
+            action_iter.close()
+        if diag is not None:
+            diag["halted_second_run_frame"] = cur_sa.frame_id
         return True
 
     _record_tracked_step(state, None)
@@ -4682,11 +5089,11 @@ def _build_run_trajectory_with_plan(
     shop_todo_unbought: list[PokerHand] = []
     pack_todo_ctx: tuple[int, int, int] | None = None
     pack_todo_unbought: list[PokerHand] = []
-    shop_visit_active = False
+    shop_visit_active = init_shop_visit_active
     shop_visit_cashout_frame: int | None = None
     last_shop_obs: dict[str, Any] | None = None
     shop_visit_actions: list[ActionType] = []
-    shop_visit_opens = 0
+    shop_visit_opens = init_shop_visit_opens
 
     fd_obs_idx = 0
     deck_suspect = False
@@ -4876,7 +5283,9 @@ def _build_run_trajectory_with_plan(
     for sa_idx, sa in action_iter:
         hud_peek = hud_res_by_frame.get(sa.target_frame)
         cur_hud_ante = _read_valid_hud_ante(hud_peek)
-        if _maybe_halt_ante_9(sa_idx, sa, cur_hud_ante):
+        if _maybe_halt_ante_9(sa_idx, sa, cur_hud_ante) or _maybe_halt_second_run(
+            sa_idx, sa, hud_peek
+        ):
             halted_ante_9 = True
             break
 
@@ -5390,7 +5799,11 @@ def _build_run_trajectory_with_plan(
             ) or (
                 state.inventory is not None
                 and _looks_like_face_down_joker_bar(
-                    cur_joker_counts, state.inventory.jokers, state.location
+                    cur_joker_counts,
+                    state.inventory.jokers,
+                    state.location,
+                    ante=state.ante,
+                    next_obs_joker_counts=next_joker_counts,
                 )
             )
             ankh_hex_cooldown = (
@@ -5595,7 +6008,9 @@ def _build_run_trajectory_with_plan(
                             held_j_counts[j_name] += 1
 
                 prev_shop_cons = [
-                    c for c in state.shop_cards if isinstance(c, (Tarot, Planet, Spectral))
+                    c
+                    for c in state.shop_cards
+                    if isinstance(c, (Tarot, Planet, Spectral))
                 ]
                 if prev_shop_cons:
                     cur_shop_cons_counts = Counter(
@@ -6930,9 +7345,7 @@ def _build_run_trajectory_with_plan(
                     step_unexpected_adds += added_post
                     phantom_deck_adds_since_sync += added_post
                     phantom_deck_add_ids.update(
-                        c.id
-                        for c in state.full_deck[pre_post_sort_len:]
-                        if c.id != 0
+                        c.id for c in state.full_deck[pre_post_sort_len:] if c.id != 0
                     )
                     diag["unexpected_deck_additions"].append(
                         (action.frame_idx, action.type.value, added_post)

@@ -717,6 +717,200 @@ class TestVodMetadataAndBatchPipeline(unittest.TestCase):
             self.assertEqual(report_off["counts"]["processed"], 2)
             self.assertEqual(report_off["counts"]["skipped"], 1)
 
+    def test_processed_runs_json_registry_main_safeguard_and_random_sampler(self) -> None:
+        from tools.run_random_vods import select_random_urls
+        from vod_pipeline.runner import load_processed_runs, record_processed_run
+        import main as main_mod
+
+        raw_item = {
+            "id": "reg123",
+            "webpage_url": "https://www.youtube.com/watch?v=reg123",
+            "title": "Ghost Deck Gold Stake Winner",
+            "description": "Ghost Deck:\n\n7K9MP2QT",
+            "duration": 2400,
+        }
+
+        def fake_fetch(urls, cfg):
+            return [(raw_item, extract_run_metadata(raw_item))]
+
+        dl_calls: list[str] = []
+
+        def fake_download(url, vid, ddir, cfg, stop_ev):
+            dl_calls.append(vid)
+            p = ddir / f"{vid}.mp4"
+            p.write_bytes(b"mp4")
+            return p
+
+        def fake_process(vpath, meta, cfg, **kwargs):
+            traj_out = cfg.work_dir / "trajectories" / f"{meta.video_id}_trajectory.json"
+            traj_out.write_text("{}", encoding="utf-8")
+            return {"trajectory_json": str(traj_out), "num_steps": 10}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "output" / "prod"
+            cfg1 = PipelineConfig(work_dir=out_dir, resume=True, min_duration_sec=0.0)
+            rep1 = run_batch_pipeline(
+                [raw_item["webpage_url"]],
+                cfg1,
+                fetch_metadata_fn=fake_fetch,
+                download_fn=fake_download,
+                process_fn=fake_process,
+            )
+            self.assertEqual(rep1["counts"]["processed"], 1)
+            reg_path = Path(rep1["processed_runs_json"])
+            self.assertEqual(reg_path, out_dir / "processed_runs.json")
+            reg = load_processed_runs(reg_path)
+            self.assertIn("reg123", reg)
+            self.assertEqual(reg["reg123"]["seed"], "7K9MP2QT")
+            self.assertEqual(reg["reg123"]["deck"], "Ghost Deck")
+            self.assertEqual(reg["reg123"]["stake"], "Gold Stake")
+            self.assertEqual(reg["reg123"]["video_url"], raw_item["webpage_url"])
+            self.assertEqual(reg["reg123"]["video_title"], raw_item["title"])
+
+            # Delete trajectory file while keeping processed_runs.json -> resume=True still skips!
+            (out_dir / "trajectories" / "reg123_trajectory.json").unlink()
+            rep2 = run_batch_pipeline(
+                [raw_item["webpage_url"]],
+                cfg1,
+                fetch_metadata_fn=fake_fetch,
+                download_fn=fake_download,
+                process_fn=fake_process,
+            )
+            self.assertEqual(rep2["counts"]["skipped"], 1)
+            self.assertEqual(rep2["skipped"][0]["skip_reason"], "already_processed")
+            self.assertEqual(len(dl_calls), 1)
+
+            # resume=False reprocesses even when in processed_runs.json
+            cfg_re = PipelineConfig(work_dir=out_dir, resume=False, min_duration_sec=0.0)
+            rep3 = run_batch_pipeline(
+                [raw_item["webpage_url"]],
+                cfg_re,
+                fetch_metadata_fn=fake_fetch,
+                download_fn=fake_download,
+                process_fn=fake_process,
+            )
+            self.assertEqual(rep3["counts"]["processed"], 1)
+            self.assertEqual(len(dl_calls), 2)
+
+            # main.py safeguard skips video in processed_runs.json unless --reprocess is passed
+            parser = main_mod.build_cli_parser()
+            args_skip = parser.parse_args(
+                [
+                    "--input-video",
+                    str(out_dir / "downloads" / "reg123.mp4"),
+                    "--processed-runs-json",
+                    str(reg_path),
+                    "--skip-post-processing",
+                ]
+            )
+            res_skip = main_mod.run_end_to_end(args_skip)
+            self.assertTrue(res_skip.get("skipped"))
+            self.assertEqual(res_skip.get("reason"), "already_processed")
+            self.assertEqual(res_skip.get("video_id"), "reg123")
+
+            args_re = parser.parse_args(
+                [
+                    "--input-video",
+                    str(out_dir / "downloads" / "reg123.mp4"),
+                    "--processed-runs-json",
+                    str(reg_path),
+                    "--reprocess",
+                    "--skip-post-processing",
+                ]
+            )
+            with patch("main.detect_video_actions", return_value=({"key": {}, "frames": {}}, "mock_actions.json")) as mock_s1:
+                res_re = main_mod.run_end_to_end(args_re)
+            self.assertFalse(res_re.get("skipped", False))
+            self.assertEqual(mock_s1.call_count, 1)
+
+            # Test select_random_urls excludes processed IDs unless reprocess=True
+            pool = [
+                "https://www.youtube.com/watch?v=reg123",
+                "https://www.youtube.com/watch?v=unproc1",
+                "https://www.youtube.com/watch?v=unproc2",
+                "https://www.youtube.com/watch?v=unproc1",  # duplicate
+            ]
+            sampled = select_random_urls(pool, 5, processed_ids={"reg123"}, reprocess=False, rng_seed=42)
+            self.assertEqual(len(sampled), 2)
+            self.assertNotIn("https://www.youtube.com/watch?v=reg123", sampled)
+
+            sampled_re = select_random_urls(pool, 3, processed_ids={"reg123"}, reprocess=True, rng_seed=42)
+            self.assertEqual(len(sampled_re), 3)
+            self.assertIn("https://www.youtube.com/watch?v=reg123", sampled_re)
+
+    def test_overall_progress_bar_and_quiet_flag_wiring(self) -> None:
+        import main as main_mod
+        from vod_pipeline.runner import process_downloaded_video
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "batch"
+            (work_dir / "actions").mkdir(parents=True, exist_ok=True)
+            (work_dir / "trajectories").mkdir(parents=True, exist_ok=True)
+            (work_dir / "downloads").mkdir(parents=True, exist_ok=True)
+            vid_path = work_dir / "downloads" / "q111.mp4"
+            vid_path.write_bytes(b"mp4")
+            traj_path = work_dir / "trajectories" / "q111_trajectory.json"
+            traj_path.write_text("{}", encoding="utf-8")
+
+            meta = extract_run_metadata(
+                {"id": "q111", "title": "Red Deck Gold Stake", "description": "Seed: QWER1234", "duration": 2000},
+                url="https://www.youtube.com/watch?v=q111",
+            )
+            quiet_flags: list[bool] = []
+
+            def fake_end_to_end(args):
+                quiet_flags.append(bool(args.quiet))
+                return {"actions_json": "a.json", "trajectory_json": str(traj_path), "trajectory": None, "state": None}
+
+            with patch.object(main_mod, "run_end_to_end", side_effect=fake_end_to_end):
+                process_downloaded_video(vid_path, meta, PipelineConfig(work_dir=work_dir, expressive=False))
+                process_downloaded_video(vid_path, meta, PipelineConfig(work_dir=work_dir, expressive=True))
+
+            self.assertEqual(quiet_flags, [True, False])
+
+            # Overall tqdm progress bar advances once per eligible video when expressive=False
+            records = [
+                extract_run_metadata(
+                    {"id": f"v{i}", "title": "Red Deck Gold Stake", "description": "Seed: AAAA1111", "duration": 2000},
+                    url=f"https://www.youtube.com/watch?v=v{i}",
+                )
+                for i in range(3)
+            ]
+
+            def fake_fetch(_urls, _cfg):
+                return [({}, r) for r in records]
+
+            def fake_dl(_u, vid, ddir, _c, _ev):
+                if vid == "v1":
+                    raise RuntimeError("dl fail")
+                p = ddir / f"{vid}.mp4"
+                p.write_bytes(b"mp4")
+                return p
+
+            def fake_proc(_vp, m, c):
+                if m.video_id == "v2":
+                    raise RuntimeError("proc fail")
+                t = c.work_dir / "trajectories" / f"{m.video_id}_trajectory.json"
+                t.write_text("{}", encoding="utf-8")
+                return {"trajectory_json": str(t), "num_steps": 3}
+
+            with patch("vod_pipeline.runner.tqdm") as mock_tqdm:
+                fake_bar = mock_tqdm.return_value
+                rep = run_batch_pipeline(
+                    [r.url for r in records],
+                    PipelineConfig(work_dir=work_dir, resume=False, expressive=False, min_duration_sec=0.0),
+                    fetch_metadata_fn=fake_fetch,
+                    download_fn=fake_dl,
+                    process_fn=fake_proc,
+                )
+
+            self.assertEqual(rep["counts"]["eligible"], 3)
+            self.assertEqual(fake_bar.update.call_count, 3)
+            mock_tqdm.assert_called_once()
+            self.assertFalse(mock_tqdm.call_args.kwargs["disable"])
+            self.assertEqual(mock_tqdm.call_args.kwargs["total"], 3)
+            fake_bar.close.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

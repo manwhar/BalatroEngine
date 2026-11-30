@@ -12,12 +12,14 @@ import time
 from typing import Any, Sequence
 
 import cv2
+import numpy as np
 from tqdm import tqdm
 
 from config import Config, configure_logging
 from tools.debug_plotter import plot
 from eval_template import detect_view_deck_tab_mode, eval, format_timestamp
-from frame import iter_video_frames
+from frame import VideoFrame, iter_video_frames
+from matcher_gpu import TOLERANCE, GpuMatcher
 from post_processing import (
     build_run_trajectory,
     default_trajectory_output_path,
@@ -66,13 +68,34 @@ def get_expected_frame_count(config: Config) -> int | None:
     return math.ceil(frame_span / step)
 
 
+def _grayscale(image: Any, half: bool) -> tuple[Any, Any]:
+    """Converts a BGR frame to grayscale and optional half-resolution grayscale."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    if not half:
+        return gray, None
+    return gray, cv2.resize(
+        gray, (gray.shape[1] // 2, gray.shape[0] // 2), interpolation=cv2.INTER_NEAREST
+    )
+
+
+def _prepare_frame_images(video_frame: Any, half: bool) -> tuple[Any, Any, Any]:
+    """Resolves BGR (converting deferred NV12 when present), grayscale, and optional half-res grayscale."""
+    img_bgr = video_frame.image
+    if img_bgr is None and getattr(video_frame, "nv12", None) is not None:
+        img_bgr = cv2.cvtColor(video_frame.nv12, cv2.COLOR_YUV2BGR_NV12)
+    gray, gray_half = _grayscale(img_bgr, half)
+    return img_bgr, gray, gray_half
+
+
 def _process_frame(
     video_frame: Any,
     active_templates: Sequence[Any],
     template_key: dict[str, int],
     config: Config,
     logger: logging.Logger,
+    prepared: tuple[Any, Any, Any, dict[str, Any]] | None = None,
 ) -> tuple[int, list, dict[str, float], dict | None, str | None]:
+    """Processes one frame using precomputed BGR/gray images and GPU matches when supplied."""
     frame_idx = video_frame.index
     need_ts = config.debug_plot or config.setup_mode
     ts_str = (
@@ -83,16 +106,13 @@ def _process_frame(
         logger.info(f"Processing frame {frame_idx}...")
 
     t0 = time.perf_counter()
-    img_gray = cv2.cvtColor(video_frame.image, cv2.COLOR_BGR2GRAY)
-    img_gray_half = (
-        cv2.resize(
-            img_gray,
-            (img_gray.shape[1] // 2, img_gray.shape[0] // 2),
-            interpolation=cv2.INTER_NEAREST,
+    if prepared is not None:
+        img_bgr, img_gray, img_gray_half, gpu_matches = prepared
+    else:
+        img_bgr, img_gray, img_gray_half = _prepare_frame_images(
+            video_frame, config.coarse_to_fine and not need_ts
         )
-        if config.coarse_to_fine and not need_ts
-        else None
-    )
+        gpu_matches = {}
     t1 = time.perf_counter()
 
     matches = []
@@ -102,14 +122,17 @@ def _process_frame(
     cash_out_box: list[int] | None = None
     cash_out_present = False
     open_pack_present = False
+    clicked_scores: list[float] = []
+    close_call = False
     for template in active_templates:
         result = eval(
             template,
-            video_frame.image,
+            img_bgr,
             img_gray,
             config,
             video_timestamp_str=ts_str,
             img_gray_half=img_gray_half,
+            matched=gpu_matches.get(template.name),
         )
         # When "Sell Card" sits directly above "Use Consumable", its 10px shadow box
         # collides with the top border of "Use"; re-evaluate only within the gap.
@@ -142,11 +165,12 @@ def _process_frame(
             if use_tpl is not None:
                 use_res = eval(
                     use_tpl,
-                    video_frame.image,
+                    img_bgr,
                     img_gray,
                     config,
                     video_timestamp_str=ts_str,
                     img_gray_half=img_gray_half,
+                    matched=gpu_matches.get(use_tpl.name),
                 )
                 if use_res.found and use_res.box is not None:
                     sx1, sy1, sx2, sy2 = (int(v) for v in result.box)
@@ -175,11 +199,7 @@ def _process_frame(
                             result = _dc_replace(result, clicked=sell_clicked)
                         else:
                             result.clicked = sell_clicked
-        if (
-            result.template_name == "Open Pack"
-            and result.found
-            and not result.clicked
-        ):
+        if result.template_name == "Open Pack" and result.found and not result.clicked:
             open_pack_present = True
         if (
             result.template_name == "Cash Out"
@@ -193,12 +213,15 @@ def _process_frame(
                 cash_out_present = True
             if result.match.confidence >= 0.95:
                 cash_out_box = [int(v) for v in result.box]
+            if min(abs(result.match.confidence - level) for level in (0.85, 0.95)) < TOLERANCE:
+                close_call = True
         if hasattr(result, "plot_kwargs") and result.found and result.plot_kwargs:
             matches.append((template, result.plot_kwargs))
         if result.found and result.clicked:
             cand_conf = (
                 float(result.match.confidence) if result.match is not None else 1.0
             )
+            clicked_scores.append(cand_conf)
             if cand_conf > best_clicked_conf:
                 best_clicked_conf = cand_conf
                 clicked_name = result.template_name
@@ -206,15 +229,24 @@ def _process_frame(
                     "action": template_key[result.template_name],
                     "box": list(result.box) if result.box is not None else None,
                 }
-                if (
-                    result.template_name == "Full Deck"
-                    and result.box is not None
-                ):
+                if result.template_name == "Full Deck" and result.box is not None:
                     template_clicked["metadata"] = {
                         "view_mode": detect_view_deck_tab_mode(
-                            video_frame.image, result.box
+                            img_bgr, result.box
                         )
                     }
+    clicked_scores.sort()
+    if len(clicked_scores) > 1 and (clicked_scores[-1] - clicked_scores[-2]) < TOLERANCE:
+        close_call = True
+    if close_call and any(gpu_matches.values()):
+        return _process_frame(
+            video_frame,
+            active_templates,
+            template_key,
+            config,
+            logger,
+            (img_bgr, img_gray, img_gray_half, {}),
+        )
     t2 = time.perf_counter()
 
     metrics: dict[str, Any] = {
@@ -272,6 +304,19 @@ def _chunked_iterable(iterable, size: int):
         yield chunk
 
 
+def _ahead(items, prepare):
+    """Yields `(item, prepare(item))`, computing the next item's `prepare` concurrently."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        upcoming = None
+        for item in items:
+            future = pool.submit(prepare, item)
+            if upcoming is not None:
+                yield upcoming[0], upcoming[1].result()
+            upcoming = (item, future)
+        if upcoming is not None:
+            yield upcoming[0], upcoming[1].result()
+
+
 def _prefetch_generator(iterable, prefetch: int = 64):
     q = queue.Queue(maxsize=prefetch)
     sentinel = object()
@@ -306,6 +351,7 @@ def detect_video_actions(
     templates: Sequence[Any] | None = None,
     extra_metadata: dict[str, Any] | None = None,
     progress_desc: str = "Processing video",
+    quiet: bool = False,
 ) -> tuple[dict[str, Any], str | None]:
     """Runs first-pass template action detection on `config.input_video_path`.
 
@@ -323,7 +369,13 @@ def detect_video_actions(
         )
     )
     template_key = {template.name: i for i, template in enumerate(loaded_templates)}
-    # Starting mid-run is out of scope: screen gating begins in PRE_GAME.
+    use_plot_mode = config.debug_plot or config.setup_mode
+    gpu_matcher = (
+        GpuMatcher(config.match_device, config)
+        if (config.match_device and not use_plot_mode)
+        else None
+    )
+    # Screen gating starts in PRE_GAME (supports fresh starts and Ante 1 Round 1 starts).
     screen_tracker = ScreenStateTracker()
 
     raw_frames = iter_video_frames(
@@ -333,6 +385,7 @@ def detect_video_actions(
         start_timestamp_seconds=config.start_timestamp,
         end_timestamp_seconds=config.end_timestamp,
         use_hwaccel=config.use_hwaccel,
+        defer_bgr=(config.use_hwaccel and not use_plot_mode),
     )
 
     video_extract_times = []
@@ -409,9 +462,7 @@ def detect_video_actions(
             screen_tracker.on_template_clicked(clicked_name, frame_idx=frame_idx)
             if clicked_name == "Full Deck":
                 fd_box = template_clicked.get("box")
-                fd_view_mode = (template_clicked.get("metadata") or {}).get(
-                    "view_mode"
-                )
+                fd_view_mode = (template_clicked.get("metadata") or {}).get("view_mode")
                 if fd_view_mode == "remaining" or (
                     fd_box is not None and int(fd_box[0]) >= blind_deck_tab_x_thresh
                 ):
@@ -566,8 +617,42 @@ def detect_video_actions(
             max_workers=config.max_workers
         ) as executor:
             num_workers = executor._max_workers
-            with tqdm(total=total_frames, desc=progress_desc, unit="frame") as pbar:
-                for chunk in _chunked_iterable(frames, 64):
+
+            def _match(batch, templates, ready_map) -> None:
+                """Populates GPU matches on `ready_map` for any missing `(frame, template)` pairs."""
+                assert gpu_matcher is not None
+                unmatched = [
+                    t
+                    for t in templates
+                    if any(t.name not in ready_map[vf.index][3] for vf in batch)
+                ]
+                if unmatched:
+                    images = [tuple(ready_map[vf.index][:3]) for vf in batch]
+                    for vf, found in zip(batch, gpu_matcher.match(images, unmatched)):
+                        ready_map[vf.index][3].update(found)
+
+            def _prepare_chunk(chunk) -> dict[int, list[Any]]:
+                """Prepares BGR/gray/half images in parallel and pre-runs GPU template matching."""
+                need_half = bool(config.coarse_to_fine)
+                ready_map = {
+                    vf.index: [imgs[0], imgs[1], imgs[2], {}]
+                    for vf, imgs in zip(
+                        chunk,
+                        executor.map(
+                            lambda f: _prepare_frame_images(f, need_half), chunk
+                        ),
+                    )
+                }
+                if gpu_matcher is not None:
+                    guess = screen_tracker.filter_templates(
+                        loaded_templates, frame_idx=chunk[0].index
+                    )
+                    _match(chunk, guess, ready_map)
+                return ready_map
+
+            chunks = _ahead(_chunked_iterable(frames, 64), _prepare_chunk)
+            with tqdm(total=total_frames, desc=progress_desc, unit="frame", disable=quiet) as pbar:
+                for chunk, ready in chunks:
                     pending = list(chunk)
                     while pending:
                         batch = pending
@@ -596,10 +681,17 @@ def detect_video_actions(
                         active_templates = screen_tracker.filter_templates(
                             loaded_templates, frame_idx=batch[0].index
                         )
+                        if gpu_matcher is not None:
+                            _match(batch, active_templates, ready)
                         chunk_outputs = list(
                             executor.map(
                                 lambda vf, tmpls=active_templates: _process_frame(
-                                    vf, tmpls, template_key, config, logger
+                                    vf,
+                                    tmpls,
+                                    template_key,
+                                    config,
+                                    logger,
+                                    tuple(ready[vf.index]),  # type: ignore[arg-type]
                                 ),
                                 batch,
                             )
@@ -646,8 +738,9 @@ def detect_video_actions(
     if num_frames > 0:
         elapsed = time.perf_counter() - start
         avg_wall_time = elapsed / num_frames
-        print(f"Finished in {elapsed:.2f} seconds; {avg_wall_time:.4f} per frame.")
-        if config.run_benchmark:
+        if not quiet:
+            print(f"Finished in {elapsed:.2f} seconds; {avg_wall_time:.4f} per frame.")
+        if config.run_benchmark and not quiet:
             wall_extract = sum(video_extract_times) / num_frames
             wall_gray = (total_grayscale_time / num_frames) / num_workers
             wall_eval = (total_eval_time / num_frames) / num_workers
@@ -734,6 +827,12 @@ def build_cli_parser() -> argparse.ArgumentParser:
     p.add_argument("--coarse-margin", type=float, default=default_cfg.coarse_margin)
     p.add_argument("--max-workers", type=int, default=default_cfg.max_workers)
     p.add_argument(
+        "--match-device",
+        type=str,
+        default=default_cfg.match_device,
+        help="Torch device (e.g. cuda) for batched Stage-1 GPU template matching",
+    )
+    p.add_argument(
         "--debug-plot",
         action=argparse.BooleanOptionalAction,
         default=default_cfg.debug_plot,
@@ -813,6 +912,22 @@ def build_cli_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show progress bars and end-of-run diagnostics (OCR drift overrides, mismatches, timings)",
     )
+    p.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress per-video progress bars and completion logs",
+    )
+    p.add_argument(
+        "--processed-runs-json",
+        type=str,
+        default="output/prod/processed_runs.json",
+        help="Path to processed runs metadata JSON registry",
+    )
+    p.add_argument(
+        "--reprocess",
+        action="store_true",
+        help="Reprocess even if the video already appears in --processed-runs-json",
+    )
     return p
 
 
@@ -830,6 +945,7 @@ def config_from_cli_args(args: argparse.Namespace) -> Config:
         coarse_to_fine=args.coarse_to_fine,
         coarse_margin=args.coarse_margin,
         max_workers=max(1, int(args.max_workers)),
+        match_device=args.match_device,
         debug_plot=args.debug_plot,
         setup_mode=args.setup_mode,
         run_benchmark=args.run_benchmark,
@@ -839,6 +955,37 @@ def config_from_cli_args(args: argparse.Namespace) -> Config:
 def run_end_to_end(args: argparse.Namespace) -> dict[str, Any]:
     """Runs Stage 1 template detection (unless `--actions-json` is given) and Stage 2 post-processing."""
     config = config_from_cli_args(args)
+    quiet = bool(getattr(args, "quiet", False))
+    if not getattr(args, "reprocess", False):
+        from vod_pipeline.runner import load_processed_runs
+
+        registry_path = Path(
+            getattr(args, "processed_runs_json", "output/prod/processed_runs.json")
+        )
+        registry = load_processed_runs(registry_path)
+        video_id = Path(config.input_video_path).stem
+        existing_entry = registry.get(video_id)
+        if existing_entry is None:
+            for entry in registry.values():
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("video_url") == config.input_video_path
+                ):
+                    existing_entry = entry
+                    video_id = str(entry.get("video_id") or video_id)
+                    break
+        if existing_entry is not None:
+            if not quiet:
+                print(
+                    f"[Skipped] Video '{video_id}' already appears in {registry_path} (use --reprocess to override)."
+                )
+            return {
+                "skipped": True,
+                "reason": "already_processed",
+                "video_id": video_id,
+                "existing_entry": existing_entry,
+            }
+
     deck = parse_deck(args.deck)
     stake = parse_stake(args.stake)
 
@@ -851,6 +998,7 @@ def run_end_to_end(args: argparse.Namespace) -> dict[str, Any]:
             config,
             write_output=True,
             output_json_path=args.actions_out,
+            quiet=quiet,
         )
 
     if args.skip_post_processing:
@@ -892,12 +1040,13 @@ def run_end_to_end(args: argparse.Namespace) -> dict[str, Any]:
     with traj_path.open("w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 
-    print(
-        f"\n[Pipeline Complete] {summary['num_steps']} steps | "
-        f"Deck={deck.value} | Stake={stake.value} | "
-        f"Ante {state.ante} Round {state.round} ({state.current_blind.value}) | "
-        f"Money=${state.money} | Trajectory: {traj_path}"
-    )
+    if not quiet:
+        print(
+            f"\n[Pipeline Complete] {summary['num_steps']} steps | "
+            f"Deck={deck.value} | Stake={stake.value} | "
+            f"Ante {state.ante} Round {state.round} ({state.current_blind.value}) | "
+            f"Money=${state.money} | Trajectory: {traj_path}"
+        )
 
     return {
         "actions_payload": payload,

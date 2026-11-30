@@ -24,9 +24,10 @@ class VideoMetadata:
 
 @dataclass(frozen=True, slots=True)
 class VideoFrame:
-    image: MatLike
+    image: MatLike | None
     index: int
     timestamp_seconds: float
+    nv12: np.ndarray | None = None
 
 
 def _probe_video_codec(path: Path) -> str | None:
@@ -73,6 +74,7 @@ class VideoReader(Iterator[VideoFrame]):
         start_timestamp_seconds: float | None = None,
         end_timestamp_seconds: float | None = None,
         use_hwaccel: bool = True,
+        defer_bgr: bool = False,
     ) -> None:
         if skip_frames < 0:
             raise ValueError("skip_frames must be non-negative")
@@ -92,6 +94,7 @@ class VideoReader(Iterator[VideoFrame]):
         self.path = Path(path)
         self.expected_resolution = expected_resolution
         self.skip_frames = skip_frames
+        self.defer_bgr = defer_bgr
         self.capture = cv2.VideoCapture(str(self.path))
         self._ffmpeg_proc: subprocess.Popen[bytes] | None = None
         self._nv12_bytes = 0
@@ -194,17 +197,17 @@ class VideoReader(Iterator[VideoFrame]):
         cmd.extend(["-i", str(self.path)])
 
         if start_frame == 0 and step > 1:
-            cmd.extend(["-vf", f"select=not(mod(n\\,{step}))", "-vsync", "0"])
+            cmd.extend(["-vf", f"select=not(mod(n\\,{step}))", "-fps_mode", "passthrough"])
         elif start_frame > 0:
             if step == 1:
-                cmd.extend(["-vf", f"select=gte(n\\,{start_frame})", "-vsync", "0"])
+                cmd.extend(["-vf", f"select=gte(n\\,{start_frame})", "-fps_mode", "passthrough"])
             else:
                 cmd.extend(
                     [
                         "-vf",
                         f"select=gte(n\\,{start_frame})*not(mod(n-{start_frame}\\,{step}))",
-                        "-vsync",
-                        "0",
+                        "-fps_mode",
+                        "passthrough",
                     ]
                 )
 
@@ -217,7 +220,7 @@ class VideoReader(Iterator[VideoFrame]):
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            bufsize=width * height * 6,
+            bufsize=width * height * 24,
         )
 
     def _stop_ffmpeg(self) -> None:
@@ -297,7 +300,7 @@ class VideoReader(Iterator[VideoFrame]):
         w = self.metadata.resolution.width
         h = self.metadata.resolution.height
         nv12 = np.frombuffer(buf, dtype=np.uint8).reshape(((h * 3) // 2, w))
-        image = cv2.cvtColor(nv12, cv2.COLOR_YUV2BGR_NV12)
+        image = None if self.defer_bgr else cv2.cvtColor(nv12, cv2.COLOR_YUV2BGR_NV12)
 
         frame_index = self._next_index
         fps = self.metadata.fps
@@ -308,6 +311,7 @@ class VideoReader(Iterator[VideoFrame]):
             image=image,
             index=frame_index,
             timestamp_seconds=timestamp_seconds,
+            nv12=nv12 if self.defer_bgr else None,
         )
 
     def close(self) -> None:
@@ -332,6 +336,7 @@ def iter_video_frames(
     start_timestamp_seconds: float | None = None,
     end_timestamp_seconds: float | None = None,
     use_hwaccel: bool = True,
+    defer_bgr: bool = False,
 ) -> Iterator[VideoFrame]:
     """Yield a bounded range of video frames and always release the capture.
 
@@ -348,5 +353,6 @@ def iter_video_frames(
         start_timestamp_seconds=start_timestamp_seconds,
         end_timestamp_seconds=end_timestamp_seconds,
         use_hwaccel=use_hwaccel,
+        defer_bgr=defer_bgr,
     ) as reader:
         yield from reader
