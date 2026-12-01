@@ -20,7 +20,12 @@ import numpy as np
 from game.balatro_models import Deck
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ENHANCERS_PATH = REPO_ROOT / "balatro_source" / "resources" / "textures" / "2x" / "Enhancers.png"
+_BALATRO_SOURCE_DIR = (
+    REPO_ROOT / "balatro_source"
+    if (REPO_ROOT / "balatro_source").exists()
+    else REPO_ROOT / "assets" / "local" / "balatro_source"
+)
+DEFAULT_ENHANCERS_PATH = _BALATRO_SOURCE_DIR / "resources" / "textures" / "2x" / "Enhancers.png"
 
 _TILE_W = 142
 _TILE_H = 190

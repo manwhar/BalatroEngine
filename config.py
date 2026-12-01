@@ -36,7 +36,7 @@ class Config:
     start_timestamp: float | None = None
     end_timestamp: float | None = None
 
-    use_hwaccel: bool = True
+    use_hwaccel: bool = False
     coarse_to_fine: bool = True
     coarse_margin: float = 0.04
     max_workers: int = field(default_factory=_default_max_workers)

@@ -83,8 +83,13 @@ DEFAULT_TELEMETRY_DIRS = (
     REPO_ROOT / "assets" / "local",
     REPO_ROOT / "testing" / "telemetry_data",
 )
-TEXTURES_2X_DIR = REPO_ROOT / "balatro_source" / "resources" / "textures" / "2x"
-GAME_LUA_PATH = REPO_ROOT / "balatro_source" / "game.lua"
+_BALATRO_SOURCE_DIR = (
+    REPO_ROOT / "balatro_source"
+    if (REPO_ROOT / "balatro_source").exists()
+    else REPO_ROOT / "assets" / "local" / "balatro_source"
+)
+TEXTURES_2X_DIR = _BALATRO_SOURCE_DIR / "resources" / "textures" / "2x"
+GAME_LUA_PATH = _BALATRO_SOURCE_DIR / "game.lua"
 
 VIDEO_EXTENSIONS = (".mp4", ".mkv", ".mov", ".avi", ".webm")
 _VIDEO_STREAM_CHUNK_BYTES = 262144

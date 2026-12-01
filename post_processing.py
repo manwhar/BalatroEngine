@@ -26,7 +26,7 @@ import copy
 import json
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -77,7 +77,12 @@ from game.engine.jokers import (
 )
 from game.engine.poker_hands import evaluate_poker_hand, get_scoring_cards
 from game.engine.rng_sim.events import get_to_do_list_hand
-from game.engine.rules import _effective_ante, on_action, trigger_end_of_round_effects
+from game.engine.rules import (
+    _advance_blind_and_ante_if_pending,
+    _effective_ante,
+    on_action,
+    trigger_end_of_round_effects,
+)
 from game.gamestate import (
     GameState,
     RunTrajectory,
@@ -997,7 +1002,8 @@ def _run_batched_cv(
             f_list = fields_by_frame.setdefault(sa.target_frame, list(base_hud_fields))
             if (
                 sa.ambient_location == Location.BLIND
-                or sa.action_type == ActionType.END_ROUND
+                or sa.action_type
+                in (ActionType.END_ROUND, ActionType.SELL_CARD, ActionType.USE_CONSUMABLE)
             ):
                 for extra_field in ("hud_round_score", "hud_blind_target"):
                     if extra_field not in f_list:
@@ -1076,6 +1082,7 @@ def _init_diagnostics() -> dict[str, Any]:
         "face_down_plays_resolved": 0,
         "inferred_cash_outs": 0,
         "inferred_next_rounds": 0,
+        "inferred_select_blinds": 0,
         "inferred_skip_packs": 0,
         "inferred_joker_sells": 0,
         "inferred_joker_buys": 0,
@@ -5431,141 +5438,50 @@ def _build_run_trajectory_with_plan(
         if sa.action_type in (A.SELECT_BLIND, A.SKIP_BLIND, A.CASH_OUT):
             state.hand.cards.clear()
 
-        # Infer preclicked CASH_OUT when entering SHOP directly from BLIND without CASH_OUT
-        if (
-            state.location == Location.BLIND
-            and sa.ambient_location == Location.SHOP
-            and sa.action_type != A.CASH_OUT
-        ):
-            prev_fid = scheduled_actions[sa_idx - 1].frame_id if sa_idx > 0 else 0
-            inferred_co_frame = max(prev_fid + 1, sa.frame_id - 1)
-            synth_co = Action(
-                type=A.CASH_OUT,
-                frame_idx=inferred_co_frame,
-                timestamp=inferred_co_frame / resolved_fps,
-                metadata={
-                    "inferred": True,
-                    "source": "preclicked_cash_out",
-                    "include_round_payout": True,
-                },
-            )
-            state.hand.cards.clear()
-            state.frame_idx = synth_co.frame_idx
-            state.timestamp = synth_co.timestamp
-            if not state.round_won:
-                trigger_end_of_round_effects(state, synth_co)
-            on_action(state, synth_co)
-            _record_tracked_step(state, synth_co)
-            shop_reroll_seq = 0
-            shop_todo_ctx = None
-            shop_todo_unbought.clear()
-            shop_visit_active = True
-            shop_visit_cashout_frame = synth_co.frame_idx
-            last_shop_obs = None
-            shop_visit_actions = []
-            shop_visit_opens = 0
-            last_cash_out_frame = synth_co.frame_idx
-            steps_since_cash_out = 0
-            if diag is not None:
-                diag["inferred_cash_outs"] += 1
-            if _maybe_halt_ante_9(sa_idx, sa, cur_hud_ante):
-                break
-
-        # Infer missed Next Round (and verified zero-skip Select Blind) when entering SELECT/BLIND from SHOP
-        def _step_inferred_next_round(nr_frame: int) -> None:
-            nonlocal shop_visit_active, shop_visit_cashout_frame, last_shop_obs
-            nonlocal \
-                shop_visit_actions, \
-                shop_visit_opens, \
-                last_cash_out_frame, \
-                steps_since_cash_out
-            synth_nr = Action(
-                type=A.NEXT_ROUND,
-                frame_idx=nr_frame,
-                timestamp=nr_frame / resolved_fps,
-                metadata={"inferred": True, "source": "preclicked_next_round"},
-            )
-            state.frame_idx = synth_nr.frame_idx
-            state.timestamp = synth_nr.timestamp
-            on_action(state, synth_nr)
-            _record_tracked_step(state, synth_nr)
-            shop_visit_active = False
-            shop_visit_cashout_frame = None
-            last_shop_obs = None
-            shop_visit_actions = []
-            shop_visit_opens = 0
-            last_cash_out_frame = -1
-            steps_since_cash_out = 999
-            if diag is not None:
-                diag["inferred_next_rounds"] += 1
-
-        if (
-            state.location == Location.SHOP
-            and sa.ambient_location == Location.SELECT
-            and sa.action_type != A.NEXT_ROUND
-        ):
-            prev_fid = scheduled_actions[sa_idx - 1].frame_id if sa_idx > 0 else 0
-            inferred_nr_frame = max(prev_fid + 1, sa.frame_id - 1)
-            _step_inferred_next_round(inferred_nr_frame)
-            if _maybe_halt_ante_9(sa_idx, sa, cur_hud_ante):
-                halted_ante_9 = True
-                break
-        elif (
-            state.location == Location.SHOP
-            and sa.ambient_location == Location.BLIND
-            and sa.action_type in (A.PLAY_HAND, A.DISCARD, A.SORT_RANK, A.SORT_SUIT)
-        ):
-            exp_ante = (
-                state.ante + 1
-                if state.current_blind not in (BlindName.SMALL, BlindName.BIG)
-                else state.ante
-            )
-            if state.current_blind == BlindName.SMALL:
-                exp_blind = BlindName.BIG
-            elif state.current_blind == BlindName.BIG:
-                exp_blind = state.boss_blind or BlindName.THE_HOOK
-            else:
-                exp_blind = BlindName.SMALL
-            exp_target = calculate_target_chips(
-                ante=exp_ante,
-                round=state.round,
-                stake=state.stake,
-                blind=exp_blind,
-                deck=state.deck,
-            )
-            hud_ante_chk = _get_hud_val(hud_peek, "hud_ante")
-            hud_round_chk = _get_hud_val(hud_peek, "hud_round")
-            hud_target_chk = _get_hud_val(hud_peek, "hud_blind_target")
-            if (
-                hud_target_chk is not None
-                and int(hud_target_chk) == exp_target
-                and (hud_ante_chk is None or int(hud_ante_chk) == exp_ante)
-                and (hud_round_chk is None or int(hud_round_chk) == state.round)
-            ):
-                prev_fid = scheduled_actions[sa_idx - 1].frame_id if sa_idx > 0 else 0
-                inferred_nr_frame = max(prev_fid + 1, sa.frame_id - 2)
-                _step_inferred_next_round(inferred_nr_frame)
-                inferred_sb_frame = max(inferred_nr_frame + 1, sa.frame_id - 1)
-                synth_sb = Action(
-                    type=A.SELECT_BLIND,
-                    frame_idx=inferred_sb_frame,
-                    timestamp=inferred_sb_frame / resolved_fps,
-                    metadata={"inferred": True, "source": "preclicked_select_blind"},
-                )
-                state.hand.cards.clear()
-                state.frame_idx = synth_sb.frame_idx
-                state.timestamp = synth_sb.timestamp
-                on_action(state, synth_sb)
-                _record_tracked_step(state, synth_sb)
-                if _maybe_halt_ante_9(sa_idx, sa, cur_hud_ante):
-                    halted_ante_9 = True
-                    break
-
         shop_out = shop_res_by_frame.get(sa.target_frame)
+        hud_ante_chk = _get_hud_val(hud_peek, "hud_ante")
+        hud_round_chk = _get_hud_val(hud_peek, "hud_round")
+        hud_target_chk = _get_hud_val(hud_peek, "hud_blind_target")
+        hud_reroll_chk = _get_hud_val(hud_peek, "hud_reroll_cost")
+        prev_fid = scheduled_actions[sa_idx - 1].frame_id if sa_idx > 0 else 0
+
+        # Disambiguate boundary SELL_CARD / USE_CONSUMABLE actions whose ambient_location
+        # was inferred from neighboring clicks rather than the frame's own HUD.
+        if sa_idx > 0 and sa.action_type in (A.SELL_CARD, A.USE_CONSUMABLE):
+            blind_hud_seen = (
+                hud_target_chk is not None
+                and int(hud_target_chk) > 0
+                and hud_reroll_chk is None
+            )
+            if (
+                sa.ambient_location == Location.BLIND
+                and state.location in (Location.SHOP, Location.SELECT, Location.PACK)
+                and not blind_hud_seen
+            ):
+                sa = replace(sa, ambient_location=state.location)
+                action.metadata["rebound_ambient_location"] = state.location.value
+            elif (
+                sa.ambient_location in (Location.SHOP, Location.SELECT, Location.PACK)
+                and state.location in (Location.SHOP, Location.SELECT, Location.PACK)
+                and blind_hud_seen
+                and (hud_round_chk is None or int(hud_round_chk) >= state.round)
+            ):
+                sa = replace(sa, ambient_location=Location.BLIND)
+                action.metadata["rebound_ambient_location"] = Location.BLIND.value
+
+        # Bridge 1: Exit Location.PACK first (`PACK -> pack_return_loc`) so subsequent
+        # `SHOP -> SELECT` and `SELECT -> BLIND` bridges can chain in the same step.
         if state.location == Location.PACK and sa.ambient_location in (
             Location.SHOP,
             Location.SELECT,
+            Location.BLIND,
+            Location.CASH_OUT,
         ):
+            pack_return_loc = (
+                state.pre_pack_location
+                if state.pre_pack_location in (Location.SHOP, Location.SELECT)
+                else Location.SHOP
+            )
             recovered_buffoon_pick = False
             if (
                 state.active_pack is not None
@@ -5608,8 +5524,12 @@ def _build_run_trajectory_with_plan(
                 and not cons_gained_in_pack
                 and state.pack_choices_remaining > 0
             ):
-                prev_fid = scheduled_actions[sa_idx - 1].frame_id if sa_idx > 0 else 0
-                inferred_skip_frame = max(prev_fid + 1, sa.frame_id - 1)
+                reserve = (
+                    3
+                    if sa.ambient_location in (Location.BLIND, Location.CASH_OUT)
+                    else (2 if sa.ambient_location == Location.SELECT else 1)
+                )
+                inferred_skip_frame = max(prev_fid + 1, sa.frame_id - reserve)
                 max_skips = 1 + len(getattr(state, "pending_packs", None) or ())
                 skips_done = 0
                 while state.location == Location.PACK and skips_done < max_skips:
@@ -5633,10 +5553,203 @@ def _build_run_trajectory_with_plan(
             state.pack_choices_remaining = 0
             if getattr(state, "pending_packs", None):
                 state.pending_packs.clear()
-            state.location = sa.ambient_location
+            state.location = pack_return_loc
             state.pre_pack_location = None
             pack_todo_ctx = None
             pack_todo_unbought.clear()
+
+        # Bridge 2: Infer preclicked CASH_OUT when leaving BLIND without CASH_OUT
+        if (
+            state.location == Location.BLIND
+            and sa.action_type != A.CASH_OUT
+            and (
+                sa.ambient_location == Location.SHOP
+                or (sa_idx > 0 and sa.ambient_location == Location.PACK)
+                or (
+                    sa_idx > 0
+                    and sa.ambient_location == Location.SELECT
+                    and (state.round_won or state.hands_played_this_round > 0)
+                    and (hud_round_chk is None or int(hud_round_chk) >= state.round)
+                )
+            )
+        ):
+            co_reserve = (
+                2 if sa.ambient_location in (Location.PACK, Location.SELECT) else 1
+            )
+            inferred_co_frame = max(
+                prev_fid + 1,
+                getattr(state, "frame_idx", 0),
+                sa.frame_id - co_reserve,
+            )
+            synth_co = Action(
+                type=A.CASH_OUT,
+                frame_idx=inferred_co_frame,
+                timestamp=inferred_co_frame / resolved_fps,
+                metadata={
+                    "inferred": True,
+                    "source": "preclicked_cash_out",
+                    "include_round_payout": True,
+                },
+            )
+            state.hand.cards.clear()
+            state.frame_idx = synth_co.frame_idx
+            state.timestamp = synth_co.timestamp
+            if not state.round_won:
+                trigger_end_of_round_effects(state, synth_co)
+            on_action(state, synth_co)
+            _record_tracked_step(state, synth_co)
+            shop_reroll_seq = 0
+            shop_todo_ctx = None
+            shop_todo_unbought.clear()
+            shop_visit_active = True
+            shop_visit_cashout_frame = synth_co.frame_idx
+            last_shop_obs = None
+            shop_visit_actions = []
+            shop_visit_opens = 0
+            last_cash_out_frame = synth_co.frame_idx
+            steps_since_cash_out = 0
+            if diag is not None:
+                diag["inferred_cash_outs"] += 1
+            if _maybe_halt_ante_9(sa_idx, sa, cur_hud_ante):
+                halted_ante_9 = True
+                break
+
+        def _step_inferred_next_round(nr_frame: int) -> None:
+            nonlocal shop_visit_active, shop_visit_cashout_frame, last_shop_obs
+            nonlocal \
+                shop_visit_actions, \
+                shop_visit_opens, \
+                last_cash_out_frame, \
+                steps_since_cash_out
+            synth_nr = Action(
+                type=A.NEXT_ROUND,
+                frame_idx=nr_frame,
+                timestamp=nr_frame / resolved_fps,
+                metadata={"inferred": True, "source": "preclicked_next_round"},
+            )
+            state.frame_idx = synth_nr.frame_idx
+            state.timestamp = synth_nr.timestamp
+            on_action(state, synth_nr)
+            _record_tracked_step(state, synth_nr)
+            shop_visit_active = False
+            shop_visit_cashout_frame = None
+            last_shop_obs = None
+            shop_visit_actions = []
+            shop_visit_opens = 0
+            last_cash_out_frame = -1
+            steps_since_cash_out = 999
+            if diag is not None:
+                diag["inferred_next_rounds"] += 1
+
+        can_enter_blind_from_menu = sa_idx > 0 and (
+            (
+                sa.ambient_location == Location.BLIND
+                and sa.action_type
+                in (
+                    A.PLAY_HAND,
+                    A.DISCARD,
+                    A.SORT_RANK,
+                    A.SORT_SUIT,
+                    A.SELL_CARD,
+                    A.USE_CONSUMABLE,
+                )
+            )
+            or (
+                sa.ambient_location == Location.CASH_OUT
+                and sa.action_type == A.CASH_OUT
+                and (
+                    last_cash_out_frame < 0
+                    or (sa.frame_id - last_cash_out_frame) > 180
+                )
+            )
+        )
+
+        # Bridge 3: Exit Location.SHOP (`SHOP -> NEXT_ROUND -> SELECT`)
+        if (
+            state.location == Location.SHOP
+            and sa.action_type != A.NEXT_ROUND
+            and (sa.ambient_location == Location.SELECT or can_enter_blind_from_menu)
+        ):
+            nr_reserve = (
+                2 if sa.ambient_location in (Location.BLIND, Location.CASH_OUT) else 1
+            )
+            inferred_nr_frame = max(
+                prev_fid + 1,
+                getattr(state, "frame_idx", 0),
+                sa.frame_id - nr_reserve,
+            )
+            _step_inferred_next_round(inferred_nr_frame)
+            if _maybe_halt_ante_9(sa_idx, sa, cur_hud_ante):
+                halted_ante_9 = True
+                break
+
+        # Bridge 4: Enter Location.BLIND (`SELECT -> SELECT_BLIND -> BLIND`)
+        if (
+            sa_idx > 0
+            and state.location == Location.SELECT
+            and sa.action_type != A.SELECT_BLIND
+            and can_enter_blind_from_menu
+        ):
+            if getattr(state, "pending_blind_advance", False):
+                _advance_blind_and_ante_if_pending(state)
+            if hud_target_chk is not None and int(hud_target_chk) > 0:
+                default_target = calculate_target_chips(
+                    ante=state.ante,
+                    round=state.round,
+                    stake=state.stake,
+                    blind=state.current_blind,
+                    deck=state.deck,
+                )
+                hud_ante_valid = (
+                    hud_ante_chk is not None and 1 <= int(hud_ante_chk) <= 8
+                )
+                if int(hud_target_chk) != default_target or (
+                    hud_ante_valid and int(hud_ante_chk) != state.ante
+                ):
+                    cand_ante = int(hud_ante_chk) if hud_ante_valid else state.ante
+                    boss_cands = [state.boss_blind or BlindName.THE_HOOK]
+                    for special_boss in (
+                        BlindName.THE_WALL,
+                        BlindName.THE_NEEDLE,
+                        BlindName.VIOLET_VESSEL,
+                    ):
+                        if state.boss_blind == special_boss and special_boss not in boss_cands:
+                            boss_cands.append(special_boss)
+                    for cand_blind in (BlindName.SMALL, BlindName.BIG, *boss_cands):
+                        cand_target = calculate_target_chips(
+                            ante=cand_ante,
+                            round=state.round,
+                            stake=state.stake,
+                            blind=cand_blind,
+                            deck=state.deck,
+                        )
+                        if int(hud_target_chk) == cand_target:
+                            state.ante = cand_ante
+                            state.current_blind = cand_blind
+                            if cand_blind not in (BlindName.SMALL, BlindName.BIG):
+                                state.boss_blind = cand_blind
+                            break
+            inferred_sb_frame = max(
+                prev_fid + 1,
+                getattr(state, "frame_idx", 0),
+                sa.frame_id - 1,
+            )
+            synth_sb = Action(
+                type=A.SELECT_BLIND,
+                frame_idx=inferred_sb_frame,
+                timestamp=inferred_sb_frame / resolved_fps,
+                metadata={"inferred": True, "source": "preclicked_select_blind"},
+            )
+            state.hand.cards.clear()
+            state.frame_idx = synth_sb.frame_idx
+            state.timestamp = synth_sb.timestamp
+            on_action(state, synth_sb)
+            _record_tracked_step(state, synth_sb)
+            if diag is not None:
+                diag["inferred_select_blinds"] += 1
+            if _maybe_halt_ante_9(sa_idx, sa, cur_hud_ante):
+                halted_ante_9 = True
+                break
 
         raw_jokers: list[Any] = []
         raw_cons: list[Any] = []
@@ -6111,7 +6224,11 @@ def _build_run_trajectory_with_plan(
                 pending_rng_cons_budget.clear()
 
         # Sync main shop shelves before matching/stepping shop actions
-        if sa.ambient_location == Location.SHOP and shop_out is not None:
+        if (
+            sa.ambient_location == Location.SHOP
+            and shop_out is not None
+            and getattr(shop_out, "mode", "shop") == "shop"
+        ):
             shop_synced_this_step = True
             pre_cv_shelves = _serialize_shop_shelves(state)
             raw_shop_items = _remap_softlocked_planets(
@@ -6183,7 +6300,11 @@ def _build_run_trajectory_with_plan(
                 )
 
         # Sync booster pack contents before matching/stepping pack actions
-        if sa.ambient_location == Location.PACK and shop_out is not None:
+        if (
+            sa.ambient_location == Location.PACK
+            and shop_out is not None
+            and getattr(shop_out, "mode", "pack") == "pack"
+        ):
             raw_pack_items = _remap_softlocked_planets(
                 list(getattr(shop_out, "pack_items", None) or []), state
             )
@@ -6213,6 +6334,13 @@ def _build_run_trajectory_with_plan(
                 action.target_idx = match_button_to_item_index(
                     sa.button_box, raw_pack_items, attach="bottom_center"
                 )
+        elif sa.ambient_location == Location.PACK and state.location in (
+            Location.SHOP,
+            Location.SELECT,
+        ):
+            state.pre_pack_location = sa.pre_pack_location_hint or state.location
+            state.pack_choices_remaining = max(1, state.pack_choices_remaining)
+            state.location = Location.PACK
 
         # Spatial matching for top-bar actions (USE_CONSUMABLE, SELL_CARD)
         if sa.action_type == A.USE_CONSUMABLE:

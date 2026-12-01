@@ -263,8 +263,8 @@ class ScreenStateTracker:
         return self.state
 
     def on_shop_idle_fallback(self) -> CoarseScreenState:
-        """Widens SHOP -> SHOP_OR_SELECT_OR_PACK on prolonged inactivity so Next Round/Skip Pack can recover."""
-        if self.state == CoarseScreenState.SHOP:
+        """Widens SHOP/PACK_OR_SHOP -> SHOP_OR_SELECT_OR_PACK on prolonged inactivity so Next Round/Skip Pack can recover."""
+        if self.state in (CoarseScreenState.SHOP, CoarseScreenState.PACK_OR_SHOP):
             self.pre_pack_location = Location.SHOP
             self.state = CoarseScreenState.SHOP_OR_SELECT_OR_PACK
         return self.state

@@ -105,6 +105,8 @@ def test_source_code_registry_parity():
     print("Validating blueprint_compat registry parity against Balatro source code...")
 
     source_path = REPO_ROOT / "balatro_source" / "game.lua"
+    if not source_path.exists():
+        source_path = REPO_ROOT / "assets" / "local" / "balatro_source" / "game.lua"
     if source_path.exists():
         with open(source_path, "r", encoding="utf-8") as f:
             content = f.read()

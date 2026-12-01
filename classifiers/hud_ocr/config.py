@@ -14,7 +14,12 @@ DEFAULT_WEIGHT_CANDIDATES = (
 )
 
 DEFAULT_FONTS_DIR = CURRENT_DIR / "fonts"
-DEFAULT_FONT_PATH = PROJECT_ROOT / "balatro_source" / "resources" / "fonts" / "m6x11plus.ttf"
+_BALATRO_SOURCE_DIR = (
+    PROJECT_ROOT / "balatro_source"
+    if (PROJECT_ROOT / "balatro_source").exists()
+    else PROJECT_ROOT / "assets" / "local" / "balatro_source"
+)
+DEFAULT_FONT_PATH = _BALATRO_SOURCE_DIR / "resources" / "fonts" / "m6x11plus.ttf"
 DEFAULT_MOD_DATASET_DIR = (
     Path.home() / "AppData" / "Roaming" / "Balatro" / "Mods" / "gamestate_dataset_cv" / "dataset_hud_ocr"
 )

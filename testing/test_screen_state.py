@@ -344,6 +344,21 @@ class TestScreenStateTracker(unittest.TestCase):
             self.assertIn(name, allowed)
         self.assertEqual(tracker.on_template_clicked("Select Blind"), CoarseScreenState.BLIND)
 
+    def test_pack_or_shop_idle_fallback_widens_to_select_blind(self):
+        tracker = ScreenStateTracker(state=CoarseScreenState.SHOP)
+        self.assertEqual(tracker.on_template_clicked("Open Pack", frame_idx=100), CoarseScreenState.PACK_OR_SHOP)
+        self.assertEqual(tracker.on_shop_idle_fallback(), CoarseScreenState.SHOP_OR_SELECT_OR_PACK)
+        allowed = tracker.allowed_template_names(frame_idx=200)
+        for name in ("Select Blind", "Skip Blind", "Skip Pack", "Use In Pack", "Buy Card", "Next Round"):
+            self.assertIn(name, allowed)
+        self.assertEqual(tracker.on_template_clicked("Select Blind", frame_idx=210), CoarseScreenState.BLIND)
+
+        tracker2 = ScreenStateTracker(state=CoarseScreenState.SHOP)
+        tracker2.on_template_clicked("Open Pack", frame_idx=300)
+        self.assertEqual(tracker2.on_template_clicked("Use In Pack", frame_idx=350), CoarseScreenState.PACK_OR_SHOP)
+        self.assertEqual(tracker2.on_shop_idle_fallback(), CoarseScreenState.SHOP_OR_SELECT_OR_PACK)
+        self.assertIn("Select Blind", tracker2.allowed_template_names(frame_idx=450))
+
     def test_cash_out_cooldown_after_held_item_click_and_reset(self):
         tracker = ScreenStateTracker(state=CoarseScreenState.BLIND)
         self.assertIn("Cash Out", tracker.allowed_template_names(frame_idx=100))

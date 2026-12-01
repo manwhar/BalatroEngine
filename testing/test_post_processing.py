@@ -7493,6 +7493,208 @@ class TestUrls2AuditFixes(unittest.TestCase):
         self.assertTrue(traj3.deltas[3].action.metadata.get("corrupted"))
         self.assertFalse(traj3.deltas[4].action.metadata.get("corrupted", False))
 
+    def test_multi_step_gap_bridging_pack_shop_select_blind(self) -> None:
+        from classifiers.inference import HudRecognitionOutput
+
+        img0 = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        def fake_hands(frames, **kwargs):
+            return [
+                HandRecognitionOutput(
+                    frame_index=f,
+                    timestamp_seconds=ts,
+                    cards=[_make_card_res("Ace", "Spades", selected=True)],
+                )
+                for _, f, ts in frames
+            ]
+
+        # (a) 3-step PACK -> SHOP -> SELECT -> BLIND gap: Open Pack -> [Skip Pack + Next Round + Select Blind] -> Play Hand
+        d_3step = {
+            "key": {"Select Blind": 0, "Play Hand": 1, "End Round": 2, "Cash Out": 3, "Open Pack": 4},
+            "frames": {
+                "100": {"action": 0, "box": [300, 200, 420, 250]},
+                "200": {"action": 1, "box": [705, 907, 912, 1032]},
+                "300": {"action": 2, "box": [500, 500, 600, 550]},
+                "400": {"action": 3, "box": [400, 300, 600, 370]},
+                "500": {"action": 4, "box": [1120, 900, 1220, 950]},
+                "650": {"action": 1, "box": [705, 907, 912, 1032]},
+                "750": {"action": 2, "box": [500, 500, 600, 550]},
+            },
+        }
+        dummy_3 = {f: img0 for f in (98, 200, 298, 398, 498, 650, 748)}
+
+        def fake_shops_3(frames, mode="shop", **kwargs):
+            outs = []
+            for _, f, ts in frames:
+                out = ShopRecognitionOutput(frame_index=f, timestamp_seconds=ts, mode=mode)
+                if f == 498:
+                    out.boosters = [_make_shop_item("p_celestial_normal_1", "Booster", [1100, 730, 1240, 900])]
+                outs.append(out)
+            return outs
+
+        def fake_hud_3(frames, fields_by_frame=None, **kwargs):
+            outs = []
+            for _, f, ts in frames:
+                vals = {k: None for k in (fields_by_frame or {}).get(f, ())}
+                if f == 298:
+                    vals.update({"hud_round_score": 400, "hud_blind_target": 300})
+                elif f == 650:
+                    vals.update({"hud_ante": 1, "hud_round": 2, "hud_blind_target": 450, "hud_hands": 4})
+                elif f == 748:
+                    vals.update({"hud_round_score": 500, "hud_blind_target": 450})
+                outs.append(HudRecognitionOutput(frame_index=f, timestamp_seconds=ts, values=vals))
+            return outs
+
+        with (
+            patch("classifiers.inference.batch_recognize_shops", side_effect=fake_shops_3),
+            patch("classifiers.inference.batch_recognize_hands", side_effect=fake_hands),
+            patch("classifiers.inference.batch_recognize_hud", side_effect=fake_hud_3),
+        ):
+            st3, traj3, plan3 = pp._build_run_trajectory_with_plan(
+                d_3step, deck=bm.Deck.RED_DECK, stake=bm.Stake.WHITE, seed="GAP3A", preloaded_frames=dummy_3, fps=60.0, expressive=True, rescan_shop_transitions=False
+            )
+        diag3 = plan3["diagnostics"]
+        self.assertEqual(diag3["location_mismatches"], [])
+        self.assertEqual(diag3["inferred_skip_packs"], 1)
+        self.assertEqual(diag3["inferred_next_rounds"], 1)
+        self.assertEqual(diag3["inferred_select_blinds"], 1)
+        self.assertEqual(st3.current_blind, bm.BlindName.BIG)
+        self.assertFalse(any(dl.action and dl.action.metadata.get("corrupted") for dl in traj3.deltas))
+
+        # (b) 2-step PACK -> SHOP -> SELECT gap: Open Pack -> [Skip Pack + Next Round] -> Select Blind
+        d_2step = {
+            "key": {"Select Blind": 0, "Play Hand": 1, "End Round": 2, "Cash Out": 3, "Open Pack": 4},
+            "frames": {
+                "100": {"action": 0, "box": [300, 200, 420, 250]},
+                "200": {"action": 1, "box": [705, 907, 912, 1032]},
+                "300": {"action": 2, "box": [500, 500, 600, 550]},
+                "400": {"action": 3, "box": [400, 300, 600, 370]},
+                "500": {"action": 4, "box": [1120, 900, 1220, 950]},
+                "650": {"action": 0, "box": [300, 200, 420, 250]},
+            },
+        }
+        dummy_2 = {f: img0 for f in (98, 200, 298, 398, 498, 648)}
+        with (
+            patch("classifiers.inference.batch_recognize_shops", side_effect=fake_shops_3),
+            patch("classifiers.inference.batch_recognize_hands", side_effect=fake_hands),
+            patch("classifiers.inference.batch_recognize_hud", side_effect=fake_hud_3),
+        ):
+            st2, traj2, plan2 = pp._build_run_trajectory_with_plan(
+                d_2step, deck=bm.Deck.RED_DECK, stake=bm.Stake.WHITE, seed="GAP2B", preloaded_frames=dummy_2, fps=60.0, expressive=True, rescan_shop_transitions=False
+            )
+        diag2 = plan2["diagnostics"]
+        self.assertEqual(diag2["location_mismatches"], [])
+        self.assertEqual(diag2["inferred_skip_packs"], 1)
+        self.assertEqual(diag2["inferred_next_rounds"], 1)
+        self.assertEqual(diag2["inferred_select_blinds"], 0)
+        self.assertEqual(st2.current_blind, bm.BlindName.BIG)
+        self.assertFalse(any(dl.action and dl.action.metadata.get("corrupted") for dl in traj2.deltas))
+
+        # (c) Boundary SELL_CARD / USE_CONSUMABLE disambiguation: Use In Pack -> Sell Card (in Shop) -> Use Consumable (in Blind) -> Play Hand
+        d_bound = {
+            "key": {
+                "Select Blind": 0, "Play Hand": 1, "End Round": 2, "Cash Out": 3,
+                "Buy Card": 4, "Open Pack": 5, "Use In Pack": 6, "Sell Card": 7, "Use Consumable": 8,
+            },
+            "frames": {
+                "100": {"action": 0, "box": [300, 200, 420, 250]},
+                "200": {"action": 1, "box": [705, 907, 912, 1032]},
+                "300": {"action": 2, "box": [500, 500, 600, 550]},
+                "400": {"action": 3, "box": [400, 300, 600, 370]},
+                "450": {"action": 4, "box": [855, 575, 945, 625]},
+                "500": {"action": 5, "box": [1120, 900, 1220, 950]},
+                "560": {"action": 6, "box": [830, 575, 950, 625]},
+                "620": {"action": 7, "box": [620, 110, 700, 170]},
+                "700": {"action": 8, "box": [1460, 110, 1540, 170]},
+                "750": {"action": 1, "box": [705, 907, 912, 1032]},
+            },
+        }
+        dummy_b = {f: img0 for f in (98, 200, 298, 398, 450, 498, 558, 618, 698, 750)}
+
+        def fake_shops_b(frames, mode="shop", **kwargs):
+            outs = []
+            for _, f, ts in frames:
+                out = ShopRecognitionOutput(frame_index=f, timestamp_seconds=ts, mode=mode)
+                if f == 450:
+                    out.shop_items = [_make_shop_item("j_joker", "Joker", [830, 380, 970, 560])]
+                elif f == 498:
+                    out.joker_bar = [_make_shop_item("j_joker", "Joker", [520, 40, 660, 220])]
+                    out.boosters = [_make_shop_item("p_celestial_normal_1", "Booster", [1100, 730, 1240, 900])]
+                elif f == 558:
+                    out.joker_bar = [_make_shop_item("j_joker", "Joker", [520, 40, 660, 220])]
+                    out.pack_items = [_make_shop_item("c_mercury", "Planet", [820, 380, 960, 560])]
+                elif f == 618:
+                    out.joker_bar = [_make_shop_item("j_joker", "Joker", [520, 40, 660, 220])]
+                    out.consumeables = [_make_shop_item("c_mercury", "Planet", [1380, 40, 1500, 220])]
+                elif f == 698:
+                    out.consumeables = [_make_shop_item("c_mercury", "Planet", [1380, 40, 1500, 220])]
+                outs.append(out)
+            return outs
+
+        def fake_hud_b(frames, fields_by_frame=None, **kwargs):
+            outs = []
+            for _, f, ts in frames:
+                vals = {k: None for k in (fields_by_frame or {}).get(f, ())}
+                if f == 298:
+                    vals.update({"hud_round_score": 400, "hud_blind_target": 300})
+                elif f == 618:
+                    vals.update({"hud_money": 6, "hud_ante": 1, "hud_round": 1, "hud_reroll_cost": 5})
+                elif f in (698, 750):
+                    vals.update({"hud_ante": 1, "hud_round": 2, "hud_blind_target": 450, "hud_hands": 4})
+                outs.append(HudRecognitionOutput(frame_index=f, timestamp_seconds=ts, values=vals))
+            return outs
+
+        with (
+            patch("classifiers.inference.batch_recognize_shops", side_effect=fake_shops_b),
+            patch("classifiers.inference.batch_recognize_hands", side_effect=fake_hands),
+            patch("classifiers.inference.batch_recognize_hud", side_effect=fake_hud_b),
+        ):
+            stb, trajb, planb = pp._build_run_trajectory_with_plan(
+                d_bound, deck=bm.Deck.RED_DECK, stake=bm.Stake.WHITE, seed="GAPBC", preloaded_frames=dummy_b, fps=60.0, expressive=True, rescan_shop_transitions=False
+            )
+        diagb = planb["diagnostics"]
+        self.assertEqual(diagb["location_mismatches"], [])
+        self.assertEqual(diagb["inferred_next_rounds"], 1)
+        self.assertEqual(diagb["inferred_select_blinds"], 1)
+        self.assertEqual(stb.location, bm.Location.BLIND)
+        self.assertFalse(any(dl.action and dl.action.metadata.get("corrupted") for dl in trajb.deltas))
+
+        # (d) 2-step BLIND -> CASH_OUT -> SHOP -> PACK gap: End Round -> [Cash Out + Open Pack] -> Use In Pack
+        d_b2p = {
+            "key": {"Select Blind": 0, "Play Hand": 1, "End Round": 2, "Use In Pack": 3, "Next Round": 4},
+            "frames": {
+                "100": {"action": 0, "box": [300, 200, 420, 250]},
+                "200": {"action": 1, "box": [705, 907, 912, 1032]},
+                "300": {"action": 2, "box": [500, 500, 600, 550]},
+                "500": {"action": 3, "box": [830, 575, 950, 625]},
+                "600": {"action": 4, "box": [100, 100, 200, 150]},
+            },
+        }
+        dummy_bp = {f: img0 for f in (98, 200, 298, 498, 598)}
+
+        def fake_shops_bp(frames, mode="shop", **kwargs):
+            outs = []
+            for _, f, ts in frames:
+                out = ShopRecognitionOutput(frame_index=f, timestamp_seconds=ts, mode=mode)
+                if f == 498:
+                    out.pack_items = [_make_shop_item("c_mercury", "Planet", [820, 380, 960, 560])]
+                outs.append(out)
+            return outs
+
+        with (
+            patch("classifiers.inference.batch_recognize_shops", side_effect=fake_shops_bp),
+            patch("classifiers.inference.batch_recognize_hands", side_effect=fake_hands),
+            patch("classifiers.inference.batch_recognize_hud", side_effect=fake_hud_3),
+        ):
+            stbp, trajbp, planbp = pp._build_run_trajectory_with_plan(
+                d_b2p, deck=bm.Deck.RED_DECK, stake=bm.Stake.WHITE, seed="GAPBP", preloaded_frames=dummy_bp, fps=60.0, expressive=True, rescan_shop_transitions=False
+            )
+        diagbp = planbp["diagnostics"]
+        self.assertEqual(diagbp["location_mismatches"], [])
+        self.assertEqual(diagbp["inferred_cash_outs"], 1)
+        self.assertEqual(stbp.location, bm.Location.SELECT)
+        self.assertFalse(any(dl.action and dl.action.metadata.get("corrupted") for dl in trajbp.deltas))
+
 
 def _convert_for_test(raw):
     from game.engine.cv_stubs import _convert_card_result_to_hand_card

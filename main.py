@@ -213,7 +213,10 @@ def _process_frame(
                 cash_out_present = True
             if result.match.confidence >= 0.95:
                 cash_out_box = [int(v) for v in result.box]
-            if min(abs(result.match.confidence - level) for level in (0.85, 0.95)) < TOLERANCE:
+            if (
+                min(abs(result.match.confidence - level) for level in (0.85, 0.95))
+                < TOLERANCE
+            ):
                 close_call = True
         if hasattr(result, "plot_kwargs") and result.found and result.plot_kwargs:
             matches.append((template, result.plot_kwargs))
@@ -231,12 +234,13 @@ def _process_frame(
                 }
                 if result.template_name == "Full Deck" and result.box is not None:
                     template_clicked["metadata"] = {
-                        "view_mode": detect_view_deck_tab_mode(
-                            img_bgr, result.box
-                        )
+                        "view_mode": detect_view_deck_tab_mode(img_bgr, result.box)
                     }
     clicked_scores.sort()
-    if len(clicked_scores) > 1 and (clicked_scores[-1] - clicked_scores[-2]) < TOLERANCE:
+    if (
+        len(clicked_scores) > 1
+        and (clicked_scores[-1] - clicked_scores[-2]) < TOLERANCE
+    ):
         close_call = True
     if close_call and any(gpu_matches.values()):
         return _process_frame(
@@ -474,7 +478,10 @@ def detect_video_actions(
             else:
                 blind_deck_tab_streak = 0
             _reset_open_pack_watch()
-            if screen_tracker.state == CoarseScreenState.SHOP:
+            if screen_tracker.state in (
+                CoarseScreenState.SHOP,
+                CoarseScreenState.PACK_OR_SHOP,
+            ):
                 shop_last_activity_frame = frame_idx
             else:
                 shop_last_activity_frame = None
@@ -530,18 +537,25 @@ def detect_video_actions(
             else:
                 _reset_cash_out_watch()
 
-            if screen_tracker.state == CoarseScreenState.SHOP:
-                if metrics.get("open_pack_present"):
-                    open_pack_visible_streak += 1
-                    open_pack_missing_streak = 0
-                elif open_pack_visible_streak >= 1:
-                    open_pack_missing_streak += 1
-                    if open_pack_missing_streak >= 2:
-                        screen_tracker.on_pack_possibly_opened()
-                        _reset_open_pack_watch()
-                        shop_last_activity_frame = None
+            if screen_tracker.state in (
+                CoarseScreenState.SHOP,
+                CoarseScreenState.PACK_OR_SHOP,
+            ):
+                if screen_tracker.state == CoarseScreenState.SHOP:
+                    if metrics.get("open_pack_present"):
+                        open_pack_visible_streak += 1
+                        open_pack_missing_streak = 0
+                    elif open_pack_visible_streak >= 1:
+                        open_pack_missing_streak += 1
+                        if open_pack_missing_streak >= 2:
+                            screen_tracker.on_pack_possibly_opened()
+                            _reset_open_pack_watch()
+                            shop_last_activity_frame = None
+                else:
+                    _reset_open_pack_watch()
                 if (
-                    screen_tracker.state == CoarseScreenState.SHOP
+                    screen_tracker.state
+                    in (CoarseScreenState.SHOP, CoarseScreenState.PACK_OR_SHOP)
                     and shop_last_activity_frame is not None
                     and (frame_idx - shop_last_activity_frame)
                     >= shop_pack_fallback_frames
@@ -651,7 +665,9 @@ def detect_video_actions(
                 return ready_map
 
             chunks = _ahead(_chunked_iterable(frames, 64), _prepare_chunk)
-            with tqdm(total=total_frames, desc=progress_desc, unit="frame", disable=quiet) as pbar:
+            with tqdm(
+                total=total_frames, desc=progress_desc, unit="frame", disable=quiet
+            ) as pbar:
                 for chunk, ready in chunks:
                     pending = list(chunk)
                     while pending:
