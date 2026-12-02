@@ -13,6 +13,7 @@ Computer vision pipeline and gamestate recognition system for **Balatro**, desig
 5. **HUD OCR & End-of-Round Classifiers (`classifiers/hud_ocr/`, `classifiers/end_round_classifier/`)**: Reads HUD counters (money, hands, discards, ante, round, round score, blind target, reroll cost) from gameplay frames and detects blind-win `END_ROUND` transitions between `Play Hand` and `Cash Out` using a temporal video classifier.
 6. **Balatro Game Engine & RNG Simulator (`game/`, `testing/`)**: A Python game-state, scoring, and deterministic LuaJIT PRNG simulation engine validated against in-game Lua telemetry logs.
 7. **Frame Extraction & Calibration Tools (`tools/` & root utilities)**: Geometry, shadow evaluation, and ROI cropping utilities to extract gameplay frames and align detection areas across video resolutions.
+8. **Training Workflows — Behavior Cloning, Critic Warmup, & PPO Reinforcement Learning (`training/`)**: End-to-end GPU-accelerated SL & RL stack built around `antezero_sim` (compiled Rust Balatro clone) and AnteZero's flagship `az_run95` Entity Transformer architecture.
 
 ---
 
@@ -109,7 +110,17 @@ A Python implementation of Balatro's game state, scoring rules, and deterministi
 
 ### 9. Testing & Parity Verification (`testing/`)
 - **Engine Parity Suite (`testing/test_engine_parity.py`)**: Replays archived in-game `run_telemetry.jsonl` logs (`testing/telemetry_data/`) to verify closed-loop `GameState` parity against real Balatro runs.
-- **Unit & Visual Tests**: Covers engine transitions (`test_engine.py`), poker hand scoring (`test_poker_hands.py`), CV stubs (`test_cv_stubs.py`), Blueprint compatibility (`test_blueprint_compat.py`), template matching (`test_templates.py`, `visualize_tests.py`), screen-state gating (`test_screen_state.py`), HUD OCR (`test_hud_ocr.py`), post-processing (`test_post_processing.py`), and trajectory round-trip reconstruction (`test_trajectory_codec.py`).
+- **Unit & Visual Tests**: Covers engine transitions (`test_engine.py`), poker hand scoring (`test_poker_hands.py`), CV stubs (`test_cv_stubs.py`), Blueprint compatibility (`test_blueprint_compat.py`), template matching (`test_templates.py`, `visualize_tests.py`), screen-state gating (`test_screen_state.py`), HUD OCR (`test_hud_ocr.py`), post-processing (`test_post_processing.py`), trajectory round-trip reconstruction (`test_trajectory_codec.py`), and training pipeline validation (`test_training_pipeline.py`).
+
+---
+
+### 10. Training Workflows: Behavior Cloning, Critic Warmup, & RL (`training/`)
+- **Models & Optimizer (`training/models/`)**: Exact port of AnteZero's flagship `az_run95` Entity Transformer (`Policy`, `d_model=384, layers=8, heads=12`, `HandMasker` pointer legality engine, `text_embeddings_384_v2.pt`, `BatchedMuon` + fused `Adam`, and `len_buckets=4` dynamic sequence packing).
+- **Simulator & Trajectory Bridge (`training/sim/`)**: Wraps the vendored Rust `antezero_sim` (`BalatroVecEnv`, `BalatroEnv`, `StartPool`), converts scraped `GameState` + CV shop/pack observations into `antezero_sim` observations (`state_bridge.py`), and builds a verified `StartPool` (`pool_builder.py`) with hidden-state reseeding (`resample_hidden`) so seeded RL starts randomize unseen draws and shops.
+- **Behavior Cloning (`training/behavior_clone/`)**: Incremental per-VOD step cache with a deterministic ~90% train / ~10% validation run-level split, legal-masked label-smoothed action + pointer supervision, per-Ante and per-action-family diagnostics, live Gold Stake rollouts, and PNG dashboards.
+- **Critic Warmup (`training/critic_warmup.py`, `training/reinforcement/critic_warmup.py`)**: Freezes actor parameters from a pretrained checkpoint and calibrates `model.v` on on-policy GAE returns across fresh multi-stake runs (weighted toward Gold Stake) and seeded Rust rollouts before RL.
+- **PPO Reinforcement Learning & Evaluation (`training/reinforcement/`)**: Multi-threaded vectorized PPO using `bf16`, `BatchedMuon`, KL & entropy controllers, 80% fresh runs across all 15 decks & all 8 stakes (`40% Gold, 25% Orange, 15% Purple, 9% Blue, 5% Black, 3% Green, 2% Red, 1% White`, encoded in both scalar feature `s[37]` and `Policy.stake_emb`) + 20% random seeded starts from scraped trajectories (with randomized seeds), separate fresh vs seeded winrate tracking, and standalone parallel Gold-Stake evaluation (`eval.py`).
+- **Metrics, Dashboards, & Data Audit (`training/metrics/`)**: Structured CSV/JSONL/Markdown loggers (`logger.py`), dark-themed multi-panel matplotlib dashboards (`plots.py`), and an invariant + simulator legality audit (`audit.py`) for scraped runs.
 
 ---
 
@@ -178,3 +189,30 @@ python classifiers/deck_classifier/test_video_frame.py --input path/to/frame.png
 python -m unittest discover -s testing
 python testing/test_engine_parity.py --all
 ```
+
+### Training Workflows (Behavior Cloning, Critic Warmup, RL, & Audit)
+```powershell
+# 1. Train Behavior Cloning (~90% train / ~10% val run split, outputs logs + bc_dashboard.png)
+python -m training.behavior_clone --name bc_run1 --epochs 20
+
+# 2. Warm up the Critic head with frozen actor weights (outputs critic_dashboard.png)
+python -m training.critic_warmup --weights training/weights/bc_run1/best.pt --name critic_run1
+
+# 3. Continue into PPO RL (80% fresh Gold Stake starts + 20% reseeded scraped mid-run starts)
+python -m training.reinforcement --weights training/weights/critic_run1/best.pt --name rl_run1
+
+# 4. Evaluate any checkpoint across all 15 Gold Stake decks (greedy & sampled)
+python -m training.reinforcement.eval --weights training/weights/rl_run1/best.pt --episodes 1500
+
+# 5. Audit scraped trajectories for quarantine & simulator legality invariants
+python -m training.metrics.audit --max-runs 150
+```
+
+---
+
+## Credits & Acknowledgements
+- **[namecallfilter / AnteZero](https://github.com/namecallfilter/antezero)**: Major training and simulation components in `training/` are adapted directly from AnteZero's `train` (`az_run95`) and `PR #12` branches, with heartfelt credit to `namecallfilter` for:
+  - The high-speed Rust Balatro simulator and parallel vectorized environment (`antezero_sim`, vendored in `training/reinforcement/antezero_sim_rs/`)
+  - The 8,326-dim entity observation encoding, 152 lean action space, and 32 card-selection verbs
+  - The flagship `az_run95` Entity Transformer architecture (`Policy`), `HandMasker` sequential card pointer, and pretrained card text embeddings (`text_embeddings_384_v2.pt`, `text_embeddings_256_v2.pt`)
+  - The `BatchedMuon` + PPO training recipe (`kl_ctl`, `ent_ctl`, `len_buckets` packing) and GPU FFT template-matching optimizations in the VOD pipeline

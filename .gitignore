@@ -17,3 +17,8 @@ JokerDisplay-2.0.8
 batch_runs
 
 cookies.txt
+training/reinforcement/antezero_sim_rs/target/
+training/metrics/*/
+training/behavior_clone/cache/
+*.npz
+*.bin

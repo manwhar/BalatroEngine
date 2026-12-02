@@ -1,0 +1,252 @@
+"""Configuration dataclasses for Critic Warmup and PPO Reinforcement Learning."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+from ..behavior_clone.dataset import DEFAULT_TRAJECTORIES_DIR
+from ..models.io import PRESETS
+from ..sim.env import DECKS
+from ..sim.pool_builder import DEFAULT_POOL_CACHE_DIR
+
+TRAINING_DIR = Path(__file__).resolve().parent.parent
+
+STAKE_NAMES: tuple[str, ...] = (
+    "White",
+    "Red",
+    "Green",
+    "Black",
+    "Blue",
+    "Purple",
+    "Orange",
+    "Gold",
+)
+
+# Default all-stake RL sampling weights (Stakes 1..8, White -> Gold, sum = 100):
+# White 1%, Red 2%, Green 3%, Black 5%, Blue 9%, Purple 15%, Orange 25%, Gold 40%.
+DEFAULT_STAKE_WEIGHTS: tuple[float, ...] = (1.0, 2.0, 3.0, 5.0, 9.0, 15.0, 25.0, 40.0)
+
+
+def parse_stake_weights(raw: str | Sequence[float]) -> tuple[float, ...]:
+    """Parses 8 non-negative stake weights `(White..Gold)` with positive total."""
+    if isinstance(raw, str):
+        parts = [float(x.strip()) for x in raw.split(",") if x.strip()]
+    else:
+        parts = [float(x) for x in raw]
+    if len(parts) != 8 or any(w < 0.0 for w in parts) or sum(parts) <= 0.0:
+        raise ValueError(f"Expected 8 non-negative stake weights summing > 0, got {raw!r}")
+    return tuple(parts)
+
+
+def default_combo_weights(
+    *,
+    stake_weights: Sequence[float] = DEFAULT_STAKE_WEIGHTS,
+    emphasize_hard_decks: bool = True,
+) -> dict[str, list[float]]:
+    """Returns `(deck, stake)` weights across all stakes (2x weight on Black & Plasma decks)."""
+    row = [float(w) for w in stake_weights]
+    if emphasize_hard_decks:
+        double = [2.0 * w for w in row]
+        return {
+            "default": row,
+            "b_black": double,
+            "b_plasma": double,
+        }
+    return {"default": row}
+
+
+def default_gold_combo_weights(*, emphasize_hard_decks: bool = True) -> dict[str, list[float]]:
+    """Returns Gold-only deck weights (legacy helper preserved for callers)."""
+    return default_combo_weights(
+        stake_weights=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+        emphasize_hard_decks=emphasize_hard_decks,
+    )
+
+
+def combo_weight_table(
+    combo_weights: dict[str, list[float]],
+    *,
+    stake_only: int = 0,
+) -> list[tuple[tuple[str, int], float]]:
+    """Expands per-deck stake weights into a `(deck, stake) -> weight` table (`stake_only=0` keeps all 8 stakes)."""
+    default_row = list(combo_weights.get("default", DEFAULT_STAKE_WEIGHTS))
+    table: list[tuple[tuple[str, int], float]] = []
+    for deck in DECKS:
+        row = list(combo_weights.get(deck, default_row))
+        for s_idx, w in enumerate(row, 1):
+            if stake_only and s_idx != stake_only:
+                continue
+            if float(w) > 0:
+                table.append(((deck, s_idx), float(w)))
+    if not table:
+        for deck in DECKS:
+            table.append(((deck, stake_only or 8), 1.0))
+    return table
+
+
+@dataclass
+class CriticWarmupConfig:
+    """Configuration for freezing actor weights and warming up `model.v` on GAE returns."""
+
+    name: str = "default"
+    weights: str = ""
+    trajectories_dir: str = str(DEFAULT_TRAJECTORIES_DIR)
+    pool_cache_dir: str = str(DEFAULT_POOL_CACHE_DIR)
+    max_pool_runs: int | None = None
+    seed: int = 42
+
+    # Rollout environment & hardware saturation (RTX 5090 + Ryzen 7 9800X3D)
+    num_envs: int = 1024
+    num_steps: int = 64
+    env_threads: int = 16
+    max_steps: int = 3000
+    endless_ante: int = 16
+    stake: int = 8
+    stake_only: int = 0              # 0 = sample all 8 stakes using `stake_weights`; 1..8 = single stake
+    stake_weights: tuple[float, ...] = DEFAULT_STAKE_WEIGHTS
+    emphasize_hard_decks: bool = True
+    start_frac: float = 0.20
+    start_reseed: bool = True
+    start_min_ante: int = 1
+    start_max_ante: int = 8
+    max_points_per_run: int = 16
+
+    # Critic optimization
+    updates: int = 80
+    ppo_epochs: int = 4
+    minibatch_size: int = 4096
+    microbatch_size: int = 4096
+    lr: float = 5e-4
+    lr_min: float = 5e-5
+    weight_decay: float = 0.0
+    max_grad_norm: float = 0.5
+    gamma: float = 1.0
+    gae_lambda: float = 0.95
+
+    bf16: bool = True
+    len_buckets: int = 4
+    device: str = "cuda"
+    save_every: int = 20
+
+
+@dataclass
+class RLConfig:
+    """Configuration matching AnteZero `az_run95` PPO, tuned for RTX 5090 + 9800X3D."""
+
+    name: str = "default"
+    weights: str | None = None
+    resume: bool = False
+    preset: str = "run95"
+    seed: int = 0
+
+    # Data & scraped start pool (20% seeded starts with random seeds by default)
+    trajectories_dir: str = str(DEFAULT_TRAJECTORIES_DIR)
+    pool_cache_dir: str = str(DEFAULT_POOL_CACHE_DIR)
+    max_pool_runs: int | None = None
+    start_frac: float = 0.20
+    start_frac_end: float = 0.0
+    start_frac_anneal_updates: int = 20000
+    start_reseed: bool = True
+    start_min_ante: int = 1
+    start_max_ante: int = 8
+    max_points_per_run: int = 16
+
+    # Environment setup
+    num_envs: int = 1024
+    num_steps: int = 64
+    env_threads: int = 16
+    max_steps: int = 3000
+    endless_ante: int = 16
+    stake: int = 8                   # Eval benchmark stake (8 = Gold)
+    stake_only: int = 0              # 0 = all 8 stakes via `stake_weights`; 1..8 = single stake
+    stake_weights: tuple[float, ...] = DEFAULT_STAKE_WEIGHTS
+    emphasize_hard_decks: bool = True
+    reward_mode: str = "blinds"
+    win_log: bool = True
+    reward_skip_deferred: bool = True
+    money_per_reward: float = 15.0
+    reorder_mask: bool = True
+    disable_softlocks: bool = True
+    obs_hide_face_down: bool = True
+
+    # Run length & checkpoints
+    total_steps: int = 131_072_000   # 2,000 updates of 65,536 steps (set higher via CLI for full multi-day runs)
+    save_every: int = 50
+    keep_ckpt_every: int = 250
+    eval_every: int = 100
+    eval_episodes: int = 300
+    eval_seed: int = 200_000
+
+    # PPO & optimizer (az_run95 defaults)
+    optimizer: str = "muon"
+    lr: float | None = None          # Auto: 6e-5 when continuing from --weights, 6e-4 from scratch
+    lr_floor: float | None = None    # Auto: 2.5e-5 when continuing from --weights, 5e-5 from scratch
+    lr_schedule: str = "exp"
+    lr_decay_updates: int = 800
+    lr_warmup_updates: int = 0
+    muon_wd: float = 0.05
+    weight_decay: float = 0.0
+    embed_adam: bool = True
+    embed_freeze_updates: int = 0
+
+    gamma: float = 1.0
+    gae_lambda: float = 0.95
+    clip: float = 0.2
+    epochs: int = 1
+    minibatch_size: int = 4096
+    microbatch_size: int = 4096
+    ent_coef: float = 0.01
+    vf_coef: float = 0.5
+    max_grad_norm: float = 0.5
+
+    # Gradient-share controller (`origin/grad-share-ctl`)
+    share_ctl: bool = False
+    share_vf_target: float = 0.5
+    share_ent_target: float = 0.018
+    share_every: int = 4
+    share_ema: float = 0.1
+    share_max_step: float = 0.05
+    share_vf_min: float = 0.005
+    share_vf_max: float = 2.0
+    share_ent_ctl: bool = False
+    share_start: int = 0
+
+    # KL & Entropy controllers from az_run95
+    target_kl: float = 0.0012
+    kl_start: int = 2000
+    kl_high: float = 1.25
+    kl_low: float = 0.75
+    kl_step: float = 0.03
+    kl_max_factor: float = 2.0
+    kl_ema: float = 0.1
+
+    ent_target: float = 0.0
+    ent_start: int = 500
+    ent_gain: float = 0.1
+    ent_ema: float = 0.1
+    ent_coef_min: float = 0.002
+    ent_coef_max: float = 0.05
+
+    bf16: bool = True
+    len_buckets: int = 4
+    compile_model: bool = False
+    buf_device: str = ""             # Empty = keep rollout obs on CUDA (fits comfortably in 32GB 5090!)
+    pinned_gather: bool = True
+    device: str = "cuda"
+
+    def resolved_lr(self) -> tuple[float, float, int]:
+        """Chooses warm-start LR when `--weights` is supplied, else AnteZero `baseline_1024x64` LR."""
+        has_weights = bool(self.weights)
+        lr = float(self.lr if self.lr is not None else (6e-5 if has_weights else 6e-4))
+        floor = float(self.lr_floor if self.lr_floor is not None else (2.5e-5 if has_weights else 5e-5))
+        warmup = int(self.lr_warmup_updates if self.lr_warmup_updates > 0 else (20 if has_weights else 0))
+        return lr, floor, warmup
+
+    def start_frac_at(self, update: int) -> float:
+        """Linearly anneals `start_frac` toward `start_frac_end` when `start_frac_anneal_updates > 0`."""
+        if self.start_frac_anneal_updates <= 0 or self.start_frac_end < 0:
+            return float(self.start_frac)
+        t = min(1.0, max(0.0, float(update) / float(self.start_frac_anneal_updates)))
+        return float(self.start_frac + t * (self.start_frac_end - self.start_frac))

@@ -1,0 +1,556 @@
+"""Behavior Cloning trainer & CLI for the AnteZero `az_run95` Entity Transformer.
+
+Usage:
+    python -m training.behavior_clone --name bc_run1 --epochs 20
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+import json
+import math
+from pathlib import Path
+import random
+import time
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from ..metrics.logger import MetricsLogger
+from ..metrics.plots import plot_bc_dashboard
+from ..models import speed as SP
+from ..models.io import PRESETS, build_policy, save_checkpoint
+from ..models.optim import build_optimizer
+from ..sim.env import obs_layout
+from .dataset import (
+    ACTION_FAMILIES,
+    BCDataset,
+    BCDatasetSummary,
+    DEFAULT_CACHE_DIR,
+    DEFAULT_TRAJECTORIES_DIR,
+    build_bc_datasets,
+)
+
+TRAINING_DIR = Path(__file__).resolve().parent.parent
+
+
+@dataclass
+class BCConfig:
+    name: str = "default"
+    trajectories_dir: str = str(DEFAULT_TRAJECTORIES_DIR)
+    cache_dir: str = str(DEFAULT_CACHE_DIR)
+    val_split: float = 0.10
+    seed: int = 42
+    max_runs: int | None = None
+    workers: int | None = None
+    force_rebuild_cache: bool = False
+
+    preset: str = "run95"
+    weights: str | None = None
+    epochs: int = 20
+    batch_size: int = 1024
+    optimizer: str = "muon"
+    lr: float = 3e-4
+    lr_min: float = 1e-5
+    warmup_frac: float = 0.05
+    weight_decay: float = 1e-4
+    muon_wd: float = 0.02
+    grad_clip: float = 1.0
+    embed_freeze_epochs: int = 1
+
+    label_smoothing: float = 0.02
+    pick_weight: float = 1.0
+    bf16: bool = True
+    len_buckets: int = 4
+    eval_every: int = 5
+    eval_episodes: int = 120
+    eval_threads: int = 16
+    device: str = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _cosine_lr(step: int, total_steps: int, base_lr: float, min_lr: float, warmup_steps: int) -> float:
+    if warmup_steps > 0 and step < warmup_steps:
+        return base_lr * float(step + 1) / float(warmup_steps)
+    denom = max(1, total_steps - warmup_steps)
+    prog = min(1.0, max(0.0, float(step - warmup_steps) / float(denom)))
+    return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * prog))
+
+
+def _set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+@torch.no_grad()
+def _evaluate_validation(
+    net,
+    ds: BCDataset,
+    device: torch.device,
+    *,
+    batch_size: int,
+    pick_weight: float,
+    amp: bool,
+    pgather,
+) -> tuple[dict[str, float], dict[str, dict[str, float]], dict[int, dict[str, float]]]:
+    """Runs full validation pass and breaks down accuracy across Action Families and Antes."""
+    model = net.model
+    model.eval()
+    n = len(ds)
+    n_fam = len(ACTION_FAMILIES)
+    fam_counts = torch.zeros(n_fam, dtype=torch.long, device=device)
+    fam_top1 = torch.zeros(n_fam, dtype=torch.long, device=device)
+    fam_full = torch.zeros(n_fam, dtype=torch.long, device=device)
+
+    max_ante = 16
+    ante_counts = torch.zeros(max_ante, dtype=torch.long, device=device)
+    ante_top1 = torch.zeros(max_ante, dtype=torch.long, device=device)
+    ante_full = torch.zeros(max_ante, dtype=torch.long, device=device)
+
+    tot_loss = tot_ace = tot_pce = tot_ent = tot_pent = tot_conf = tot_tprob = 0.0
+    tot_top1 = tot_top3 = tot_full = 0
+    tot_pick_ok = tot_pick_cnt = 0
+
+    for i0 in range(0, n, batch_size):
+        idx = torch.arange(i0, min(i0 + batch_size, n), dtype=torch.long)
+        b = ds.slice_to(idx, device, pgather=pgather)
+        res = model.bc_loss(
+            b.x,
+            b.mask,
+            b.action,
+            b.action_sp,
+            b.picks,
+            b.pick_masks,
+            label_smoothing=0.0,
+            pick_weight=pick_weight,
+            amp=amp,
+            pick_fn=net.pick_roll,
+        )
+        bs = len(idx)
+        tot_loss += float(res["loss"].item()) * bs
+        tot_ace += float(res["action_ce"].item()) * bs
+        tot_pce += float(res["pick_ce"].item()) * bs
+        tot_ent += float(res["entropy"].item()) * bs
+        tot_pent += float(res["pick_entropy"].item()) * bs
+        tot_conf += float(res["confidence"].sum().item())
+        tot_tprob += float(res["target_prob"].sum().item())
+
+        t1 = res["top1_ok"]
+        t3 = res["top3_ok"]
+        fo = res["full_ok"]
+        ap = res["active_pick"]
+        po = res["pick_ok"] & ap
+
+        tot_top1 += int(t1.sum().item())
+        tot_top3 += int(t3.sum().item())
+        tot_full += int(fo.sum().item())
+        tot_pick_ok += int(po.sum().item())
+        tot_pick_cnt += int(ap.sum().item())
+
+        fid = b.family_id.clamp(0, n_fam - 1)
+        fam_counts.scatter_add_(0, fid, torch.ones_like(fid))
+        fam_top1.scatter_add_(0, fid, t1.long())
+        fam_full.scatter_add_(0, fid, fo.long())
+
+        aid = b.ante.clamp(0, max_ante - 1)
+        ante_counts.scatter_add_(0, aid, torch.ones_like(aid))
+        ante_top1.scatter_add_(0, aid, t1.long())
+        ante_full.scatter_add_(0, aid, fo.long())
+
+    denom = max(1, n)
+    metrics = {
+        "val_loss": tot_loss / denom,
+        "val_action_ce": tot_ace / denom,
+        "val_pick_ce": tot_pce / denom,
+        "val_top1": tot_top1 / denom,
+        "val_top3": tot_top3 / denom,
+        "val_pick_acc": (tot_pick_ok / max(1, tot_pick_cnt)) if tot_pick_cnt > 0 else 1.0,
+        "val_full_acc": tot_full / denom,
+        "val_entropy": tot_ent / denom,
+        "val_pick_entropy": tot_pent / denom,
+        "val_conf": tot_conf / denom,
+        "val_target_prob": tot_tprob / denom,
+    }
+
+    fam_stats: dict[str, dict[str, float]] = {}
+    fc, ft1, ffl = fam_counts.cpu().tolist(), fam_top1.cpu().tolist(), fam_full.cpu().tolist()
+    for fid, name in enumerate(ACTION_FAMILIES):
+        if fc[fid] > 0:
+            fam_stats[name] = {
+                "count": float(fc[fid]),
+                "top1": ft1[fid] / fc[fid],
+                "full": ffl[fid] / fc[fid],
+            }
+
+    ante_stats: dict[int, dict[str, float]] = {}
+    ac, at1, afl = ante_counts.cpu().tolist(), ante_top1.cpu().tolist(), ante_full.cpu().tolist()
+    for ante_i in range(1, max_ante):
+        if ac[ante_i] > 0:
+            ante_stats[ante_i] = {
+                "count": float(ac[ante_i]),
+                "top1": at1[ante_i] / ac[ante_i],
+                "full": afl[ante_i] / ac[ante_i],
+            }
+
+    return metrics, fam_stats, ante_stats
+
+
+def train_bc(cfg: BCConfig) -> dict[str, Any]:
+    """Executes Behavior Cloning with incremental cache compilation, dashboards, and checkpoints."""
+    _set_seed(cfg.seed)
+    device = torch.device(cfg.device)
+    amp = bool(cfg.bf16 and device.type == "cuda")
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+
+    weights_dir = TRAINING_DIR / "weights" / f"bc_{cfg.name}"
+    metrics_dir = TRAINING_DIR / "metrics" / f"bc_{cfg.name}"
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"[BC:{cfg.name}] Loading & incrementally compiling trajectories from {cfg.trajectories_dir} ...", flush=True)
+    t_load0 = time.perf_counter()
+    train_ds, val_ds, ds_summary = build_bc_datasets(
+        cfg.trajectories_dir,
+        cfg.cache_dir,
+        val_split=cfg.val_split,
+        seed=cfg.seed,
+        max_runs=cfg.max_runs,
+        workers=cfg.workers,
+        force_rebuild=cfg.force_rebuild_cache,
+        pin_memory=(device.type == "cuda"),
+    )
+    load_sec = time.perf_counter() - t_load0
+    print(
+        f"[BC:{cfg.name}] Loaded {ds_summary.total_vods} VODs in {load_sec:.1f}s | "
+        f"Train: {ds_summary.train_vods} runs ({ds_summary.train_samples:,} steps) | "
+        f"Val: {ds_summary.val_vods} runs ({ds_summary.val_samples:,} steps) | "
+        f"Skipped/Errors: {ds_summary.skipped_steps}/{ds_summary.error_steps}",
+        flush=True,
+    )
+    if len(train_ds) == 0:
+        raise RuntimeError("No training samples extracted from trajectories.")
+
+    (metrics_dir / "dataset_split.json").write_text(
+        json.dumps(
+            {
+                "config": asdict(cfg),
+                "dataset": {
+                    **asdict(ds_summary),
+                    "load_sec": load_sec,
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    groups, _ = obs_layout()
+    net = build_policy(
+        groups,
+        device,
+        preset=cfg.preset,
+        weights=cfg.weights,
+        len_buckets=cfg.len_buckets,
+    )
+    model = net.model
+    n_params = sum(p.numel() for p in model.parameters())
+    print(
+        f"[BC:{cfg.name}] Policy preset={cfg.preset} params={n_params / 1e6:.2f}M device={device} "
+        f"bf16={amp} len_buckets={cfg.len_buckets}",
+        flush=True,
+    )
+
+    opt, emb_ids = build_optimizer(
+        model,
+        optimizer=cfg.optimizer,
+        lr=cfg.lr,
+        weight_decay=cfg.weight_decay,
+        muon_wd=cfg.muon_wd,
+        fast_opt=True,
+        dev=device,
+        emb_params=net.emb_params,
+    )
+    pgather = SP.PinnedGather(device) if device.type == "cuda" else None
+
+    steps_per_epoch = max(1, math.ceil(len(train_ds) / cfg.batch_size))
+    total_opt_steps = max(1, cfg.epochs * steps_per_epoch)
+    warmup_steps = int(round(total_opt_steps * cfg.warmup_frac))
+
+    logger = MetricsLogger(metrics_dir, resume=False)
+    history: list[dict[str, Any]] = []
+    sim_eval_history: list[dict[str, Any]] = []
+    best_val_full = -1.0
+    global_step = 0
+
+    for epoch in range(1, cfg.epochs + 1):
+        t_ep0 = time.perf_counter()
+        model.train()
+        perm = torch.randperm(len(train_ds))
+        freeze_emb = epoch <= cfg.embed_freeze_epochs and bool(emb_ids)
+
+        tr_loss = tr_ace = tr_pce = tr_grad = 0.0
+        tr_top1 = tr_full = 0
+        seen = 0
+        last_lr = cfg.lr
+
+        for b_i, i0 in enumerate(range(0, len(train_ds), cfg.batch_size)):
+            idx = perm[i0 : i0 + cfg.batch_size]
+            lr_now = _cosine_lr(global_step, total_opt_steps, cfg.lr, cfg.lr_min, warmup_steps)
+            for gp in opt.param_groups:
+                is_emb = freeze_emb and any(id(p) in emb_ids for p in gp["params"])
+                gp["lr"] = 0.0 if is_emb else lr_now
+            last_lr = lr_now
+
+            batch = train_ds.slice_to(idx, device, pgather=pgather)
+            opt.zero_grad(set_to_none=True)
+            out = model.bc_loss(
+                batch.x,
+                batch.mask,
+                batch.action,
+                batch.action_sp,
+                batch.picks,
+                batch.pick_masks,
+                label_smoothing=cfg.label_smoothing,
+                pick_weight=cfg.pick_weight,
+                amp=amp,
+                pick_fn=net.pick_train,
+            )
+            out["loss"].backward()
+            gnorm = float(nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip).item())
+            opt.step()
+
+            bs = len(idx)
+            seen += bs
+            tr_loss += float(out["loss"].item()) * bs
+            tr_ace += float(out["action_ce"].item()) * bs
+            tr_pce += float(out["pick_ce"].item()) * bs
+            tr_grad += gnorm
+            tr_top1 += int(out["top1_ok"].sum().item())
+            tr_full += int(out["full_ok"].sum().item())
+            global_step += 1
+
+        ep_train_sec = max(1e-6, time.perf_counter() - t_ep0)
+        sps = seen / ep_train_sec
+
+        if len(val_ds) > 0:
+            val_metrics, fam_stats, ante_stats = _evaluate_validation(
+                net,
+                val_ds,
+                device,
+                batch_size=cfg.batch_size,
+                pick_weight=cfg.pick_weight,
+                amp=amp,
+                pgather=pgather,
+            )
+        else:
+            val_metrics = {
+                "val_loss": float("nan"),
+                "val_action_ce": float("nan"),
+                "val_pick_ce": float("nan"),
+                "val_top1": float("nan"),
+                "val_top3": float("nan"),
+                "val_pick_acc": float("nan"),
+                "val_full_acc": float("nan"),
+                "val_entropy": float("nan"),
+                "val_pick_entropy": float("nan"),
+                "val_conf": float("nan"),
+                "val_target_prob": float("nan"),
+            }
+            fam_stats, ante_stats = {}, {}
+
+        row: dict[str, Any] = {
+            "epoch": epoch,
+            "opt_step": global_step,
+            "lr": last_lr,
+            "train_loss": tr_loss / max(1, seen),
+            "train_action_ce": tr_ace / max(1, seen),
+            "train_pick_ce": tr_pce / max(1, seen),
+            "train_top1": tr_top1 / max(1, seen),
+            "train_full_acc": tr_full / max(1, seen),
+            "grad_norm": tr_grad / max(1, steps_per_epoch),
+            "steps_per_sec": sps,
+            **val_metrics,
+        }
+
+        if cfg.eval_episodes > 0 and cfg.eval_every > 0 and (epoch % cfg.eval_every == 0 or epoch == cfg.epochs):
+            from ..reinforcement.eval import evaluate_policy
+
+            sim_res = evaluate_policy(
+                net,
+                device,
+                episodes=cfg.eval_episodes,
+                threads=cfg.eval_threads,
+                seed=50_000 + epoch * 1000,
+                amp=amp,
+                include_sampled=True,
+            )
+            row["sim_greedy_win"] = sim_res["greedy_win"]
+            row["sim_greedy_ante"] = sim_res["greedy_ante"]
+            row["sim_sampled_win"] = sim_res.get("sampled_win", float("nan"))
+            sim_eval_history.append({"epoch": epoch, **sim_res})
+
+        logger.log(row)
+        history.append(row)
+
+        val_score = row["val_full_acc"] if math.isfinite(row["val_full_acc"]) else row["train_full_acc"]
+        if val_score >= best_val_full:
+            best_val_full = val_score
+            save_checkpoint(
+                weights_dir / "best.pt",
+                model,
+                net.config,
+                opt=opt,
+                state={"epoch": epoch, "best_val_full": best_val_full},
+                extra={"bc_metrics": row},
+            )
+        save_checkpoint(
+            weights_dir / "last.pt",
+            model,
+            net.config,
+            opt=opt,
+            state={"epoch": epoch, "best_val_full": best_val_full},
+            extra={"bc_metrics": row},
+        )
+
+        # Write breakdown & render live PNG dashboard
+        plot_bc_dashboard(
+            metrics_dir / "bc_dashboard.png",
+            history,
+            val_family_stats=fam_stats,
+            val_ante_stats=ante_stats,
+            sim_eval_history=sim_eval_history,
+            title=f"Behavior Cloning ({cfg.name}) — {cfg.preset} ({ds_summary.train_vods} train / {ds_summary.val_vods} val VODs)",
+        )
+        fam_lines = [
+            "| Action Family | Val Samples | Top-1 Acc | Full Exact Acc |",
+            "|---|---|---|---|",
+        ] + [
+            f"| {k} | {int(v['count']):,} | {v['top1']:.2%} | {v['full']:.2%} |"
+            for k, v in sorted(fam_stats.items(), key=lambda kv: -kv[1]["count"])
+        ]
+        ante_lines = [
+            "| Ante | Val Samples | Top-1 Acc | Full Exact Acc |",
+            "|---|---|---|---|",
+        ] + [
+            f"| Ante {a} | {int(v['count']):,} | {v['top1']:.2%} | {v['full']:.2%} |"
+            for a, v in sorted(ante_stats.items())
+        ]
+        logger.write_summary(
+            f"Behavior Cloning Summary — `{cfg.name}`",
+            {
+                "Preset": cfg.preset,
+                "Epoch": f"{epoch}/{cfg.epochs}",
+                "Train Runs / Samples": f"{ds_summary.train_vods} / {ds_summary.train_samples:,}",
+                "Val Runs / Samples": f"{ds_summary.val_vods} / {ds_summary.val_samples:,}",
+                "Best Val Full Exact Acc": f"{best_val_full:.2%}",
+                "Latest Val Top-1 Action": f"{row['val_top1']:.2%}" if math.isfinite(row["val_top1"]) else "n/a",
+                "Latest Val Top-3 Action": f"{row['val_top3']:.2%}" if math.isfinite(row["val_top3"]) else "n/a",
+                "Latest Val Card-Pick Exact": f"{row['val_pick_acc']:.2%}" if math.isfinite(row["val_pick_acc"]) else "n/a",
+                "Train Throughput": f"{sps:,.0f} samples/s",
+                "Best Checkpoint": str(weights_dir / "best.pt"),
+            },
+            extra_sections=[("Validation by Action Family", fam_lines), ("Validation by Ante", ante_lines)],
+        )
+
+        sim_note = (
+            f" | sim_win={row['sim_greedy_win']:.1%} (A{row['sim_greedy_ante']:.2f})"
+            if "sim_greedy_win" in row
+            else ""
+        )
+        print(
+            f"[BC:{cfg.name}] ep {epoch:02d}/{cfg.epochs} | "
+            f"loss {row['train_loss']:.4f}/{row['val_loss']:.4f} | "
+            f"top1 {row['train_top1']:.1%}/{row['val_top1']:.1%} | "
+            f"pick {row['val_pick_acc']:.1%} | full {row['val_full_acc']:.1%} | "
+            f"{sps:,.0f} samp/s{sim_note}",
+            flush=True,
+        )
+
+    return {
+        "weights_dir": str(weights_dir),
+        "metrics_dir": str(metrics_dir),
+        "best_checkpoint": str(weights_dir / "best.pt"),
+        "dashboard": str(metrics_dir / "bc_dashboard.png"),
+        "best_val_full": best_val_full,
+        "last_row": history[-1],
+    }
+
+
+def parse_args(argv: list[str] | None = None) -> BCConfig:
+    p = argparse.ArgumentParser(description="Train AnteZero az_run95 Behavior Cloning on scraped VOD runs.")
+    p.add_argument("--name", default="default", help="Run identifier -> weights/bc_<name> & metrics/bc_<name>.")
+    p.add_argument("--trajectories-dir", default=str(DEFAULT_TRAJECTORIES_DIR))
+    p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
+    p.add_argument("--val-split", type=float, default=0.10, help="Fraction of runs held out for validation (~0.10).")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--max-runs", type=int, default=None, help="Optional cap on VOD files loaded (for tests).")
+    p.add_argument("--workers", type=int, default=None, help="Parallel VOD compilation workers.")
+    p.add_argument("--force-rebuild-cache", action="store_true")
+
+    p.add_argument("--preset", choices=sorted(PRESETS.keys()), default="run95")
+    p.add_argument("--weights", default=None, help="Optional checkpoint path to initialize weights from.")
+    p.add_argument("--epochs", type=int, default=20)
+    p.add_argument("--batch-size", type=int, default=1024)
+    p.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--lr-min", type=float, default=1e-5)
+    p.add_argument("--warmup-frac", type=float, default=0.05)
+    p.add_argument("--weight-decay", type=float, default=1e-4)
+    p.add_argument("--muon-wd", type=float, default=0.02)
+    p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--embed-freeze-epochs", type=int, default=1)
+    p.add_argument("--label-smoothing", type=float, default=0.02)
+    p.add_argument("--pick-weight", type=float, default=1.0)
+    p.add_argument("--no-bf16", action="store_true", help="Disable bfloat16 autocast.")
+    p.add_argument("--len-buckets", type=int, default=4)
+    p.add_argument("--eval-every", type=int, default=5, help="Run live Gold-Stake sim eval every N epochs (0 disables).")
+    p.add_argument("--eval-episodes", type=int, default=120, help="Gold-Stake episodes per sim eval (0 disables).")
+    p.add_argument("--eval-threads", type=int, default=16)
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+
+    ns = p.parse_args(argv)
+    return BCConfig(
+        name=ns.name,
+        trajectories_dir=ns.trajectories_dir,
+        cache_dir=ns.cache_dir,
+        val_split=ns.val_split,
+        seed=ns.seed,
+        max_runs=ns.max_runs,
+        workers=ns.workers,
+        force_rebuild_cache=ns.force_rebuild_cache,
+        preset=ns.preset,
+        weights=ns.weights,
+        epochs=ns.epochs,
+        batch_size=ns.batch_size,
+        optimizer=ns.optimizer,
+        lr=ns.lr,
+        lr_min=ns.lr_min,
+        warmup_frac=ns.warmup_frac,
+        weight_decay=ns.weight_decay,
+        muon_wd=ns.muon_wd,
+        grad_clip=ns.grad_clip,
+        embed_freeze_epochs=ns.embed_freeze_epochs,
+        label_smoothing=ns.label_smoothing,
+        pick_weight=ns.pick_weight,
+        bf16=not ns.no_bf16,
+        len_buckets=ns.len_buckets,
+        eval_every=ns.eval_every,
+        eval_episodes=ns.eval_episodes,
+        eval_threads=ns.eval_threads,
+        device=ns.device,
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    cfg = parse_args(argv)
+    train_bc(cfg)
+
+
+if __name__ == "__main__":
+    main()

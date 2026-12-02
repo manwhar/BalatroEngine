@@ -1,0 +1,256 @@
+"""PPO optimizer & update loop ported from AnteZero `az_run95`."""
+
+from __future__ import annotations
+
+import math
+import torch
+import torch.nn as nn
+
+from ..models import speed as SP
+from ..models.optim import build_optimizer, muon_params
+from .config import RLConfig
+from .rollout import RolloutBuffer, explained_variance
+from .schedules import compute_lr, update_ent_controller, update_kl_controller, update_share_controller
+
+
+def new_share_ctl(cfg: RLConfig) -> dict:
+    """Initial state for the gradient-share controller."""
+    return {
+        "vf": float(cfg.vf_coef),
+        "ent": float(cfg.ent_coef),
+        "ema_pg": None,
+        "ema_ent": None,
+        "ema_vl": None,
+        "n": 0,
+    }
+
+
+class PPOTrainer:
+    """Clipped-surrogate PPO with `BatchedMuon + fused Adam`, KL/entropy/share controllers, and OOM fallback."""
+
+    def __init__(self, cfg: RLConfig, net, dev: torch.device, opt=None) -> None:
+        self.cfg = cfg
+        self.net = net
+        self.model = net.model
+        self.dev = dev
+        lr0, _, _ = cfg.resolved_lr()
+        if opt is None:
+            self.opt, self.emb_ids = build_optimizer(
+                net.model,
+                optimizer=cfg.optimizer,
+                lr=lr0,
+                weight_decay=cfg.weight_decay,
+                muon_wd=cfg.muon_wd,
+                embed_adam=cfg.embed_adam,
+                fast_opt=True,
+                dev=dev,
+                emb_params=net.emb_params,
+            )
+        else:
+            self.opt, self.emb_ids = opt, set()
+        self.pick_train = net.pick_train or net.model.pick_cards
+        self.state: dict = {
+            "kl_ctl": {"m": 1.0, "ema": None},
+            "ent_ctl": {"coef": float(cfg.ent_coef), "ema": None},
+        }
+        self.share = bool(getattr(cfg, "share_ctl", False))
+        self._share_active = True
+        self.trunk: list[nn.Parameter] = []
+        if self.share:
+            self.trunk = muon_params(net.model, embed_adam=cfg.embed_adam, emb_params=net.emb_params)
+            self.state["share_ctl"] = new_share_ctl(cfg)
+        self.buffer: RolloutBuffer | None = None
+        self.buf_dev = dev
+        self.pgather = None
+        self.amp = False
+        self.lr = float("nan")
+
+    def state_dict(self) -> dict:
+        return self.state
+
+    def load_state_dict(self, d: dict) -> None:
+        ent_ctl = d.get("ent_ctl") if self.cfg.ent_target > 0 else None
+        self.state = {
+            "kl_ctl": dict(d["kl_ctl"]),
+            "ent_ctl": dict(ent_ctl) if ent_ctl else {"coef": float(self.cfg.ent_coef), "ema": None},
+        }
+        if self.share:
+            self.state["share_ctl"] = dict(d.get("share_ctl") or new_share_ctl(self.cfg))
+
+    def setup(self, obs_dim: int, n_actions: int, amp: bool) -> None:
+        c = self.cfg
+        self.amp = bool(amp)
+        self.buf_dev = torch.device(c.buf_device) if c.buf_device else self.dev
+        self.pgather = SP.PinnedGather(self.dev) if (c.pinned_gather and self.buf_dev.type == "cpu" and self.dev.type == "cuda") else None
+        self.buffer = RolloutBuffer(c.num_steps, c.num_envs, obs_dim, n_actions, self.dev, self.buf_dev)
+
+    def begin_update(self, update: int, steps: int) -> float:
+        c = self.cfg
+        lr = compute_lr(c, update, steps, self.state["kl_ctl"])
+        frozen = bool(self.net.emb_params) and (c.embed_freeze_updates < 0 or update < c.embed_freeze_updates)
+        for gp in self.opt.param_groups:
+            is_emb = frozen and any(id(p) in self.emb_ids for p in gp["params"])
+            gp["lr"] = 0.0 if is_emb else lr
+        self.lr = lr
+        return lr
+
+    def update(self, last_x: torch.Tensor, update: int) -> dict[str, float]:
+        if self.share:
+            self._share_active = update >= self.cfg.share_start
+            do_share = (update - 1) % max(1, self.cfg.share_every) == 0
+            pg, vl, ent, kl, ev, gnorm, vf_used, ent_used = self._optimize(last_x, None, share=do_share)
+            update_kl_controller(self.cfg, update, kl, self.state["kl_ctl"])
+            return {
+                "pg": pg,
+                "vl": vl,
+                "ent": ent,
+                "kl": kl,
+                "explained_var": ev,
+                "grad_norm": gnorm,
+                "lr": self.lr,
+                "kl_factor": float(self.state["kl_ctl"]["m"]),
+                "ent_coef": ent_used,
+                "vf_coef": vf_used,
+            }
+        ent_coef = float(self.state["ent_ctl"]["coef"])
+        pg, vl, ent, kl, ev, gnorm, vf_used, _ = self._optimize(last_x, ent_coef, share=False)
+        update_kl_controller(self.cfg, update, kl, self.state["kl_ctl"])
+        update_ent_controller(self.cfg, update, ent, self.state["ent_ctl"])
+        return {
+            "pg": pg,
+            "vl": vl,
+            "ent": ent,
+            "kl": kl,
+            "explained_var": ev,
+            "grad_norm": gnorm,
+            "lr": self.lr,
+            "kl_factor": float(self.state["kl_ctl"]["m"]),
+            "ent_coef": ent_coef,
+            "vf_coef": vf_used,
+        }
+
+    def _optimize(
+        self, last_x: torch.Tensor, ent_coef: float | None, *, share: bool = False
+    ) -> tuple[float, float, float, float, float, float, float, float]:
+        c = self.cfg
+        assert self.buffer is not None
+        vf_used = float(c.vf_coef)
+        ent_used = float(c.ent_coef if ent_coef is None else ent_coef)
+        measured_share = False
+        ctl = self.state.get("share_ctl")
+        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=self.amp and self.dev.type == "cuda"):
+            _, last_v = self.model(last_x)
+        b = self.buffer.gae(last_v.float(), c.gamma, c.gae_lambda)
+        ev = explained_variance(b.values, b.ret)
+        n = self.buffer.T * self.buffer.E
+        self.model.train()
+        stats = []
+        gnorms: list[float] = []
+
+        for _ in range(c.epochs):
+            perm = torch.randperm(n, device=self.dev)
+            for i in range(0, n, c.minibatch_size):
+                jb = perm[i : i + c.minibatch_size]
+                a_mb = b.adv[jb]
+                a_mb = (a_mb - a_mb.mean()) / (a_mb.std() + 1e-8)
+                while True:
+                    cs = c.microbatch_size or len(jb)
+                    try:
+                        if self.share and ctl is not None:
+                            if share and not stats and not measured_share:
+                                self._share_measure(b, jb, a_mb)
+                                measured_share = True
+                            vf_used, ent_used = float(ctl["vf"]), float(ctl["ent"])
+                        acc = self._minibatch(jb, a_mb, b, ent_used, vf_used)
+                        break
+                    except torch.OutOfMemoryError:
+                        if cs <= 1:
+                            raise
+                    self.opt.zero_grad(set_to_none=True)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    self._handle_oom(cs)
+                    b = b._replace(x=self.buffer.x.reshape(n, *self.buffer.x.shape[2:]))
+                gn = float(nn.utils.clip_grad_norm_(self.model.parameters(), c.max_grad_norm).item())
+                self.opt.step()
+                stats.append(acc)
+                gnorms.append(gn)
+
+        if not stats:
+            return float("nan"), float("nan"), float("nan"), float("nan"), ev, 0.0, vf_used, ent_used
+        mean_acc = torch.stack(stats).mean(0).cpu().tolist()
+        return mean_acc[0], mean_acc[1], mean_acc[2], mean_acc[3], ev, float(sum(gnorms) / len(gnorms)), vf_used, ent_used
+
+    def _handle_oom(self, cs: int) -> None:
+        c = self.cfg
+        assert self.buffer is not None
+        if cs > 512 or self.buf_dev.type == "cpu":
+            c.microbatch_size = max(1, cs // 2)
+            print(f"[PPO] OOM at microbatch {cs}: retrying with microbatch {c.microbatch_size}", flush=True)
+            return
+        cpu = torch.device("cpu")
+        self.buffer.x = self.buffer.x.to(cpu).pin_memory() if torch.cuda.is_available() else self.buffer.x.to(cpu)
+        self.buf_dev = cpu
+        if self.pgather is None and c.pinned_gather and self.dev.type == "cuda":
+            self.pgather = SP.PinnedGather(self.dev)
+        c.buf_device = "cpu"
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        print(f"[PPO] OOM at microbatch {cs}: moved rollout obs buffer to pinned CPU", flush=True)
+
+    def _forward_losses(self, b, j: torch.Tensor, a_: torch.Tensor, nb: int):
+        if self.buf_dev.type == self.dev.type:
+            xb = b.x[j]
+        elif self.pgather is not None:
+            xb = self.pgather(b.x, j)
+        else:
+            xb = b.x[j.cpu()].to(self.dev, non_blocking=True)
+
+        lp, v, ent_sum = self.model.evaluate_actions(
+            xb,
+            b.mask[j],
+            b.actions[j],
+            b.specs[j],
+            b.picks[j],
+            b.pick_masks[j],
+            amp=self.amp and self.dev.type == "cuda",
+            pick_fn=self.pick_train,
+        )
+        d = lp - b.logp[j]
+        ratio = d.exp()
+        pg = torch.max(-a_ * ratio, -a_ * ratio.clamp(1.0 - self.cfg.clip, 1.0 + self.cfg.clip)).sum() / nb
+        vl = 0.5 * ((v - b.ret[j]) ** 2).sum() / nb
+        return pg, vl, ent_sum / nb, ratio, d
+
+    def _share_measure(self, b, jb: torch.Tensor, a_mb: torch.Tensor) -> None:
+        c = self.cfg
+        ctl = self.state["share_ctl"]
+        nb = len(jb)
+        cs = c.microbatch_size or nb
+        norms: list[float] = []
+        for term in range(3):
+            self.opt.zero_grad(set_to_none=True)
+            for c0 in range(0, nb, cs):
+                pg, vl, ent, _, _ = self._forward_losses(b, jb[c0 : c0 + cs], a_mb[c0 : c0 + cs], nb)
+                (pg if term == 0 else ent if term == 1 else vl).backward()
+            gs = [q.grad.float().norm() for q in self.trunk if q.grad is not None]
+            norms.append(float(torch.stack(gs).norm().item()) if gs else 0.0)
+        self.opt.zero_grad(set_to_none=True)
+        update_share_controller(c, ctl, norms[0], norms[1], norms[2], active=self._share_active)
+
+    def _minibatch(
+        self, jb: torch.Tensor, a_mb: torch.Tensor, b, ent_coef: float, vf_coef: float
+    ) -> torch.Tensor:
+        c = self.cfg
+        nb = len(jb)
+        cs = c.microbatch_size or nb
+        self.opt.zero_grad(set_to_none=True)
+        acc = torch.zeros(4, device=self.dev)
+        for c0 in range(0, nb, cs):
+            pg, vl, ent, ratio, d = self._forward_losses(b, jb[c0 : c0 + cs], a_mb[c0 : c0 + cs], nb)
+            loss = pg + vf_coef * vl - ent_coef * ent
+            loss.backward()
+            with torch.no_grad():
+                kl = ((ratio - 1.0) - d).sum() / nb
+                acc += torch.stack([pg.detach(), vl.detach(), ent.detach(), kl])
+        return acc

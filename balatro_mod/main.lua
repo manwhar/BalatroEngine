@@ -80,6 +80,7 @@ local SeedGenModule         = load_submodule("src/seed_gen.lua")
 local DeckGenModule         = load_submodule("src/deck_gen.lua")
 local UIModule              = load_submodule("src/ui.lua")
 local RunTracker            = load_submodule("src/run_tracker.lua")
+local AgentBridge           = load_submodule("src/agent_bridge.lua")
 
 G.DATASET_MOD.ShopGen = ShopGenModule
 G.DATASET_MOD.EndRoundGen = EndRoundGenModule
@@ -88,6 +89,7 @@ G.DATASET_MOD.HudGen = HudGenModule
 G.DATASET_MOD.SeedGen = SeedGenModule
 G.DATASET_MOD.DeckGen = DeckGenModule
 G.DATASET_MOD.RunTracker = RunTracker
+G.DATASET_MOD.AgentBridge = AgentBridge
 
 -- Initialize configuration, counters, and directories
 ConfigModule.init(G.DATASET_MOD)
@@ -95,6 +97,9 @@ ConfigModule.init(G.DATASET_MOD)
 -- Initialize RunTracker
 RunTracker.init()
 RunTracker.hook_actions()
+
+-- Initialize AI Agent Watch Mode Bridge (127.0.0.1:12346)
+AgentBridge.init()
 
 -- Initialize SMODS callbacks and config tab
 UIModule.init_callbacks(G.DATASET_MOD)
@@ -300,6 +305,9 @@ function love.update(dt)
     end
     if G.DATASET_MOD then
         G.DATASET_MOD:update(dt)
+        if G.DATASET_MOD.AgentBridge then
+            G.DATASET_MOD.AgentBridge.update(dt)
+        end
         if G.DATASET_MOD.config and G.DATASET_MOD.config.mode ~= 'off' then
             collectgarbage("step", 200)
         end
@@ -313,6 +321,9 @@ function love.draw()
     end
     if G.DATASET_MOD and not (G.DATASET_MOD.EndRoundCapture and G.DATASET_MOD.EndRoundCapture.in_internal_draw) then
         G.DATASET_MOD:draw_debug()
+        if G.DATASET_MOD.AgentBridge then
+            G.DATASET_MOD.AgentBridge.draw_hud()
+        end
     end
 end
 
@@ -320,7 +331,12 @@ end
 local orig_love_keypressed = love.keypressed
 function love.keypressed(key)
     if orig_love_keypressed then orig_love_keypressed(key) end
-    if G.DATASET_MOD then G.DATASET_MOD:on_keypressed(key) end
+    if G.DATASET_MOD then
+        if G.DATASET_MOD.AgentBridge and G.DATASET_MOD.AgentBridge.on_keypressed(key, G.DATASET_MOD) then
+            return
+        end
+        G.DATASET_MOD:on_keypressed(key)
+    end
 end
 
 print("DATASET: GameState Dataset CV loaded successfully!")

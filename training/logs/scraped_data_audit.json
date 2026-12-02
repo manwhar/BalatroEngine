@@ -1,0 +1,151 @@
+{
+  "total_available_trajectories": 472,
+  "audited_runs": 160,
+  "total_actions": 69305,
+  "quarantined_steps": 11377,
+  "quarantine_rate": 0.1641584301276964,
+  "clean_steps": 57928,
+  "clean_rate": 0.8358415698723036,
+  "sim_accepted_steps": 54042,
+  "sim_skipped_non_decision_steps": 3886,
+  "sim_clean_acceptance_rate": 1.0,
+  "false_clean_invariant_steps": 190,
+  "false_clean_invariant_rate": 0.0032799337108134234,
+  "false_clean_sim_steps": 0,
+  "false_clean_sim_rate": 0.0,
+  "get_state_vs_apply_delta_mismatches": 0,
+  "top_invariant_violations": [
+    [
+      "inv:negative_money_overflow",
+      189
+    ],
+    [
+      "inv:duplicate_hand_card_ids",
+      1
+    ]
+  ],
+  "top_sim_rejections": [],
+  "by_deck": {
+    "Abandoned Deck": {
+      "runs": 9,
+      "actions": 3946,
+      "quarantined": 749,
+      "clean": 3197,
+      "sim_ok": 2983,
+      "false_clean_sim": 0
+    },
+    "Anaglyph Deck": {
+      "runs": 8,
+      "actions": 3067,
+      "quarantined": 576,
+      "clean": 2491,
+      "sim_ok": 2328,
+      "false_clean_sim": 0
+    },
+    "Black Deck": {
+      "runs": 14,
+      "actions": 5203,
+      "quarantined": 563,
+      "clean": 4640,
+      "sim_ok": 4274,
+      "false_clean_sim": 0
+    },
+    "Blue Deck": {
+      "runs": 9,
+      "actions": 3901,
+      "quarantined": 1120,
+      "clean": 2781,
+      "sim_ok": 2590,
+      "false_clean_sim": 0
+    },
+    "Checkered Deck": {
+      "runs": 5,
+      "actions": 2137,
+      "quarantined": 204,
+      "clean": 1933,
+      "sim_ok": 1812,
+      "false_clean_sim": 0
+    },
+    "Erratic Deck": {
+      "runs": 13,
+      "actions": 5938,
+      "quarantined": 1075,
+      "clean": 4863,
+      "sim_ok": 4553,
+      "false_clean_sim": 0
+    },
+    "Ghost Deck": {
+      "runs": 23,
+      "actions": 9673,
+      "quarantined": 1854,
+      "clean": 7819,
+      "sim_ok": 7274,
+      "false_clean_sim": 0
+    },
+    "Green Deck": {
+      "runs": 2,
+      "actions": 891,
+      "quarantined": 34,
+      "clean": 857,
+      "sim_ok": 809,
+      "false_clean_sim": 0
+    },
+    "Magic Deck": {
+      "runs": 10,
+      "actions": 4995,
+      "quarantined": 1722,
+      "clean": 3273,
+      "sim_ok": 3089,
+      "false_clean_sim": 0
+    },
+    "Nebula Deck": {
+      "runs": 5,
+      "actions": 1933,
+      "quarantined": 160,
+      "clean": 1773,
+      "sim_ok": 1642,
+      "false_clean_sim": 0
+    },
+    "Painted Deck": {
+      "runs": 17,
+      "actions": 6779,
+      "quarantined": 493,
+      "clean": 6286,
+      "sim_ok": 5849,
+      "false_clean_sim": 0
+    },
+    "Plasma Deck": {
+      "runs": 7,
+      "actions": 2707,
+      "quarantined": 114,
+      "clean": 2593,
+      "sim_ok": 2370,
+      "false_clean_sim": 0
+    },
+    "Red Deck": {
+      "runs": 6,
+      "actions": 2550,
+      "quarantined": 401,
+      "clean": 2149,
+      "sim_ok": 2011,
+      "false_clean_sim": 0
+    },
+    "Yellow Deck": {
+      "runs": 11,
+      "actions": 4775,
+      "quarantined": 459,
+      "clean": 4316,
+      "sim_ok": 4024,
+      "false_clean_sim": 0
+    },
+    "Zodiac Deck": {
+      "runs": 21,
+      "actions": 10810,
+      "quarantined": 1853,
+      "clean": 8957,
+      "sim_ok": 8434,
+      "false_clean_sim": 0
+    }
+  },
+  "sample_false_clean_examples": []
+}

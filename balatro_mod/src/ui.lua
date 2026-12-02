@@ -342,6 +342,24 @@ end
 function UI.init_callbacks(mod)
     G.FUNCS = G.FUNCS or {}
 
+    G.FUNCS.gdcv_agent_toggle = function()
+        if mod.AgentBridge then
+            mod.AgentBridge.toggle_active(mod)
+        end
+    end
+
+    G.FUNCS.gdcv_agent_speed = function()
+        if mod.AgentBridge then
+            mod.AgentBridge.cycle_speed(mod)
+        end
+    end
+
+    G.FUNCS.gdcv_agent_step = function()
+        if mod.AgentBridge then
+            mod.AgentBridge.trigger_step_once(mod)
+        end
+    end
+
     G.FUNCS.gdcv_change_mode = function(args)
         local mode_map = {
             ['Off'] = 'off',
@@ -998,6 +1016,28 @@ function UI.build_page_definition(mod)
                         },
                         {n = G.UIT.B, config = {w = 0.25, h = 0.1}},
                         UIBox_button({col = true, button = 'gdcv_restart_game', label = {'Restart Game'}, minw = 3.2, minh = 0.52, scale = 0.30, colour = G.C.PURPLE})
+                    }
+                },
+                {
+                    n = G.UIT.R,
+                    config = {align = "cm", padding = 0.04},
+                    nodes = {
+                        {n = G.UIT.T, config = {
+                            text = "AI Agent Watch Mode  (F9 Play/Pause | F10 Speed | F11 Step | F8 HUD)",
+                            scale = 0.25,
+                            colour = G.C.GOLD
+                        }}
+                    }
+                },
+                {
+                    n = G.UIT.R,
+                    config = {align = "cm", padding = 0.03},
+                    nodes = {
+                        UIBox_button({col = true, button = 'gdcv_agent_toggle', label = {'AI Play/Pause [F9]'}, minw = 2.25, minh = 0.46, scale = 0.27, colour = G.C.GREEN}),
+                        {n = G.UIT.B, config = {w = 0.12, h = 0.1}},
+                        UIBox_button({col = true, button = 'gdcv_agent_speed', label = {'AI Speed [F10]'}, minw = 2.15, minh = 0.46, scale = 0.27, colour = G.C.BLUE}),
+                        {n = G.UIT.B, config = {w = 0.12, h = 0.1}},
+                        UIBox_button({col = true, button = 'gdcv_agent_step', label = {'AI Step 1 [F11]'}, minw = 2.15, minh = 0.46, scale = 0.27, colour = G.C.ORANGE})
                     }
                 }
             }

@@ -1765,6 +1765,11 @@ def on_action(state, action: Action):
                 dispatch_jokers(ctx)
 
             state.round_won = False
+            # balatro_source/functions/button_callbacks.lua:2929-2930, 2948:
+            # cash_out resets hands_left, discards_left, and chips upon entering SHOP.
+            state.current_chips = 0
+            state.hands_left = max(1, int(state.base_hands))
+            state.discards_left = max(0, int(state.base_discards))
             state.coupon_shop_active = False
             state.location = Location.SHOP
             base_reroll = getattr(state, "base_reroll_cost", 5)

@@ -1,0 +1,472 @@
+{
+  "total_available_trajectories": 458,
+  "audited_runs": 160,
+  "total_actions": 68175,
+  "quarantined_steps": 10632,
+  "quarantine_rate": 0.15595159515951595,
+  "clean_steps": 57543,
+  "clean_rate": 0.844048404840484,
+  "sim_accepted_steps": 52417,
+  "sim_skipped_non_decision_steps": 3848,
+  "sim_clean_acceptance_rate": 0.9777905218706011,
+  "false_clean_invariant_steps": 215,
+  "false_clean_invariant_rate": 0.0037363363050240688,
+  "false_clean_sim_steps": 1278,
+  "false_clean_sim_rate": 0.022209478129398885,
+  "get_state_vs_apply_delta_mismatches": 0,
+  "top_invariant_violations": [
+    [
+      "inv:wrong_location_pack:shop",
+      151
+    ],
+    [
+      "inv:negative_money_overflow",
+      43
+    ],
+    [
+      "inv:wrong_location_shop:pack",
+      13
+    ],
+    [
+      "inv:discard_with_0_discards",
+      7
+    ],
+    [
+      "inv:duplicate_hand_card_ids",
+      1
+    ]
+  ],
+  "top_sim_rejections": [
+    [
+      "unmatched_consumable_targets",
+      615
+    ],
+    [
+      "illegal_action:Skip Pack(40)",
+      252
+    ],
+    [
+      "illegal_action:Buy Card(8)",
+      37
+    ],
+    [
+      "illegal_action:Use In Pack(33)",
+      35
+    ],
+    [
+      "illegal_action:Open Pack(28)",
+      34
+    ],
+    [
+      "illegal_action:Use Consumable(72)",
+      31
+    ],
+    [
+      "illegal_action:Use In Pack(32)",
+      28
+    ],
+    [
+      "illegal_action:Use Consumable(71)",
+      26
+    ],
+    [
+      "illegal_action:Open Pack(29)",
+      21
+    ],
+    [
+      "illegal_action:Buy Card(9)",
+      19
+    ],
+    [
+      "illegal_action:Redeem Voucher(24)",
+      16
+    ],
+    [
+      "illegal_picks:USE_CONS_1([])",
+      16
+    ],
+    [
+      "unmatched_hand_cards",
+      15
+    ],
+    [
+      "illegal_picks:USE_CONS_0([])",
+      13
+    ],
+    [
+      "illegal_action:Use In Pack(34)",
+      12
+    ],
+    [
+      "illegal_action:Use In Pack(35)",
+      11
+    ],
+    [
+      "illegal_action:Use Consumable(73)",
+      10
+    ],
+    [
+      "illegal_picks:PLAY([4, 5, 6, 7])",
+      8
+    ],
+    [
+      "illegal_action:Reroll Shop(7)",
+      7
+    ],
+    [
+      "illegal_action:Discard(1)",
+      7
+    ]
+  ],
+  "by_deck": {
+    "Abandoned Deck": {
+      "runs": 7,
+      "actions": 2932,
+      "quarantined": 625,
+      "clean": 2307,
+      "sim_ok": 2086,
+      "false_clean_sim": 56
+    },
+    "Anaglyph Deck": {
+      "runs": 8,
+      "actions": 3370,
+      "quarantined": 161,
+      "clean": 3209,
+      "sim_ok": 2936,
+      "false_clean_sim": 69
+    },
+    "Black Deck": {
+      "runs": 22,
+      "actions": 9394,
+      "quarantined": 1710,
+      "clean": 7684,
+      "sim_ok": 7001,
+      "false_clean_sim": 161
+    },
+    "Blue Deck": {
+      "runs": 8,
+      "actions": 3291,
+      "quarantined": 143,
+      "clean": 3148,
+      "sim_ok": 2868,
+      "false_clean_sim": 67
+    },
+    "Checkered Deck": {
+      "runs": 3,
+      "actions": 1262,
+      "quarantined": 120,
+      "clean": 1142,
+      "sim_ok": 1041,
+      "false_clean_sim": 25
+    },
+    "Erratic Deck": {
+      "runs": 11,
+      "actions": 4911,
+      "quarantined": 854,
+      "clean": 4057,
+      "sim_ok": 3737,
+      "false_clean_sim": 78
+    },
+    "Ghost Deck": {
+      "runs": 28,
+      "actions": 12003,
+      "quarantined": 1769,
+      "clean": 10234,
+      "sim_ok": 9300,
+      "false_clean_sim": 233
+    },
+    "Green Deck": {
+      "runs": 4,
+      "actions": 1465,
+      "quarantined": 190,
+      "clean": 1275,
+      "sim_ok": 1159,
+      "false_clean_sim": 29
+    },
+    "Magic Deck": {
+      "runs": 12,
+      "actions": 5858,
+      "quarantined": 2541,
+      "clean": 3317,
+      "sim_ok": 3049,
+      "false_clean_sim": 80
+    },
+    "Nebula Deck": {
+      "runs": 5,
+      "actions": 1849,
+      "quarantined": 80,
+      "clean": 1769,
+      "sim_ok": 1591,
+      "false_clean_sim": 55
+    },
+    "Painted Deck": {
+      "runs": 12,
+      "actions": 4851,
+      "quarantined": 509,
+      "clean": 4342,
+      "sim_ok": 3968,
+      "false_clean_sim": 75
+    },
+    "Plasma Deck": {
+      "runs": 8,
+      "actions": 3051,
+      "quarantined": 199,
+      "clean": 2852,
+      "sim_ok": 2546,
+      "false_clean_sim": 68
+    },
+    "Red Deck": {
+      "runs": 7,
+      "actions": 2922,
+      "quarantined": 351,
+      "clean": 2571,
+      "sim_ok": 2339,
+      "false_clean_sim": 66
+    },
+    "Yellow Deck": {
+      "runs": 10,
+      "actions": 3780,
+      "quarantined": 186,
+      "clean": 3594,
+      "sim_ok": 3241,
+      "false_clean_sim": 103
+    },
+    "Zodiac Deck": {
+      "runs": 15,
+      "actions": 7236,
+      "quarantined": 1194,
+      "clean": 6042,
+      "sim_ok": 5555,
+      "false_clean_sim": 113
+    }
+  },
+  "sample_false_clean_examples": [
+    {
+      "run_id": "-0jK1Z_LeuQ",
+      "step_idx": 6,
+      "ante": 1,
+      "location": "shop",
+      "action": "Open Pack",
+      "sim_err": "illegal_action:Open Pack(28)",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-0jK1Z_LeuQ",
+      "step_idx": 17,
+      "ante": 1,
+      "location": "pack",
+      "action": "Use In Pack",
+      "sim_err": "unmatched_consumable_targets",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-0jK1Z_LeuQ",
+      "step_idx": 96,
+      "ante": 3,
+      "location": "pack",
+      "action": "Use In Pack",
+      "sim_err": "unmatched_consumable_targets",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-0jK1Z_LeuQ",
+      "step_idx": 231,
+      "ante": 5,
+      "location": "pack",
+      "action": "Use In Pack",
+      "sim_err": "unmatched_consumable_targets",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-0jK1Z_LeuQ",
+      "step_idx": 389,
+      "ante": 6,
+      "location": "pack",
+      "action": "Use In Pack",
+      "sim_err": "unmatched_consumable_targets",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-6YYQck2ifQ",
+      "step_idx": 39,
+      "ante": 2,
+      "location": "shop",
+      "action": "Buy Card",
+      "sim_err": "illegal_action:Buy Card(8)",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-6YYQck2ifQ",
+      "step_idx": 92,
+      "ante": 3,
+      "location": "pack",
+      "action": "Skip Pack",
+      "sim_err": "illegal_action:Skip Pack(40)",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-6YYQck2ifQ",
+      "step_idx": 95,
+      "ante": 3,
+      "location": "pack",
+      "action": "Use In Pack",
+      "sim_err": "unmatched_consumable_targets",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-6YYQck2ifQ",
+      "step_idx": 107,
+      "ante": 4,
+      "location": "pack",
+      "action": "Use In Pack",
+      "sim_err": "unmatched_consumable_targets",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-6YYQck2ifQ",
+      "step_idx": 120,
+      "ante": 4,
+      "location": "pack",
+      "action": "Use In Pack",
+      "sim_err": "unmatched_consumable_targets",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-DBnLZwSB6A",
+      "step_idx": 23,
+      "ante": 1,
+      "location": "pack",
+      "action": "Use In Pack",
+      "sim_err": "unmatched_consumable_targets",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-DBnLZwSB6A",
+      "step_idx": 36,
+      "ante": 2,
+      "location": "pack",
+      "action": "Use Consumable",
+      "sim_err": "illegal_picks:USE_CONS_0([])",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-DBnLZwSB6A",
+      "step_idx": 56,
+      "ante": 2,
+      "location": "pack",
+      "action": "Use In Pack",
+      "sim_err": "unmatched_consumable_targets",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-DBnLZwSB6A",
+      "step_idx": 69,
+      "ante": 2,
+      "location": "pack",
+      "action": "Skip Pack",
+      "sim_err": "illegal_action:Skip Pack(40)",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-DBnLZwSB6A",
+      "step_idx": 87,
+      "ante": 3,
+      "location": "pack",
+      "action": "Use In Pack",
+      "sim_err": "unmatched_consumable_targets",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-XlPhlQoBFs",
+      "step_idx": 68,
+      "ante": 3,
+      "location": "pack",
+      "action": "Use In Pack",
+      "sim_err": "unmatched_consumable_targets",
+      "inv_errs": []
+    },
+    {
+      "run_id": "-XlPhlQoBFs",
+      "step_idx": 88,
+      "ante": 3,
+      "location": "shop",
+      "action": "Skip Pack",
+      "sim_err": "illegal_action:Skip Pack(40)",
+      "inv_errs": [
+        "inv:wrong_location_pack:shop"
+      ]
+    },
+    {
+      "run_id": "0BPp5_FxuLI",
+      "step_idx": 21,
+      "ante": 1,
+      "location": "pack",
+      "action": "Use In Pack",
+      "sim_err": "unmatched_consumable_targets",
+      "inv_errs": []
+    },
+    {
+      "run_id": "0BPp5_FxuLI",
+      "step_idx": 63,
+      "ante": 3,
+      "location": "pack",
+      "action": "Use In Pack",
+      "sim_err": "unmatched_consumable_targets",
+      "inv_errs": []
+    },
+    {
+      "run_id": "0BPp5_FxuLI",
+      "step_idx": 201,
+      "ante": 5,
+      "location": "pack",
+      "action": "Use Consumable",
+      "sim_err": "illegal_picks:USE_CONS_1([1, 2])",
+      "inv_errs": []
+    },
+    {
+      "run_id": "0BPp5_FxuLI",
+      "step_idx": 219,
+      "ante": 5,
+      "location": "pack",
+      "action": "Sell Card",
+      "sim_err": "illegal_action:Sell Card(62)",
+      "inv_errs": []
+    },
+    {
+      "run_id": "0BPp5_FxuLI",
+      "step_idx": 221,
+      "ante": 5,
+      "location": "pack",
+      "action": "Skip Pack",
+      "sim_err": "illegal_action:Skip Pack(40)",
+      "inv_errs": []
+    },
+    {
+      "run_id": "0KvKsoEExTc",
+      "step_idx": 6,
+      "ante": 1,
+      "location": "shop",
+      "action": "Open Pack",
+      "sim_err": "illegal_action:Open Pack(28)",
+      "inv_errs": []
+    },
+    {
+      "run_id": "0KvKsoEExTc",
+      "step_idx": 127,
+      "ante": 3,
+      "location": "pack",
+      "action": "Use In Pack",
+      "sim_err": "unmatched_consumable_targets",
+      "inv_errs": []
+    },
+    {
+      "run_id": "0KvKsoEExTc",
+      "step_idx": 142,
+      "ante": 4,
+      "location": "pack",
+      "action": "Use In Pack",
+      "sim_err": "unmatched_consumable_targets",
+      "inv_errs": []
+    }
+  ]
+}
