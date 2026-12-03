@@ -108,6 +108,7 @@ Reuse `sim`'s existing `top_plays`, `previews`, and virtual scoring engine to ev
      - Expected econ/scaling triggers (`Lucky` potential, `Gold` cards held, `Blue/Purple Seal` held vs played, `Dna`/`Sixth Sense`/`Vagabond` conditions, `Green Joker`/`Ride the Bus`/`Supernova`/`Obelisk` mult delta).
 2. **Exact Shop/Joker Order Oracle (`auto-order` or scored hint):**
    - For the 2–5% of states where `order_may_matter(&Game) == true` and `nj <= 5` (`5! = 120` permutations, ~`15 µs` in Rust), evaluate or rank exact joker orderings against the current hand / upcoming Blind rather than spending sequential RL decisions learning permutation math.
+   - **Guardrail (Utility Copying):** Keep this as a **scored feature/hint** rather than a hard auto-order override (or only hard-override on guaranteed lethal with no active end-of-round econ triggers). Optimal scoring order is often *wrong* when `Blueprint`/`Brainstorm` should copy `Burglar` (blind start), `DNA`/`Sixth Sense` (hand 1), `Mail-In Rebate` (discards), `Mime` (end-of-round Gold/Blue Seals), or `Perkeo` (shop exit).
 
 #### 2B. Policy Architecture Integration (`training/models/policy.py`)
 - Append per-verb/per-op preview embeddings (`[lethal, chips_ratio, scaling_delta, econ_delta]`) directly into the action-logit scorer (`verb_head` / `glob_head`), giving the Transformer exact tactical arithmetic while preserving full expressive control for edge cases (e.g., intentionally *not* playing lethal on hand 1 to farm `Wee Joker`, `Square Joker`, `DNA`, or `Gold Seals`).
@@ -128,6 +129,7 @@ Reuse `sim`'s existing `top_plays`, `previews`, and virtual scoring engine to ev
    - Disable `win_log` in reward (keep `reward_win = 1.0`, `reward_lose = 0.0`, `reward_lose_partial = 0.0`) so `V(s)` literally estimates **`P(win)` ∈ `[0, 1]`**, not blind count + `log10(chips)` endless farming.
    - Switch **`endless_ante = 8`** (clean horizon ending at the Ante-8 Boss win; keeps ~15% faster throughput and avoids diluting `V(s)` with Ante 9–16 score variance).
    - Keep `gamma = 1.0` and raise `gae_lambda` carefully (`0.95 → 0.98`, or use **TD(λ) against Phase 1 `p_win_run` auxiliary head** + multi-step Monte Carlo win outcomes) since every episode reward is cleanly bounded in `[0, 1]`.
+   - **Guardrail (Transition Stability):** Keep a light **KL penalty anchored to the frozen Phase 2 checkpoint** during the first `50M–100M` steps of the `reward_blind → 0.0` transition so removing shaped rewards doesn't cause temporary policy drift before the `0/1` critic settles.
 
 **Verification Gate for Phase 3:**
 - Policy willingness to skip weak Ante 1 blinds (`Investment Tag` / `Voucher Tag`), hold `$25+` interest, and pivot off falling-off common flat-mult jokers into `xMult` builds increases measurably while Ante 1–3 survival stays high.
@@ -147,6 +149,8 @@ Right now [search.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/bala
    - Cuts shop search cost by **~15–20×** while making every shop buy/reroll decision directly optimize `P(win | build_after_next_ante)`.
 3. **Gumbel Top-K Sequential Halving (`Gumbel MCTS`):**
    - Sample `m = 16` actions without replacement with Gumbel noise, allocate simulation budget via Sequential Halving over `k` candidates, and compute the exact improved policy target `π_improved` over completed Q-values.
+   - **Guardrail (Determinization Hygiene / Strategy Fusion):** Use **root-level determinization** (evaluate candidate root actions across `W = 8–16` independent worlds where unseen deck/shop RNG is re-seeded per world, averaging root Q-values) or open-loop MCTS — never let a single search tree peek ahead at a fixed determinized shop/draw order and commit to a world-specific line.
+   - **Guardrail (Round Branching Factor):** During rounds, treat Phase 2's top-$K$ distinct candidate plays/discards (highest score, best econ/seal farm, best scaling trigger, best discard-for-outs) as **macro-actions** in the MCTS tree instead of branching over raw multi-step card-pick permutations. Save full Gumbel MCTS branching for shops, packs, vouchers, and blind skips.
 
 #### 4B. Expert Iteration / Self-Play Distillation Loop (`training/reinforcement/ex_it.py`)
 1. **Generate search rollouts:** Run 50k–100k search-guided games across all 15 Gold Stake decks (storing `(obs, mask, sel_spec, picks, π_improved, z_win)` in a prioritized replay dataset).
@@ -169,6 +173,7 @@ Once win rate passes `~85–90%`, uniform random seeds spend 90% of compute on e
    - Run high-throughput greedy + light-search eval across 50,000+ seeds per deck; record every `(deck, stake=8, seed, state_at_loss_ante_minus_1)` where the current model lost.
 2. **Offline Deep Search Re-Solver:**
    - Rewind each failed seed to Ante 1 (and also to 1 Ante before death), then throw **100×–300× determinized Gumbel/MCTS compute** (`gate=64, final=128`, multi-Ante rollouts) with diverse exploratory priors (`top_p` shop lines, blind skips, high-variance Tarot/Spectral plays) specifically to find **at least one winning trajectory** on that "impossible" seed.
+   - **Guardrail (No RNG-Peeking / Fair Partial-Information Search):** Even when mining a specific failed seed, the offline solver's determinized worlds **must re-randomize all unseen future RNG** (future shop queues, booster pack contents, unseen draw pile order, Lucky/Wheel procs) from the current decision point forward. Never distill trajectories found by searching on the fixed seed's true future RNG, or you will teach the policy "psychic" high-variance habits (e.g., burning `$15` rerolling only because `Blueprint` happened to be on reroll #3).
 3. **Hindsight Training Mix (`StartPool` + Replay):**
    - Mix discovered winning trajectories from hard seeds (especially `b_black`, `b_plasma`, `b_painted`, and lethal bosses `The Plant`, `The Needle`, `Violet Vessel`, `Cerulean Bell`) at `20–30%` weight alongside fresh Gold Stake Expert Iteration data.
 
@@ -182,9 +187,10 @@ Once win rate passes `~85–90%`, uniform random seeds spend 90% of compute on e
 
 ### Step-by-Step Phase Gate Checklist
 - [x] **v0 (`rl_run1`, `474M` steps):** `12.33%` fixed greedy Gold (`1,500` games), `REORDER_JOKERS` identified (`29.4%`) + LR bottleneck diagnosed.
-- [ ] **v1 (`rl_run2`, active):** Reach `600M–1.0B` steps (`~28–32%` greedy) → run `1e-5` polish + `soup.py` (**target `~33–36%` greedy, `~38–42%+` w/ `Run95RoundSearch`**).
-- [ ] **Phase 1 (Obs + HL-Gauss Critic + `p_win`):** Implement `deck_stats` + `pace` + `boss_threat` + zero-padded loader + HL-Gauss critic → train to **`~45–50%` greedy**.
-- [ ] **Phase 2 (Neuro-Symbolic Rust Previews):** Add exact candidate play/joker scoring into `Policy` → train to **`~60–65%` greedy**.
+- [x] **v1 (`rl_run2`, active / in training):** Reaching `~600M–1.0B` steps → optional `1e-5` polish + `soup.py` before switching simulator wheel.
+- [x] **Phase 1 (Obs + HL-Gauss Critic + `p_win`):** Implemented `deck_stats` + `macro_ctx` + zero-padded loader + `HLGaussValueHead` + `AuxiliaryHeads` + `--all-stakes` eval heatmap (`testing/test_phase1.py` 5/5 pass).
+- [x] **Phase 2 (Neuro-Symbolic Rust Previews):** Implemented `sim/src/balatro/tactical_preview.rs` (`play_preview` `12×8` + `tactical_ctx` `1×32`, `OBS_SIZE = 8640`) + `training/models/tactical.py` (`TacticalEncoder`) + zero-disruption `8282/8512 → 8640` checkpoint migration.
+  - **Next activation step (once active background training stops):** run `cd training/reinforcement/antezero_sim_rs/sim/py && maturin develop --release` to install the `8640`-dim wheel, then warm-start Phase 2 PPO (`--weights training/weights/<run>/best.pt --critic-type hl_gauss --aux-heads ...`) toward **`~60–65%` greedy**.
 - [ ] **Phase 3 (`P(win)` Objective):** Anneal `reward_blind -> 0`, `endless_ante = 8` → **`~65–72%` greedy**.
 - [ ] **Phase 4 (Batched Shop+Round Expert Iteration):** Cross-game Gumbel MCTS + distillation → **`~85–90%+`**.
 - [ ] **Phase 5 (Hard-Seed Mining):** Offline deep-solve lost seeds + replay → **`~95–99%+`**.

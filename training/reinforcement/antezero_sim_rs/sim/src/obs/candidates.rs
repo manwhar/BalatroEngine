@@ -42,7 +42,7 @@ pub fn preview_score(
 }
 
 /// The preview of playing `mask` in `copy`, which is spent on it.
-pub(super) fn preview_in(copy: &mut Game, mask: CardMask) -> Option<PlayPreview> {
+pub(crate) fn preview_in(copy: &mut Game, mask: CardMask) -> Option<PlayPreview> {
 	let before = copy.rng.draws();
 	let score = copy.preview_play(mask).ok()?;
 	Some(PlayPreview {
@@ -86,7 +86,7 @@ impl Candidate {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Rough {
+pub(crate) struct Rough {
 	pub mask: CardMask,
 	pub estimate: f64,
 	/// The play's scoring core: its hand type and scoring cards. `None` for a
@@ -100,7 +100,7 @@ pub(super) struct Rough {
 /// the same core differ only in kickers, which add nothing to the estimate).
 /// A play the blind makes score nothing gets an estimate of 0 and no core,
 /// behind every other play.
-pub(super) fn rough_score(
+pub(crate) fn rough_score(
 	areas: &Areas, blind: &Blind, hands: &HandLevels, mask: CardMask, flags: EvalFlags,
 ) -> Rough {
 	// Stack arrays as long as the longest play: this runs for every subset.
@@ -166,7 +166,7 @@ pub(super) fn shortlist(mut plays: Vec<Rough>, n: usize) -> Vec<CardMask> {
 /// try beside `cores` (the best scoring cores of the hand, best first):
 /// for Blackboard the best two that can take every card that is not black
 /// along, for Raised Fist the best two with the lowest ranks added.
-pub(super) fn kicker_plays(areas: &Areas, cores: &[CardMask], nh: usize) -> Vec<CardMask> {
+pub(crate) fn kicker_plays(areas: &Areas, cores: &[CardMask], nh: usize) -> Vec<CardMask> {
 	let (board, fist) = (
 		areas.owns_joker(Joker::Blackboard),
 		areas.owns_joker(Joker::RaisedFist),
@@ -282,7 +282,7 @@ impl<'game> Scenarios<'game> {
 	}
 
 	/// Whether something is face down, so that every play is a chance play.
-	fn hidden(&self) -> bool {
+	pub(crate) fn hidden(&self) -> bool {
 		!self.views.is_empty()
 	}
 

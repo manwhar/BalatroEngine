@@ -17,6 +17,7 @@ from . import hand_select as HS
 from . import speed as SP
 from .critic import AuxiliaryHeads, HLGaussValueHead
 from .layers import FastEncoder, FastEncoderLayer, ZeroLinear, pad_inputs, symlog
+from .tactical import TacticalEncoder
 
 CARD_GROUPS = ["hand", "jokers", "consumables", "shop", "vouchers", "boosters", "pack"]
 MAX_HAND = 24
@@ -269,6 +270,11 @@ class Policy(nn.Module):
             if "macro_ctx" in self.g
             else None
         )
+        self.tactical: TacticalEncoder | None = (
+            TacticalEncoder(d, self.actions)
+            if ("play_preview" in self.g and "tactical_ctx" in self.g)
+            else None
+        )
 
     def _value_scalar(self, ro: torch.Tensor) -> torch.Tensor:
         if self.v_dist is not None:
@@ -350,6 +356,12 @@ class Policy(nn.Module):
             h0 = h0 + self.glob_deck_stats(symlog(self.part(x, "deck_stats").reshape(bsz, -1)))
         if self.glob_macro is not None:
             h0 = h0 + self.glob_macro(symlog(self.part(x, "macro_ctx")[:, 0]))
+        if self.tactical is not None:
+            pp_tact = self.part(x, "play_preview")
+            tc_tact = self.part(x, "tactical_ctx")[:, 0]
+            h0 = h0 + self.tactical.global_features(pp_tact, tc_tact)
+        else:
+            pp_tact = tc_tact = None
         glob = self.glob[2](self.glob[1](h0))
         bt = self.part(x, "blind_tags")[:, 0].long()
         blind = (
@@ -404,6 +416,10 @@ class Policy(nn.Module):
         )
         h_id = torch.where(cid == self.todo_feature, ids[..., 18] - 1, self.card_hand[cid])
         ct = ct + self.hand_emb(h_id.clamp(0, 12)) * (h_id >= 0)[..., None]
+        if self.tactical is not None and tc_tact is not None:
+            h_bias = self.tactical.hand_token_bias(tc_tact)
+            is_hand_tok = (sub < self.card_rows) & (c_idx < MAX_HAND)
+            ct = ct + h_bias.gather(1, c_idx.clamp(max=MAX_HAND - 1)[..., None].expand(-1, -1, self.d)) * is_hand_tok[..., None]
         t_idx = (sub - self.card_rows).clamp(0, tg.shape[1] - 1)
         tt = self.tag(tg.gather(1, t_idx).clamp(0, N_TAG)) + self.group.weight[len(CARD_GROUPS) + 1]
         ct = torch.where(is_tag[..., None], tt, ct)
@@ -415,6 +431,8 @@ class Policy(nn.Module):
         card = verb_logits[torch.arange(bsz, device=x.device)[:, None], tok, self.verb.clamp(min=0)]
         glob_l = self.glob_head(ro)[:, self.aslot.clamp(max=self.n_glob_act - 1)]
         logits = torch.where(self.verb >= 0, card, glob_l)
+        if self.tactical is not None and pp_tact is not None and tc_tact is not None:
+            logits = self.tactical.apply_action_bias(logits, pp_tact, tc_tact)
         if not extra:
             return logits, self._value_scalar(ro)
 

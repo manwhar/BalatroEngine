@@ -94,6 +94,19 @@ def run_eval_episodes(
     deck_target: dict[str, int] = {
         d: base_ep + (1 if idx < rem_ep else 0) for idx, d in enumerate(decks_list)
     }
+    # Assign exact per-slot quotas up front so fast-losing slots cannot steal
+    # quota from slower winning runs in other slots of the same deck.
+    deck_slots: dict[str, list[int]] = {d: [] for d in decks_list}
+    for i, d in enumerate(env_decks):
+        deck_slots[d].append(i)
+    slot_target = [0] * n_envs
+    for d, slots in deck_slots.items():
+        q_base, q_rem = divmod(deck_target[d], len(slots))
+        for rank, s_idx in enumerate(slots):
+            slot_target[s_idx] = q_base + (1 if rank < q_rem else 0)
+    slot_done = [0] * n_envs
+    total_target = sum(slot_target)
+
     deck_stats: dict[str, dict[str, float]] = {
         d: {"games": 0.0, "wins": 0.0, "ante_sum": 0.0, "blinds_sum": 0.0} for d in decks_list
     }
@@ -101,12 +114,11 @@ def run_eval_episodes(
     prev_round = np.zeros(n_envs, dtype=np.int32)
     done_games = 0
     step_i = 0
-    min_slots_per_deck = max(1, n_envs // len(decks_list))
-    max_slot_games = max(1, (max(deck_target.values(), default=1) + min_slots_per_deck - 1) // min_slots_per_deck)
+    max_slot_games = max(slot_target, default=1)
     max_loop_steps = max_slot_games * max_steps * 2
 
     try:
-        while done_games < episodes and step_i < max_loop_steps:
+        while done_games < total_target and step_i < max_loop_steps:
             step_i += 1
             obs_t = torch.cat(
                 [
@@ -139,9 +151,9 @@ def run_eval_episodes(
             prev_round = np.where(done, 0, info["round"])
 
             for i in np.flatnonzero(done):
-                d = env_decks[i]
-                ds = deck_stats[d]
-                if ds["games"] < deck_target[d]:
+                if slot_done[i] < slot_target[i]:
+                    d = env_decks[i]
+                    ds = deck_stats[d]
                     won = bool(info["won"][i])
                     ante = int(info["ante"][i])
                     bl = int(ep_blinds[i])
@@ -149,6 +161,7 @@ def run_eval_episodes(
                     ds["wins"] += 1.0 if won else 0.0
                     ds["ante_sum"] += float(ante)
                     ds["blinds_sum"] += float(bl)
+                    slot_done[i] += 1
                     done_games += 1
                 ep_blinds[i] = 0
     finally:

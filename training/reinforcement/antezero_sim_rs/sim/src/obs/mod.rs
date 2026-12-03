@@ -12,7 +12,7 @@
 //! increasing index order, so each set has exactly one encoding) and an
 //! optional destination slot (for reordering).
 
-mod candidates;
+pub(crate) mod candidates;
 pub mod center;
 mod digest;
 mod encode;

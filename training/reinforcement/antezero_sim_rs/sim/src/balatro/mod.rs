@@ -11,6 +11,7 @@ mod macro_ctx;
 mod obs;
 mod order_mask;
 mod script;
+mod tactical_preview;
 
 use std::fmt::Write as _;
 use std::sync::Arc;

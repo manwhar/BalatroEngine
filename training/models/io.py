@@ -128,10 +128,10 @@ def load_checkpoint(
 ) -> tuple[Policy, dict[str, Any], dict[str, Any]]:
     """Loads `Policy`, model config, and raw checkpoint payload from a `.pt` file or run dir.
 
-    Supports zero-disruption migration from older `8282`-dim or `scalar`-critic checkpoints
-    into newer `8512`-dim / `hl_gauss` / `aux_heads` models:
-    - Missing `ZeroLinear` projections (`glob_deck_stats`, `glob_macro`) remain exact zeros,
-      preserving step-0 policy logits bit-for-bit.
+    Supports zero-disruption migration from older `8282` / `8512`-dim or `scalar`-critic
+    checkpoints into newer `8640`-dim / `hl_gauss` / `aux_heads` / `tactical` models:
+    - Missing `ZeroLinear` projections (`glob_deck_stats`, `glob_macro`, `tactical`) remain
+      exact zeros, preserving step-0 policy logits bit-for-bit.
     - When migrating `scalar -> hl_gauss`, transfers the critic hidden layer `v.0` -> `v_dist.net.0`.
     """
     p = Path(path)
@@ -173,7 +173,7 @@ def load_checkpoint(
 
     missing, unexpected = model.load_state_dict(to_load, strict=False)
     # Fail loudly if any core trunk / embedding / action head weights failed to load
-    allowed_missing_prefixes = ("glob_deck_stats.", "glob_macro.", "v_dist.", "aux.", "v.")
+    allowed_missing_prefixes = ("glob_deck_stats.", "glob_macro.", "tactical.", "v_dist.", "aux.", "v.")
     bad_missing = [k for k in missing if not k.startswith(allowed_missing_prefixes)]
     if bad_missing:
         raise RuntimeError(f"Unexpected missing keys loading {p}: {bad_missing}")
