@@ -201,6 +201,12 @@ class RLConfig:
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
 
+    # Phase 1: Distributional critic (`hl_gauss`) & unbiased auxiliary heads
+    critic_type: str = "scalar"      # "scalar" | "hl_gauss"
+    aux_heads: bool = False
+    aux_coef: float = 0.25
+    critic_warmup_updates: int = 0   # Optional critic+aux-only calibration updates on migration
+
     # Gradient-share controller (`origin/grad-share-ctl`)
     share_ctl: bool = False
     share_vf_target: float = 0.5

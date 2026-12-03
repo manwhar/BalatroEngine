@@ -49,6 +49,7 @@ class RolloutCollector:
 
         self.prev_round = np.zeros(env.n, dtype=np.int32)
         self.cur_ante = np.ones(env.n, dtype=np.int32)
+        self.ep_won_seen = np.zeros(env.n, dtype=bool)
         self.ep_blinds = np.zeros(env.n, dtype=np.int32)
         self.ep_ret = np.zeros(env.n, dtype=np.float32)
         self.completed_blinds: list[int] = []
@@ -87,6 +88,7 @@ class RolloutCollector:
         self.cur_ante[:] = np.array([m.start_ante for m in self.curriculum.cur], dtype=np.int32)
         self.curriculum.after_reset()
         self.prev_round.fill(0)
+        self.ep_won_seen.fill(False)
         self.ep_blinds.fill(0)
         self.ep_ret.fill(0.0)
         self.inputs = self._build_inputs(self.o, self.info, 0)
@@ -160,13 +162,26 @@ class RolloutCollector:
                 self.completed_returns.append(float(self.ep_ret[i]))
                 self.ep_blinds[i] = 0
                 self.ep_ret[i] = 0.0
+            buf.store_outcome(t, r, done)
+            if buf.track_aux:
+                # Ante-8 win fires once per run (either on terminal win or crossing Ante 8 into endless)
+                now_won = (info["won"].astype(bool) | (info["ante"] > 8)) & (~self.ep_won_seen)
+                done_win = done | now_won
+                ante_up = ((~done) & (info["ante"] > self.cur_ante)) | now_won
+                done_ante = done | ante_up
+                dlr_f = info["dollars"].astype(np.float32)
+                dlr_sym = np.sign(dlr_f) * np.log1p(np.abs(dlr_f))
+                buf.store_aux(t, now_won, done_win, ante_up, done_ante, dlr_sym)
+                self.ep_won_seen = np.where(done, False, self.ep_won_seen | now_won)
+            else:
+                self.ep_won_seen = np.where(done, False, self.ep_won_seen)
+
             games += int(done.sum())
             next_antes = np.maximum(1, info["ante"].astype(np.int32))
             for i in np.flatnonzero(done):
                 next_antes[i] = self.curriculum.cur[i].start_ante
             self.cur_ante[:] = next_antes
 
-            buf.store_outcome(t, r, done)
             x, mask, spec_t, hctx_t, hctx_np = self.inputs = self._build_inputs(o, info, update)
             self.o, self.info = o, info
 

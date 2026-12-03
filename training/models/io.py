@@ -45,6 +45,8 @@ def model_config(
     layers: int | None = None,
     heads: int | None = None,
     deck_emb: bool = True,
+    critic_type: str = "scalar",
+    aux_heads: bool = False,
 ) -> dict[str, Any]:
     """Returns canonical model config dict stored alongside checkpoints."""
     base = dict(PRESETS[preset])
@@ -55,6 +57,8 @@ def model_config(
         "layers": int(layers if layers is not None else base["layers"]),
         "heads": int(heads if heads is not None else base["heads"]),
         "deck_emb": bool(deck_emb),
+        "critic_type": str(critic_type),
+        "aux_heads": bool(aux_heads),
     }
 
 
@@ -66,6 +70,8 @@ def make_policy_from_config(mc: dict[str, Any], groups) -> Policy:
         layers=int(mc["layers"]),
         heads=int(mc["heads"]),
         deck_emb=bool(mc.get("deck_emb", True)),
+        critic_type=str(mc.get("critic_type", "scalar")),
+        aux_heads=bool(mc.get("aux_heads", False)),
     )
 
 
@@ -116,8 +122,18 @@ def load_checkpoint(
     path: str | Path,
     groups,
     dev: torch.device | str = "cpu",
+    *,
+    critic_type: str | None = None,
+    aux_heads: bool | None = None,
 ) -> tuple[Policy, dict[str, Any], dict[str, Any]]:
-    """Loads `Policy`, model config, and raw checkpoint payload from a `.pt` file or run dir."""
+    """Loads `Policy`, model config, and raw checkpoint payload from a `.pt` file or run dir.
+
+    Supports zero-disruption migration from older `8282`-dim or `scalar`-critic checkpoints
+    into newer `8512`-dim / `hl_gauss` / `aux_heads` models:
+    - Missing `ZeroLinear` projections (`glob_deck_stats`, `glob_macro`) remain exact zeros,
+      preserving step-0 policy logits bit-for-bit.
+    - When migrating `scalar -> hl_gauss`, transfers the critic hidden layer `v.0` -> `v_dist.net.0`.
+    """
     p = Path(path)
     if p.is_dir():
         for cand in ("best.pt", "model.pt", "last.pt", "ckpt.pt"):
@@ -126,8 +142,48 @@ def load_checkpoint(
                 break
     ck = torch.load(p, map_location=dev, weights_only=False)
     mc = dict(ck["config"])
+    src_critic = str(mc.get("critic_type", "scalar"))
+    src_aux = bool(mc.get("aux_heads", False))
+    if critic_type is not None:
+        mc["critic_type"] = str(critic_type)
+    else:
+        mc.setdefault("critic_type", src_critic)
+    if aux_heads is not None:
+        mc["aux_heads"] = bool(aux_heads)
+    else:
+        mc.setdefault("aux_heads", src_aux)
+
     model = make_policy_from_config(mc, groups).to(dev)
-    model.load_state_dict(ck["model"])
+    src_sd = ck["model"]
+    dst_sd = model.state_dict()
+    to_load: dict[str, torch.Tensor] = {}
+    transferred: list[str] = []
+
+    for k, v in src_sd.items():
+        if k in dst_sd and dst_sd[k].shape == v.shape:
+            to_load[k] = v
+
+    # Transfer scalar critic hidden layer into HL-Gauss critic hidden layer when upgrading
+    if src_critic == "scalar" and mc["critic_type"] == "hl_gauss":
+        for suffix in ("weight", "bias"):
+            sk, dk = f"v.0.{suffix}", f"v_dist.net.0.{suffix}"
+            if sk in src_sd and dk in dst_sd and src_sd[sk].shape == dst_sd[dk].shape:
+                to_load[dk] = src_sd[sk]
+                transferred.append(f"{sk}->{dk}")
+
+    missing, unexpected = model.load_state_dict(to_load, strict=False)
+    # Fail loudly if any core trunk / embedding / action head weights failed to load
+    allowed_missing_prefixes = ("glob_deck_stats.", "glob_macro.", "v_dist.", "aux.", "v.")
+    bad_missing = [k for k in missing if not k.startswith(allowed_missing_prefixes)]
+    if bad_missing:
+        raise RuntimeError(f"Unexpected missing keys loading {p}: {bad_missing}")
+    if missing or transferred:
+        print(
+            f"[Checkpoint] Loaded {p.name} with migration: "
+            f"matched={len(to_load)}/{len(dst_sd)}, transferred={len(transferred)}, "
+            f"fresh={len(missing)} ({missing[:4]}{'...' if len(missing) > 4 else ''})",
+            flush=True,
+        )
     return model, mc, ck
 
 
@@ -151,6 +207,8 @@ def build_policy(
     layers: int | None = None,
     heads: int | None = None,
     deck_emb: bool = True,
+    critic_type: str | None = None,
+    aux_heads: bool | None = None,
     embed_from: str | Path | None = None,
     weights: str | Path | None = None,
     len_buckets: int = 4,
@@ -160,14 +218,22 @@ def build_policy(
     """Builds or loads a `Policy`, configures `len_buckets`, and optionally loads text embeddings."""
     device = torch.device(dev)
     if weights is not None:
-        model, mc, _ = load_checkpoint(weights, groups, device)
+        model, mc, _ = load_checkpoint(weights, groups, device, critic_type=critic_type, aux_heads=aux_heads)
         emb: list[nn.Parameter] = [
             m.weight
             for n, m in model.named_modules()
             if isinstance(m, nn.Embedding) and n in ("center", "blind", "boss", "tag")
         ]
     else:
-        mc = model_config(preset=preset, d_model=d_model, layers=layers, heads=heads, deck_emb=deck_emb)
+        mc = model_config(
+            preset=preset,
+            d_model=d_model,
+            layers=layers,
+            heads=heads,
+            deck_emb=deck_emb,
+            critic_type=critic_type or "scalar",
+            aux_heads=bool(aux_heads),
+        )
         model = make_policy_from_config(mc, groups).to(device)
         emb_path = embed_from if embed_from is not None else PRESETS[preset]["embed_from"]
         emb = copy_text_embeddings(model, emb_path, device) if emb_path else []

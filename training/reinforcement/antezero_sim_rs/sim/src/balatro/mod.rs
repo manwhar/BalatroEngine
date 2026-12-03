@@ -7,6 +7,7 @@
 mod deckfix;
 mod hand_eval;
 mod ids;
+mod macro_ctx;
 mod obs;
 mod order_mask;
 mod script;
@@ -1046,6 +1047,7 @@ impl BalEnv {
 			&mut self.g,
 			self.cfg.hide_face_down,
 			self.cfg.reward_best_score.then_some(self.best_score),
+			self.jokers_reordered,
 			obs_out,
 		);
 		write_obs_selection(&self.g, sel_out);

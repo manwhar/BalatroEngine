@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from ..sim.env import ACTIONS, IDS, SEL_FEATURES, SEL_VERBS
 from . import hand_select as HS
 from . import speed as SP
+from .critic import AuxiliaryHeads, HLGaussValueHead
 from .layers import FastEncoder, FastEncoderLayer, ZeroLinear, pad_inputs, symlog
 
 CARD_GROUPS = ["hand", "jokers", "consumables", "shop", "vouchers", "boosters", "pack"]
@@ -123,9 +124,20 @@ def action_table(actions: list[str] = ACTIONS):
 class Policy(nn.Module):
     """Entity Transformer policy + value network with sequential card-pick pointer head."""
 
-    def __init__(self, groups, d: int = 384, layers: int = 8, heads: int = 12, deck_emb: bool = True):
+    def __init__(
+        self,
+        groups,
+        d: int = 384,
+        layers: int = 8,
+        heads: int = 12,
+        deck_emb: bool = True,
+        critic_type: str = "scalar",
+        aux_heads: bool = False,
+    ):
         super().__init__()
         self.d = d
+        self.critic_type = str(critic_type)
+        self.has_aux_heads = bool(aux_heads)
         self.actions, self.sel_verbs = ACTIONS, SEL_VERBS
         self.deck_emb = nn.Embedding(20, d) if deck_emb else None
         self.stake_emb = nn.Embedding(10, d) if deck_emb else None
@@ -168,7 +180,15 @@ class Policy(nn.Module):
         self.n_glob_act = len(glob)
         self.verb_head = nn.Linear(d, len(VERBS))
         self.glob_head = nn.Linear(d, self.n_glob_act)
-        self.v = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
+        if self.critic_type == "hl_gauss":
+            self.v = None
+            self.v_dist: HLGaussValueHead | None = HLGaussValueHead(d)
+        elif self.critic_type == "scalar":
+            self.v = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
+            self.v_dist = None
+        else:
+            raise ValueError(f"Unknown critic_type: {self.critic_type!r} (expected 'scalar' or 'hl_gauss')")
+        self.aux: AuxiliaryHeads | None = AuxiliaryHeads(d) if self.has_aux_heads else None
 
         self.tok_off: dict[str, int] = {}
         off = 4
@@ -239,6 +259,22 @@ class Policy(nn.Module):
         )
         self.n_ctx = self.g["round_ctx"][2]
         self.glob_ctx = ZeroLinear(self.n_ctx, 2 * d)
+        self.glob_deck_stats: ZeroLinear | None = (
+            ZeroLinear(self.g["deck_stats"][1] * self.g["deck_stats"][2], 2 * d)
+            if "deck_stats" in self.g
+            else None
+        )
+        self.glob_macro: ZeroLinear | None = (
+            ZeroLinear(self.g["macro_ctx"][2], 2 * d)
+            if "macro_ctx" in self.g
+            else None
+        )
+
+    def _value_scalar(self, ro: torch.Tensor) -> torch.Tensor:
+        if self.v_dist is not None:
+            return self.v_dist(ro)
+        assert self.v is not None
+        return self.v(ro).squeeze(-1)
 
     def part(self, x: torch.Tensor, name: str) -> torch.Tensor:
         off, r, c = self.g[name]
@@ -310,6 +346,10 @@ class Policy(nn.Module):
         parts = [sc, self.part(x, "hand_levels").reshape(bsz, -1), self.part(x, "counts")[:, 0], x[:, -self.n_sel :]]
         h0 = self.glob[0](symlog(torch.cat(parts, dim=1)))
         h0 = h0 + self.glob_ctx(self.part(x, "round_ctx")[:, 0])
+        if self.glob_deck_stats is not None:
+            h0 = h0 + self.glob_deck_stats(symlog(self.part(x, "deck_stats").reshape(bsz, -1)))
+        if self.glob_macro is not None:
+            h0 = h0 + self.glob_macro(symlog(self.part(x, "macro_ctx")[:, 0]))
         glob = self.glob[2](self.glob[1](h0))
         bt = self.part(x, "blind_tags")[:, 0].long()
         blind = (
@@ -376,7 +416,7 @@ class Policy(nn.Module):
         glob_l = self.glob_head(ro)[:, self.aslot.clamp(max=self.n_glob_act - 1)]
         logits = torch.where(self.verb >= 0, card, glob_l)
         if not extra:
-            return logits, self.v(ro).squeeze(-1)
+            return logits, self._value_scalar(ro)
 
         off = self.tok_off["hand"]
         hpos = inv[:, off : off + MAX_HAND]
@@ -388,7 +428,7 @@ class Policy(nn.Module):
         joker_h = h.gather(1, jpos[..., None].expand(-1, -1, h.shape[2]))
         jc = self.part(x, "jokers")[..., 1].long()
         mods = (jc[..., None] == self.mod_centers).any(1)
-        return logits, self.v(ro).squeeze(-1), hand_h, sel_h, (self.part(x, "hand")[..., 1:4].long(), mods), joker_h
+        return logits, self._value_scalar(ro), hand_h, sel_h, (self.part(x, "hand")[..., 1:4].long(), mods), joker_h
 
     def action_dist(self, logits: torch.Tensor, ro: torch.Tensor, mask: torch.Tensor):
         if ro.dim() == 3:
@@ -622,14 +662,43 @@ class Policy(nn.Module):
         """Deterministic argmax inference matching RL simulation action decoding."""
         return self.act(x, mask, spec_t, hctx_t, hctx_np=hctx_np, amp=amp, pick_fn=pick_fn, greedy=True)
 
-    def evaluate_actions(self, xb, mb_mask, mb_a, mb_sp, mb_pk, mb_pm, amp: bool = False, pick_fn=None):
-        """Teacher-forced `(logp (B,), value (B,), summed entropy)` for PPO."""
+    @torch.no_grad()
+    def predict_value_and_aux(
+        self, x: torch.Tensor, *, amp: bool = False
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]:
+        """Returns `(value (B,), (p_win, p_ante, pred_dlr) | None)` for rollout bootstrapping."""
+        use_amp = amp and x.device.type == "cuda"
+        with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+            out = self(x, extra=True)
+            v = out[1].float()
+            if self.aux is None:
+                return v, None
+            ro = out[3][:, 0]
+            lw, la, pd = self.aux(ro)
+            return v, (torch.sigmoid(lw), torch.sigmoid(la), pd)
+
+    def evaluate_actions(
+        self,
+        xb,
+        mb_mask,
+        mb_a,
+        mb_sp,
+        mb_pk,
+        mb_pm,
+        amp: bool = False,
+        pick_fn=None,
+        return_extras: bool = False,
+    ):
+        """Teacher-forced `(logp, value, summed entropy)` (or plus `(v_logits, aux_preds)` when `return_extras=True`)."""
         pick_fn = pick_fn or self.pick_cards
         use_amp = amp and xb.device.type == "cuda"
         with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
             out = self(xb, extra=True)
             logits, v = out[0], out[1]
-            lp_all, ent_a = self.action_dist(logits, out[3], mb_mask)
+            ro = out[3][:, 0]
+            lp_all, ent_a = self.action_dist(logits, ro, mb_mask)
+            v_logits = self.v_dist.forward_logits(ro) if (return_extras and self.v_dist is not None) else None
+            aux_preds = self.aux(ro) if (return_extras and self.aux is not None) else None
         v = v.float()
         lp = lp_all.gather(1, mb_a[:, None]).squeeze(1)
         ent_sum = ent_a.sum()
@@ -646,6 +715,8 @@ class Policy(nn.Module):
                 pmask=mb_pm,
                 joker_h=out[5].float(),
             )
+        if return_extras:
+            return lp + lp_pk, v, ent_sum + ent_pk.sum(), v_logits, aux_preds
         return lp + lp_pk, v, ent_sum + ent_pk.sum()
 
     def bc_loss(

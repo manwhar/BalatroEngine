@@ -21,7 +21,7 @@ from ..behavior_clone.dataset import DEFAULT_TRAJECTORIES_DIR
 from ..metrics.logger import MetricsLogger
 from ..metrics.plots import plot_rl_dashboard
 from ..models.io import PRESETS, build_policy, save_checkpoint
-from ..sim.env import BalatroVecEnv, obs_layout
+from ..sim.env import ACTIONS, BalatroVecEnv, SEL_FEATURES, obs_layout
 from ..sim.pool_builder import DEFAULT_POOL_CACHE_DIR
 from .collector import RolloutCollector
 from .config import RLConfig, STAKE_NAMES, TRAINING_DIR, parse_stake_weights
@@ -51,17 +51,19 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         resumed_payload = torch.load(ckpt_path, map_location=device, weights_only=False)
         init_weights = str(ckpt_path)
 
-    groups, _ = obs_layout()
+    groups, obs_size = obs_layout()
     net = build_policy(
         groups,
         device,
         preset=cfg.preset,
+        critic_type=cfg.critic_type,
+        aux_heads=cfg.aux_heads,
         weights=init_weights,
         len_buckets=cfg.len_buckets,
         compile_model=cfg.compile_model,
     )
     trainer = PPOTrainer(cfg, net, device)
-    trainer.setup(obs_dim=8282 + 44, n_actions=152, amp=amp)
+    trainer.setup(obs_dim=obs_size + len(SEL_FEATURES), n_actions=len(ACTIONS), amp=amp)
 
     start_update = 0
     total_steps = 0
@@ -373,6 +375,10 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--lr-decay-updates", type=int, default=800)
     p.add_argument("--ent-coef", type=float, default=0.01)
     p.add_argument("--vf-coef", type=float, default=0.5)
+    p.add_argument("--critic-type", choices=("scalar", "hl_gauss"), default="scalar")
+    p.add_argument("--aux-heads", action="store_true", help="Enable unbiased P(win)/P(ante)/dollars aux heads.")
+    p.add_argument("--aux-coef", type=float, default=0.25)
+    p.add_argument("--critic-warmup-updates", type=int, default=0, help="Critic+aux-only updates before full PPO.")
     p.add_argument("--target-kl", type=float, default=0.0012)
     p.add_argument("--kl-start", type=int, default=2000)
     p.add_argument("--share-ctl", action="store_true", help="Enable gradient-share controller for vf_coef.")
@@ -421,6 +427,10 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         lr_decay_updates=ns.lr_decay_updates,
         ent_coef=ns.ent_coef,
         vf_coef=ns.vf_coef,
+        critic_type=ns.critic_type,
+        aux_heads=ns.aux_heads,
+        aux_coef=ns.aux_coef,
+        critic_warmup_updates=ns.critic_warmup_updates,
         target_kl=ns.target_kl,
         kl_start=ns.kl_start,
         share_ctl=ns.share_ctl,

@@ -32,7 +32,7 @@ import numpy as np
 import torch
 
 from .models.io import build_policy
-from .sim.env import ACTIONS, BalatroEnv, obs_layout, translate_action_to_lua_codes
+from .sim.env import ACTION_INDEX, ACTIONS, BalatroEnv, obs_layout, translate_action_to_lua_codes
 
 WEIGHTS_ROOT = Path(__file__).resolve().parent / "weights"
 
@@ -260,6 +260,35 @@ def _load_model(weights_path: Path, device: torch.device, preset: str | None) ->
     return net, label
 
 
+def _joker_reorder_state_sig(state_dict: dict[str, Any]) -> tuple[Any, ...]:
+    """Fingerprint of decision state invariant to joker order (resets `jokers_reordered` on any real state change)."""
+    return (
+        state_dict.get("state"),
+        state_dict.get("ante"),
+        state_dict.get("round"),
+        state_dict.get("hands_left"),
+        state_dict.get("discards_left"),
+        state_dict.get("dollars"),
+        state_dict.get("chips"),
+        len(state_dict.get("jokers") or ()),
+        len(state_dict.get("hand") or ()),
+        len(state_dict.get("shop_jokers") or ()),
+        len(state_dict.get("pack_cards") or ()),
+    )
+
+
+def _apply_jokers_reordered_flag(env: BalatroEnv, info: dict[str, Any]) -> None:
+    """Mirrors Rust sim's `jokers_reordered=true` mask and `macro_ctx[7]` feature after a reorder."""
+    reorder_idx = ACTION_INDEX["REORDER_JOKERS"]
+    mask = info["action_mask"]
+    if mask[reorder_idx] and int(mask.sum()) > 1:
+        mask[reorder_idx] = False
+    for name, off, _r, c in env.groups:
+        if name == "macro_ctx" and c > 7:
+            env.obs_buffer[off + 7] = 1.0
+            break
+
+
 def run_live_loop(args: argparse.Namespace) -> None:
     device = torch.device(args.device)
     auto_mode = str(args.weights).lower() == "auto"
@@ -295,6 +324,8 @@ def run_live_loop(args: argparse.Namespace) -> None:
     last_check_weights = time.perf_counter()
     last_run_tag = ""
     dec_id = 0
+    jokers_reordered = False
+    jokers_reordered_sig: tuple[Any, ...] | None = None
 
     try:
         while True:
@@ -345,6 +376,8 @@ def run_live_loop(args: argparse.Namespace) -> None:
             run_tag = f"{st.get('seed', '')}:{st.get('back', '')}:s{st.get('stake', 1)}"
             if run_tag != last_run_tag:
                 last_run_tag = run_tag
+                jokers_reordered = False
+                jokers_reordered_sig = None
                 print(
                     f"\n=== Watching Run: seed={st.get('seed')} deck={st.get('back')} stake={st.get('stake')} ===",
                     flush=True,
@@ -363,8 +396,15 @@ def run_live_loop(args: argparse.Namespace) -> None:
                 time.sleep(0.3)
                 continue
 
+            state_sig = _joker_reorder_state_sig(state_dict)
+            if jokers_reordered and state_sig != jokers_reordered_sig:
+                jokers_reordered = False
+                jokers_reordered_sig = None
+
             try:
                 _, info = env.load_state_json(state_json, auto_advance=False)
+                if jokers_reordered:
+                    _apply_jokers_reordered_flag(env, info)
                 if searcher is not None and not args.sample:
                     dec = searcher.decide(env, info, decision_id=dec_id)
                     dec_id += 1
@@ -392,6 +432,17 @@ def run_live_loop(args: argparse.Namespace) -> None:
                 time.sleep(1.0)
                 continue
 
+            act_name = ACTIONS[a_id]
+            if act_name == "REORDER_JOKERS":
+                jokers_reordered = True
+                jokers_reordered_sig = state_sig
+                if not lua_codes:
+                    # Identity reorder (jokers already in chosen order): immediately re-decide with REORDER_JOKERS masked
+                    continue
+            else:
+                jokers_reordered = False
+                jokers_reordered_sig = None
+
             if not lua_codes:
                 time.sleep(0.2)
                 continue
@@ -399,7 +450,6 @@ def run_live_loop(args: argparse.Namespace) -> None:
             # Format human-readable action & picked cards for both terminal and in-game HUD
             hand_list = state_dict.get("hand") or []
             joker_list = state_dict.get("jokers") or []
-            act_name = ACTIONS[a_id]
             pick_note = ""
             if picks:
                 if act_name == "REORDER_JOKERS":

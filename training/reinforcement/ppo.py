@@ -82,7 +82,15 @@ class PPOTrainer:
         self.amp = bool(amp)
         self.buf_dev = torch.device(c.buf_device) if c.buf_device else self.dev
         self.pgather = SP.PinnedGather(self.dev) if (c.pinned_gather and self.buf_dev.type == "cpu" and self.dev.type == "cuda") else None
-        self.buffer = RolloutBuffer(c.num_steps, c.num_envs, obs_dim, n_actions, self.dev, self.buf_dev)
+        self.buffer = RolloutBuffer(
+            c.num_steps,
+            c.num_envs,
+            obs_dim,
+            n_actions,
+            self.dev,
+            self.buf_dev,
+            track_aux=bool(self.model.aux is not None),
+        )
 
     def begin_update(self, update: int, steps: int) -> float:
         c = self.cfg
@@ -95,11 +103,15 @@ class PPOTrainer:
         return lr
 
     def update(self, last_x: torch.Tensor, update: int) -> dict[str, float]:
+        critic_only = bool(getattr(self.cfg, "critic_warmup_updates", 0) > 0 and update <= self.cfg.critic_warmup_updates)
         if self.share:
-            self._share_active = update >= self.cfg.share_start
-            do_share = (update - 1) % max(1, self.cfg.share_every) == 0
-            pg, vl, ent, kl, ev, gnorm, vf_used, ent_used = self._optimize(last_x, None, share=do_share)
-            update_kl_controller(self.cfg, update, kl, self.state["kl_ctl"])
+            self._share_active = (update >= self.cfg.share_start) and (not critic_only)
+            do_share = (not critic_only) and ((update - 1) % max(1, self.cfg.share_every) == 0)
+            pg, vl, ent, kl, ev, gnorm, vf_used, ent_used, aux_m = self._optimize(
+                last_x, None, share=do_share, critic_only=critic_only
+            )
+            if not critic_only:
+                update_kl_controller(self.cfg, update, kl, self.state["kl_ctl"])
             return {
                 "pg": pg,
                 "vl": vl,
@@ -111,11 +123,15 @@ class PPOTrainer:
                 "kl_factor": float(self.state["kl_ctl"]["m"]),
                 "ent_coef": ent_used,
                 "vf_coef": vf_used,
+                **aux_m,
             }
         ent_coef = float(self.state["ent_ctl"]["coef"])
-        pg, vl, ent, kl, ev, gnorm, vf_used, _ = self._optimize(last_x, ent_coef, share=False)
-        update_kl_controller(self.cfg, update, kl, self.state["kl_ctl"])
-        update_ent_controller(self.cfg, update, ent, self.state["ent_ctl"])
+        pg, vl, ent, kl, ev, gnorm, vf_used, _, aux_m = self._optimize(
+            last_x, ent_coef, share=False, critic_only=critic_only
+        )
+        if not critic_only:
+            update_kl_controller(self.cfg, update, kl, self.state["kl_ctl"])
+            update_ent_controller(self.cfg, update, ent, self.state["ent_ctl"])
         return {
             "pg": pg,
             "vl": vl,
@@ -127,25 +143,26 @@ class PPOTrainer:
             "kl_factor": float(self.state["kl_ctl"]["m"]),
             "ent_coef": ent_coef,
             "vf_coef": vf_used,
+            **aux_m,
         }
 
     def _optimize(
-        self, last_x: torch.Tensor, ent_coef: float | None, *, share: bool = False
-    ) -> tuple[float, float, float, float, float, float, float, float]:
+        self, last_x: torch.Tensor, ent_coef: float | None, *, share: bool = False, critic_only: bool = False
+    ) -> tuple[float, float, float, float, float, float, float, float, dict[str, float]]:
         c = self.cfg
         assert self.buffer is not None
         vf_used = float(c.vf_coef)
         ent_used = float(c.ent_coef if ent_coef is None else ent_coef)
         measured_share = False
         ctl = self.state.get("share_ctl")
-        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=self.amp and self.dev.type == "cuda"):
-            _, last_v = self.model(last_x)
-        b = self.buffer.gae(last_v.float(), c.gamma, c.gae_lambda)
+        last_v, last_aux = self.model.predict_value_and_aux(last_x, amp=self.amp and self.dev.type == "cuda")
+        b = self.buffer.gae(last_v.float(), c.gamma, c.gae_lambda, last_aux=last_aux)
         ev = explained_variance(b.values, b.ret)
         n = self.buffer.T * self.buffer.E
         self.model.train()
         stats = []
         gnorms: list[float] = []
+        aux_accum: dict[str, list[float]] = {}
 
         for _ in range(c.epochs):
             perm = torch.randperm(n, device=self.dev)
@@ -161,7 +178,7 @@ class PPOTrainer:
                                 self._share_measure(b, jb, a_mb)
                                 measured_share = True
                             vf_used, ent_used = float(ctl["vf"]), float(ctl["ent"])
-                        acc = self._minibatch(jb, a_mb, b, ent_used, vf_used)
+                        acc, mb_aux = self._minibatch(jb, a_mb, b, ent_used, vf_used, critic_only=critic_only)
                         break
                     except torch.OutOfMemoryError:
                         if cs <= 1:
@@ -175,11 +192,14 @@ class PPOTrainer:
                 self.opt.step()
                 stats.append(acc)
                 gnorms.append(gn)
+                for ak, av in mb_aux.items():
+                    aux_accum.setdefault(ak, []).append(av)
 
+        aux_mean = {k: float(sum(vs) / len(vs)) for k, vs in aux_accum.items() if vs}
         if not stats:
-            return float("nan"), float("nan"), float("nan"), float("nan"), ev, 0.0, vf_used, ent_used
+            return float("nan"), float("nan"), float("nan"), float("nan"), ev, 0.0, vf_used, ent_used, aux_mean
         mean_acc = torch.stack(stats).mean(0).cpu().tolist()
-        return mean_acc[0], mean_acc[1], mean_acc[2], mean_acc[3], ev, float(sum(gnorms) / len(gnorms)), vf_used, ent_used
+        return mean_acc[0], mean_acc[1], mean_acc[2], mean_acc[3], ev, float(sum(gnorms) / len(gnorms)), vf_used, ent_used, aux_mean
 
     def _handle_oom(self, cs: int) -> None:
         c = self.cfg
@@ -206,21 +226,47 @@ class PPOTrainer:
         else:
             xb = b.x[j.cpu()].to(self.dev, non_blocking=True)
 
-        lp, v, ent_sum = self.model.evaluate_actions(
-            xb,
-            b.mask[j],
-            b.actions[j],
-            b.specs[j],
-            b.picks[j],
-            b.pick_masks[j],
-            amp=self.amp and self.dev.type == "cuda",
-            pick_fn=self.pick_train,
-        )
+        want_extras = (self.model.v_dist is not None) or (self.model.aux is not None)
+        if want_extras:
+            lp, v, ent_sum, v_logits, aux_preds = self.model.evaluate_actions(
+                xb,
+                b.mask[j],
+                b.actions[j],
+                b.specs[j],
+                b.picks[j],
+                b.pick_masks[j],
+                amp=self.amp and self.dev.type == "cuda",
+                pick_fn=self.pick_train,
+                return_extras=True,
+            )
+        else:
+            lp, v, ent_sum = self.model.evaluate_actions(
+                xb,
+                b.mask[j],
+                b.actions[j],
+                b.specs[j],
+                b.picks[j],
+                b.pick_masks[j],
+                amp=self.amp and self.dev.type == "cuda",
+                pick_fn=self.pick_train,
+            )
+            v_logits = None
+            aux_preds = None
+
         d = lp - b.logp[j]
         ratio = d.exp()
         pg = torch.max(-a_ * ratio, -a_ * ratio.clamp(1.0 - self.cfg.clip, 1.0 + self.cfg.clip)).sum() / nb
-        vl = 0.5 * ((v - b.ret[j]) ** 2).sum() / nb
-        return pg, vl, ent_sum / nb, ratio, d
+        if self.model.v_dist is not None and v_logits is not None:
+            vl = self.model.v_dist.loss(v_logits, b.ret[j]) * (len(j) / float(nb))
+        else:
+            vl = 0.5 * ((v - b.ret[j]) ** 2).sum() / nb
+
+        aux_loss = None
+        aux_m: dict[str, float] = {}
+        if self.model.aux is not None and aux_preds is not None and b.ret_win is not None:
+            al, aux_m = self.model.aux.loss(aux_preds, b.ret_win[j], b.ret_ante[j], b.ret_dlr[j], b.dlr_mask[j])
+            aux_loss = al * (len(j) / float(nb))
+        return pg, vl, ent_sum / nb, ratio, d, aux_loss, aux_m
 
     def _share_measure(self, b, jb: torch.Tensor, a_mb: torch.Tensor) -> None:
         c = self.cfg
@@ -231,7 +277,7 @@ class PPOTrainer:
         for term in range(3):
             self.opt.zero_grad(set_to_none=True)
             for c0 in range(0, nb, cs):
-                pg, vl, ent, _, _ = self._forward_losses(b, jb[c0 : c0 + cs], a_mb[c0 : c0 + cs], nb)
+                pg, vl, ent, _, _, _, _ = self._forward_losses(b, jb[c0 : c0 + cs], a_mb[c0 : c0 + cs], nb)
                 (pg if term == 0 else ent if term == 1 else vl).backward()
             gs = [q.grad.float().norm() for q in self.trunk if q.grad is not None]
             norms.append(float(torch.stack(gs).norm().item()) if gs else 0.0)
@@ -239,18 +285,34 @@ class PPOTrainer:
         update_share_controller(c, ctl, norms[0], norms[1], norms[2], active=self._share_active)
 
     def _minibatch(
-        self, jb: torch.Tensor, a_mb: torch.Tensor, b, ent_coef: float, vf_coef: float
-    ) -> torch.Tensor:
+        self, jb: torch.Tensor, a_mb: torch.Tensor, b, ent_coef: float, vf_coef: float, *, critic_only: bool = False
+    ) -> tuple[torch.Tensor, dict[str, float]]:
         c = self.cfg
         nb = len(jb)
         cs = c.microbatch_size or nb
         self.opt.zero_grad(set_to_none=True)
         acc = torch.zeros(4, device=self.dev)
+        aux_sums: dict[str, float] = {}
+        aux_w = 0.0
+        aux_coef = float(getattr(c, "aux_coef", 0.25))
         for c0 in range(0, nb, cs):
-            pg, vl, ent, ratio, d = self._forward_losses(b, jb[c0 : c0 + cs], a_mb[c0 : c0 + cs], nb)
-            loss = pg + vf_coef * vl - ent_coef * ent
+            j = jb[c0 : c0 + cs]
+            pg, vl, ent, ratio, d, aux_loss, aux_m = self._forward_losses(b, j, a_mb[c0 : c0 + cs], nb)
+            if critic_only:
+                loss = vf_coef * vl
+            else:
+                loss = pg + vf_coef * vl - ent_coef * ent
+            if aux_loss is not None and aux_coef > 0.0:
+                loss = loss + aux_coef * aux_loss
             loss.backward()
             with torch.no_grad():
                 kl = ((ratio - 1.0) - d).sum() / nb
                 acc += torch.stack([pg.detach(), vl.detach(), ent.detach(), kl])
-        return acc
+                if aux_m:
+                    w = len(j) / float(nb)
+                    aux_w += w
+                    for k, v in aux_m.items():
+                        aux_sums[k] = aux_sums.get(k, 0.0) + v * w
+        if aux_w > 0.0:
+            aux_sums = {k: v / aux_w for k, v in aux_sums.items()}
+        return acc, aux_sums

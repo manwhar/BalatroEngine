@@ -71,6 +71,7 @@ def run_eval_episodes(
         deck=decks_list[0],
         stake=stake,
         max_steps=max_steps,
+        endless_ante=8,
         threads=min(threads, n_envs),
         seed_start=seed,
         reorder_mask=reorder_mask,
@@ -78,7 +79,7 @@ def run_eval_episodes(
         disable_softlocks=True,
     )
 
-    # Assign deck balance across envs, keeping separate RNG seeds for every slot
+    # Assign fixed deck per slot once before reset (never reassign mid-loop, since step_all auto-resets before set_deck)
     env_decks = [decks_list[i % len(decks_list)] for i in range(n_envs)]
     for i, d in enumerate(env_decks):
         vec.set_deck(i, d, stake)
@@ -89,19 +90,23 @@ def run_eval_episodes(
     model.eval()
     use_amp = bool(amp and device.type == "cuda")
 
+    base_ep, rem_ep = divmod(int(episodes), len(decks_list))
+    deck_target: dict[str, int] = {
+        d: base_ep + (1 if idx < rem_ep else 0) for idx, d in enumerate(decks_list)
+    }
     deck_stats: dict[str, dict[str, float]] = {
         d: {"games": 0.0, "wins": 0.0, "ante_sum": 0.0, "blinds_sum": 0.0} for d in decks_list
     }
     ep_blinds = np.zeros(n_envs, dtype=np.int32)
     prev_round = np.zeros(n_envs, dtype=np.int32)
-    # Count which slots are still needed so fast losing slots don't skew harder/longer slots
-    slot_active = np.ones(n_envs, dtype=bool)
-    total_started = n_envs
     done_games = 0
     step_i = 0
+    min_slots_per_deck = max(1, n_envs // len(decks_list))
+    max_slot_games = max(1, (max(deck_target.values(), default=1) + min_slots_per_deck - 1) // min_slots_per_deck)
+    max_loop_steps = max_slot_games * max_steps * 2
 
     try:
-        while done_games < episodes and step_i < max_steps * 4:
+        while done_games < episodes and step_i < max_loop_steps:
             step_i += 1
             obs_t = torch.cat(
                 [
@@ -134,26 +139,18 @@ def run_eval_episodes(
             prev_round = np.where(done, 0, info["round"])
 
             for i in np.flatnonzero(done):
-                if slot_active[i]:
-                    d = env_decks[i]
+                d = env_decks[i]
+                ds = deck_stats[d]
+                if ds["games"] < deck_target[d]:
                     won = bool(info["won"][i])
                     ante = int(info["ante"][i])
                     bl = int(ep_blinds[i])
-                    ds = deck_stats[d]
                     ds["games"] += 1.0
                     ds["wins"] += 1.0 if won else 0.0
                     ds["ante_sum"] += float(ante)
                     ds["blinds_sum"] += float(bl)
                     done_games += 1
                 ep_blinds[i] = 0
-                if total_started < episodes:
-                    nxt_d = decks_list[total_started % len(decks_list)]
-                    env_decks[i] = nxt_d
-                    vec.set_deck(i, nxt_d, stake)
-                    total_started += 1
-                    slot_active[i] = True
-                else:
-                    slot_active[i] = False
     finally:
         vec.close()
         if was_training:
@@ -242,11 +239,261 @@ def evaluate_policy(
     return out
 
 
+STAKE_LABELS: tuple[str, ...] = ("White", "Red", "Green", "Black", "Blue", "Purple", "Orange", "Gold")
+
+
+@torch.no_grad()
+def evaluate_all_stakes(
+    net,
+    device: torch.device,
+    *,
+    episodes_per_stake: int = 150,
+    threads: int = 16,
+    seed: int = 200_000,
+    amp: bool = True,
+    reorder_mask: bool = True,
+) -> dict[str, Any]:
+    """Evaluates greedy win rate across all 8 Balatro stakes in a single batched `BalatroVecEnv`."""
+    t0 = time.perf_counter()
+    combos = [(d, s) for s in range(1, 9) for d in DECKS]  # 120 (deck, stake) combos
+    base_ep, rem_ep = divmod(int(episodes_per_stake), len(DECKS))
+    combo_target: dict[tuple[str, int], int] = {
+        (d, s): base_ep + (1 if d_idx < rem_ep else 0)
+        for s in range(1, 9)
+        for d_idx, d in enumerate(DECKS)
+    }
+    total_target = sum(combo_target.values())
+    max_per_combo = max(combo_target.values(), default=1)
+    slots_per_combo = 2 if max_per_combo >= 2 else 1
+    n_envs = len(combos) * slots_per_combo
+    vec = BalatroVecEnv(
+        n_envs,
+        deck=DECKS[0],
+        stake=1,
+        max_steps=2000,
+        endless_ante=8,
+        threads=min(threads, n_envs),
+        seed_start=seed,
+        reorder_mask=reorder_mask,
+        obs_hide_face_down=True,
+        disable_softlocks=True,
+    )
+
+    # Fixed (deck, stake) per slot for the entire eval — never reassign mid-loop
+    env_combo: list[tuple[str, int]] = [combos[i % len(combos)] for i in range(n_envs)]
+    for i, (dk, st) in enumerate(env_combo):
+        vec.set_deck(i, dk, st)
+
+    o, info = vec.reset()
+    model = net.model
+    was_training = model.training
+    model.eval()
+    use_amp = bool(amp and device.type == "cuda")
+
+    stats: dict[int, dict[str, dict[str, float]]] = {
+        s: {d: {"games": 0.0, "wins": 0.0, "ante_sum": 0.0, "blinds_sum": 0.0} for d in DECKS}
+        for s in range(1, 9)
+    }
+    ep_blinds = np.zeros(n_envs, dtype=np.int32)
+    prev_round = np.zeros(n_envs, dtype=np.int32)
+    done_games = 0
+    step_i = 0
+    max_slot_games = max(1, (max_per_combo + slots_per_combo - 1) // slots_per_combo)
+    max_loop_steps = max_slot_games * 2000
+
+    try:
+        while done_games < total_target and step_i < max_loop_steps:
+            step_i += 1
+            obs_t = torch.cat(
+                [
+                    torch.from_numpy(vec.obs_buffer).to(device),
+                    torch.from_numpy(o["selection"]).to(device),
+                ],
+                dim=1,
+            )
+            a, _, _, pk, _, _ = model.act(
+                obs_t,
+                torch.from_numpy(info["action_mask"]).to(device),
+                torch.from_numpy(info["sel_spec"]).to(device).long(),
+                torch.from_numpy(info["hand_ctx"]).to(device),
+                info["hand_ctx"],
+                amp=use_amp,
+                pick_fn=net.pick_roll,
+                greedy=True,
+            )
+            apk = torch.cat([a[:, None], pk], dim=1).cpu().numpy()
+            a_np = apk[:, 0]
+            pk_np = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
+
+            o, _, term, trunc, info = vec.step(a_np, pk_np)
+            done = term | trunc
+            ep_blinds += np.maximum(0, info["round"] - prev_round)
+            prev_round = np.where(done, 0, info["round"])
+
+            for i in np.flatnonzero(done):
+                dk, st = env_combo[i]
+                ds = stats[st][dk]
+                if ds["games"] < combo_target[(dk, st)]:
+                    ds["games"] += 1.0
+                    ds["wins"] += 1.0 if bool(info["won"][i]) else 0.0
+                    ds["ante_sum"] += float(info["ante"][i])
+                    ds["blinds_sum"] += float(ep_blinds[i])
+                    done_games += 1
+                ep_blinds[i] = 0
+    finally:
+        vec.close()
+        if was_training:
+            model.train()
+
+    by_stake: dict[str, dict[str, Any]] = {}
+    total_wins = 0
+    total_games = 0
+    for s_idx, label in enumerate(STAKE_LABELS, 1):
+        per_deck: dict[str, dict[str, float]] = {}
+        sw = sg = 0
+        sa = sb = 0.0
+        for d, v in stats[s_idx].items():
+            g = max(1.0, v["games"])
+            sw += int(v["wins"])
+            sg += int(v["games"])
+            sa += v["ante_sum"]
+            sb += v["blinds_sum"]
+            per_deck[d] = {
+                "games": v["games"],
+                "wins": v["wins"],
+                "win_rate": v["wins"] / g if v["games"] > 0 else 0.0,
+                "mean_ante": v["ante_sum"] / g if v["games"] > 0 else 0.0,
+                "mean_blinds": v["blinds_sum"] / g if v["games"] > 0 else 0.0,
+            }
+        total_wins += sw
+        total_games += sg
+        wr, slo, shi = wilson_ci(sw, sg)
+        by_stake[label] = {
+            "stake": s_idx,
+            "games": sg,
+            "wins": sw,
+            "win_rate": wr,
+            "ci": (slo, shi),
+            "mean_ante": sa / max(1, sg),
+            "mean_blinds": sb / max(1, sg),
+            "per_deck": per_deck,
+        }
+    overall_wr, lo, hi = wilson_ci(total_wins, total_games)
+    return {
+        "overall_win": overall_wr,
+        "overall_ci": (lo, hi),
+        "total_games": total_games,
+        "by_stake": by_stake,
+        "elapsed_sec": time.perf_counter() - t0,
+    }
+
+
+def _win_rate_color(wr: float) -> tuple[float, float, float]:
+    """Maps win rate in [0, 1] to a dark-UI-friendly red -> orange -> olive -> emerald RGB tuple."""
+    t = max(0.0, min(1.0, float(wr)))
+    stops = [
+        (0.00, (0.76, 0.27, 0.16)),  # muted red
+        (0.25, (0.80, 0.44, 0.16)),  # orange
+        (0.45, (0.58, 0.56, 0.21)),  # olive/amber
+        (0.70, (0.20, 0.62, 0.42)),  # green
+        (1.00, (0.10, 0.72, 0.55)),  # bright emerald
+    ]
+    for (t0, c0), (t1, c1) in zip(stops[:-1], stops[1:]):
+        if t <= t1:
+            u = (t - t0) / max(1e-9, t1 - t0)
+            return tuple(c0[k] + u * (c1[k] - c0[k]) for k in range(3))
+    return stops[-1][1]
+
+
+def render_all_stakes_image(
+    ares: dict[str, Any],
+    out_path: str | Path,
+    *,
+    title: str | None = None,
+) -> Path:
+    """Renders a dark-themed deck x stake win-rate heatmap table to PNG."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import FancyBboxPatch
+
+    by_stake = ares["by_stake"]
+    gold_decks = by_stake["Gold"]["per_deck"]
+    sorted_decks = sorted(
+        DECKS,
+        key=lambda d: (gold_decks[d]["win_rate"], gold_decks[d]["mean_ante"]),
+        reverse=True,
+    )
+
+    n_rows = len(sorted_decks)
+    n_stakes = len(STAKE_LABELS)
+    fig_w = 14.5
+    fig_h = 0.65 * n_rows + 1.8
+    bg_color = "#161922"
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=180)
+    fig.patch.set_facecolor(bg_color)
+    ax.set_facecolor(bg_color)
+    ax.set_xlim(0, 12.0)
+    ax.set_ylim(0, n_rows + 1.8)
+    ax.axis("off")
+
+    lo, hi = ares["overall_ci"]
+    hdr = title or (
+        f"All-Stakes Greedy Evaluation  |  Overall: {ares['overall_win']:.1%} "
+        f"[{lo:.1%}..{hi:.1%}]  (n={ares['total_games']})"
+    )
+    ax.text(
+        0.2, n_rows + 1.35, hdr,
+        color="#e2e8f0", fontsize=12, fontweight="bold", va="center", ha="left",
+    )
+
+    col_x = [2.2 + i * 1.05 for i in range(n_stakes)]
+    ante_x = 2.2 + n_stakes * 1.05 + 0.15
+    ax.text(0.2, n_rows + 0.65, "Deck", color="#94a3b8", fontsize=10, fontweight="bold", va="center", ha="left")
+    for i, label in enumerate(STAKE_LABELS):
+        ax.text(
+            col_x[i] + 0.45, n_rows + 0.65, f"{label} ({i + 1})",
+            color="#94a3b8", fontsize=9.5, fontweight="bold", va="center", ha="center",
+        )
+    ax.text(ante_x + 0.45, n_rows + 0.65, "Gold Ante", color="#94a3b8", fontsize=9.5, fontweight="bold", va="center", ha="center")
+
+    for r_idx, deck in enumerate(sorted_decks):
+        y = n_rows - 1 - r_idx
+        pretty_deck = deck.removeprefix("b_").replace("_", " ").title()
+        ax.text(0.2, y + 0.42, f"{pretty_deck} Deck", color="#e2e8f0", fontsize=10, va="center", ha="left")
+        for s_idx, label in enumerate(STAKE_LABELS):
+            wr = by_stake[label]["per_deck"][deck]["win_rate"]
+            box = FancyBboxPatch(
+                (col_x[s_idx], y + 0.08),
+                0.90, 0.68,
+                boxstyle="round,pad=0.02,rounding_size=0.08",
+                facecolor=_win_rate_color(wr),
+                edgecolor="none",
+            )
+            ax.add_patch(box)
+            ax.text(
+                col_x[s_idx] + 0.45, y + 0.42, f"{wr:.0%}",
+                color="#f8fafc", fontsize=10, fontweight="bold", va="center", ha="center",
+            )
+        gold_ante = gold_decks[deck]["mean_ante"]
+        ax.text(
+            ante_x + 0.45, y + 0.42, f"{gold_ante:.2f}",
+            color="#f59e0b", fontsize=10, fontweight="bold", va="center", ha="center",
+        )
+
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_p, bbox_inches="tight", pad_inches=0.25, facecolor=bg_color)
+    plt.close(fig)
+    return out_p
+
+
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(description="Evaluate a checkpoint on Gold Stake across all 15 decks.")
+    p = argparse.ArgumentParser(description="Evaluate a checkpoint on Gold Stake (or all 8 stakes) across all 15 decks.")
     p.add_argument("--weights", required=True, help="Path to checkpoint `.pt` or run directory.")
-    p.add_argument("--episodes", type=int, default=300, help="Episodes per mode (greedy & sampled).")
+    p.add_argument("--episodes", type=int, default=300, help="Episodes per mode (or per stake with --all-stakes).")
     p.add_argument("--stake", type=int, default=8, help="Balatro stake 1..8 (8 = Gold).")
+    p.add_argument("--all-stakes", action="store_true", help="Evaluate greedy performance across all 8 stakes (White..Gold).")
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--seed", type=int, default=200_000)
     p.add_argument("--greedy-only", action="store_true")
@@ -258,11 +505,42 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--search-endgame", action="store_true")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--out-json", default="", help="Optional JSON output path for deck metrics.")
+    p.add_argument("--out-image", default="", help="Optional PNG output path for --all-stakes heatmap table.")
     args = p.parse_args(argv)
 
     dev = torch.device(args.device)
     groups, _ = obs_layout()
     net = build_policy(groups, dev, weights=args.weights, len_buckets=4)
+    if args.all_stakes:
+        ares = evaluate_all_stakes(
+            net,
+            dev,
+            episodes_per_stake=args.episodes,
+            threads=args.threads,
+            seed=args.seed,
+            amp=(dev.type == "cuda"),
+            reorder_mask=args.reorder_mask,
+        )
+        lo, hi = ares["overall_ci"]
+        print(
+            f"All-Stakes Greedy (n={ares['total_games']}, {args.episodes}/stake): "
+            f"overall={ares['overall_win']:.2%} [95% CI {lo:.2%}..{hi:.2%}] ({ares['elapsed_sec']:.1f}s)"
+        )
+        for label in STAKE_LABELS:
+            st = ares["by_stake"][label]
+            slo, shi = st["ci"]
+            print(
+                f"  {label:<7s} (S{st['stake']}): win={st['win_rate']:6.2%} "
+                f"[{slo:5.1%}..{shi:5.1%}]  ante={st['mean_ante']:4.2f}  blinds={st['mean_blinds']:5.2f}"
+            )
+        if args.out_json:
+            out_p = Path(args.out_json)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(ares, indent=2), encoding="utf-8")
+        img_path = args.out_image or str(Path(args.weights).parent / "all_stakes_eval.png")
+        saved_img = render_all_stakes_image(ares, img_path)
+        print(f"Saved all-stakes heatmap: {saved_img}")
+        return
     res = evaluate_policy(
         net,
         dev,
