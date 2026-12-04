@@ -989,6 +989,70 @@ impl PyBalatroVecEnv {
 		Ok(())
 	}
 
+	/// Selectively overwrites arbitrary `slot_indices` from single-env snapshots,
+	/// resampling hidden state in parallel on Rayon without disturbing other active slots.
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "PyO3 method takes slot indices, snapshots, seeds, and all 5 preallocated arrays"
+	)]
+	fn load_slots<'py>(
+		&mut self, py: Python<'py>, slot_indices: Vec<usize>,
+		srcs: Vec<PyRef<'py, PyBalatroEnv>>, resample_seeds: Vec<Option<u64>>,
+		obs: &Bound<'py, PyArrayDyn<f32>>, sel: &Bound<'py, PyArrayDyn<f32>>,
+		masks: &Bound<'py, PyArrayDyn<u8>>, specs: &Bound<'py, PyArrayDyn<i32>>,
+		hctx: &Bound<'py, PyArrayDyn<i32>>,
+	) -> PyResult<()> {
+		let k = srcs.len();
+		if slot_indices.len() != k {
+			return Err(PyValueError::new_err(format!(
+				"slot_indices length {} != envs length {k}",
+				slot_indices.len()
+			)));
+		}
+		if resample_seeds.len() != k {
+			return Err(PyValueError::new_err(format!(
+				"resample_seeds length {} != envs length {k}",
+				resample_seeds.len()
+			)));
+		}
+		let n = self.envs.len();
+		let mut slot_map: Vec<Option<usize>> = vec![None; n];
+		for (si, &slot) in slot_indices.iter().enumerate() {
+			if slot >= n {
+				return Err(PyValueError::new_err(format!(
+					"slot index {slot} out of range 0..{n}"
+				)));
+			}
+			if slot_map[slot].is_some() {
+				return Err(PyValueError::new_err(format!(
+					"duplicate slot index {slot} in load_slots"
+				)));
+			}
+			slot_map[slot] = Some(si);
+		}
+		if k == 0 {
+			return Ok(());
+		}
+		let snap_refs: Vec<BalEnv> = srcs.iter().map(|s| s.env.clone()).collect();
+		let mut out = Outputs::borrow(py, &[n], obs, sel, masks, specs, hctx)?;
+		let rows = out.buffers()?.rows();
+		let (pool, envs) = (&self.pool, &mut self.envs);
+		py.detach(|| {
+			pool.install(|| {
+				envs.par_iter_mut()
+					.zip(rows)
+					.enumerate()
+					.for_each(|(i, (env, row))| {
+						if let Some(si) = slot_map[i] {
+							env.set_from_clone(&snap_refs[si], resample_seeds[si]);
+							row.write(env);
+						}
+					});
+			});
+		});
+		Ok(())
+	}
+
 	/// Returns `(state_name, ante, round, chips, blind_chips, run_won, is_terminal)` for every slot.
 	fn game_statuses(&self) -> Vec<(&'static str, i32, i32, f64, f64, bool, bool)> {
 		self.envs.iter().map(BalEnv::status_tuple).collect()

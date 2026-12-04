@@ -21,7 +21,7 @@ from training.sim.env import BalatroEnv, BalatroVecEnv, DECKS, obs_layout
 
 def test_obs_layout_and_macro_features() -> None:
     groups, obs_size = obs_layout()
-    assert obs_size == 8512, f"Expected OBS_SIZE=8512, got {obs_size}"
+    assert obs_size >= 8512, f"Expected OBS_SIZE>=8512, got {obs_size}"
     gmap = {name: (off, r, c) for name, off, r, c in groups}
     assert gmap["round_ctx"][0] + gmap["round_ctx"][2] == 8282, "Original 18 group offsets shifted!"
     assert gmap["deck_stats"] == (8282, 2, 103)
@@ -107,13 +107,13 @@ def test_hl_gauss_and_aux_heads() -> None:
 
 
 def test_zero_disruption_checkpoint_migration() -> None:
-    """Loading an 8282-dim scalar checkpoint into an 8512-dim hl_gauss+aux Policy must preserve
+    """Loading an 8282-dim scalar checkpoint into a Phase 1/2 hl_gauss+aux Policy must preserve
     step-0 policy action logits bit-for-bit (< 1e-5)."""
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     groups_new, obs_size_new = obs_layout()
-    groups_old = [g for g in groups_new if g[0] not in ("deck_stats", "macro_ctx")]
+    groups_old = [g for g in groups_new if g[0] not in ("deck_stats", "macro_ctx", "play_preview", "tactical_ctx")]
     obs_size_old = sum(r * c for _, _, r, c in groups_old)
-    assert obs_size_old == 8282 and obs_size_new == 8512
+    assert obs_size_old == 8282 and obs_size_new >= 8512
 
     ckpt = "training/weights/rl_rl_run1/best.pt"
     net_old = build_policy(groups_old, dev, weights=ckpt, critic_type="scalar", aux_heads=False)

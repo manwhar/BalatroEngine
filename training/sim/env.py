@@ -10,7 +10,7 @@ from __future__ import annotations
 import inspect
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import antezero_sim
 import numpy as np
@@ -550,6 +550,28 @@ class BalatroVecEnv:
         cores = [e._core for e in envs]
         seeds = [int(s) if s is not None else None for s in resample_seeds]
         self._core.load_from_envs(
+            cores,
+            seeds,
+            self._obs,
+            self._sel,
+            self._masks,
+            self._specs,
+            self._hctx,
+        )
+        return self._obs_dict(), self._infos_now({})
+
+    def load_slots(
+        self,
+        slot_indices: list[int] | Sequence[int],
+        envs: list[BalatroEnv],
+        resample_seeds: list[int | None],
+    ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+        """Selectively loads arbitrary `slot_indices` from `BalatroEnv` snapshots without disturbing other active slots."""
+        idx_list = [int(i) for i in slot_indices]
+        cores = [e._core for e in envs]
+        seeds = [int(s) if s is not None else None for s in resample_seeds]
+        self._core.load_slots(
+            idx_list,
             cores,
             seeds,
             self._obs,

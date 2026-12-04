@@ -44,7 +44,7 @@ def discover_best_checkpoint(weights_root: Path = WEIGHTS_ROOT) -> Path:
     if not weights_root.exists():
         raise FileNotFoundError(f"Weights directory not found: {weights_root}")
 
-    for prefix in ("rl_", "critic_", "cw_", "bc_"):
+    for prefix in ("exit_", "rl_", "critic_", "cw_", "bc_"):
         cands = [
             p
             for p in weights_root.glob(f"{prefix}*/best.pt")
@@ -313,6 +313,8 @@ def run_live_loop(args: argparse.Namespace) -> None:
             final=args.search_final,
             samples=args.search_samples,
             endgame=args.search_endgame,
+            shop_search=getattr(args, "search_shop", False),
+            shop_horizon_blinds=getattr(args, "search_shop_horizon", 4),
             reorder_mask=reorder_mask,
             amp=not args.no_bf16,
         )
@@ -523,6 +525,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--reorder-mask", action="store_true", help="Mask provably neutral joker reorders.")
     p.add_argument("--search", action="store_true", help="Enable risk-gated determinized RoundSearch lookahead.")
     p.add_argument("--search-endgame", action="store_true", help="Also run lookahead in Ante 8 shops/packs.")
+    p.add_argument("--search-shop", action="store_true", help="Enable Phase 4 value-bootstrapped Gumbel shop search.")
+    p.add_argument("--search-shop-horizon", type=int, default=4)
     p.add_argument("--search-gate", type=int, default=16)
     p.add_argument("--search-final", type=int, default=32)
     p.add_argument("--search-samples", type=int, default=12)

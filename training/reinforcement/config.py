@@ -164,9 +164,16 @@ class RLConfig:
     stake_weights: tuple[float, ...] = DEFAULT_STAKE_WEIGHTS
     emphasize_hard_decks: bool = True
     reward_mode: str = "blinds"
+    reward_blind: float = 1.0
+    reward_blind_end: float = -1.0   # < 0 disables annealing; >= 0 linearly anneals reward_blind -> reward_blind_end
+    reward_blind_anneal_updates: int = 0
+    reward_win: float = 10.0
     win_log: bool = True
+    reward_lose: float = 0.0
+    reward_lose_partial: bool = True
     reward_skip_deferred: bool = True
     money_per_reward: float = 15.0
+    pwin_mode: bool = False          # Phase 3 convenience preset (P(win) objective + transition guardrails)
     reorder_mask: bool = True
     disable_softlocks: bool = True
     obs_hide_face_down: bool = True
@@ -206,6 +213,12 @@ class RLConfig:
     aux_heads: bool = False
     aux_coef: float = 0.25
     critic_warmup_updates: int = 0   # Optional critic+aux-only calibration updates on migration
+
+    # Phase 3: Frozen Phase-2 anchor KL guardrail during shaped -> P(win) reward transition
+    anchor_weights: str | None = None
+    anchor_kl_coef: float = 0.0
+    anchor_kl_end: float = 0.0
+    anchor_kl_anneal_updates: int = 0
 
     # Gradient-share controller (`origin/grad-share-ctl`)
     share_ctl: bool = False
@@ -256,3 +269,120 @@ class RLConfig:
             return float(self.start_frac)
         t = min(1.0, max(0.0, float(update) / float(self.start_frac_anneal_updates)))
         return float(self.start_frac + t * (self.start_frac_end - self.start_frac))
+
+    def reward_blind_at(self, update: int) -> float:
+        """Linearly anneals `reward_blind` toward `reward_blind_end` during Phase 3 transition."""
+        if self.reward_blind_anneal_updates <= 0 or self.reward_blind_end < 0.0:
+            return float(self.reward_blind)
+        t = min(1.0, max(0.0, float(update) / float(self.reward_blind_anneal_updates)))
+        return float(self.reward_blind + t * (self.reward_blind_end - self.reward_blind))
+
+    def anchor_kl_at(self, update: int) -> float:
+        """Linearly anneals `anchor_kl_coef` toward `anchor_kl_end` over `anchor_kl_anneal_updates`."""
+        if self.anchor_kl_coef <= 0.0:
+            return 0.0
+        if self.anchor_kl_anneal_updates <= 0:
+            return float(self.anchor_kl_coef)
+        t = min(1.0, max(0.0, float(update) / float(self.anchor_kl_anneal_updates)))
+        return max(0.0, float(self.anchor_kl_coef + t * (self.anchor_kl_end - self.anchor_kl_coef)))
+
+    def uses_dynamic_reward_shaping(self) -> bool:
+        """True when Python scales Rust blind rewards dynamically mid-run (`reward_blind -> reward_blind_end`)."""
+        return bool(
+            self.reward_mode == "blinds"
+            and self.reward_blind_anneal_updates > 0
+            and self.reward_blind_end >= 0.0
+            and not self.win_log
+            and not self.reward_lose_partial
+        )
+
+
+@dataclass
+class ExItConfig:
+    """Configuration for Phase 4 Batched Shop + Round Search-Guided Expert Iteration (`ex_it.py`)."""
+
+    name: str = "phase4_exit"
+    weights: str = ""
+    run_root: str = ""               # Optional override base dir (defaults to training/{weights,metrics})
+    resume: bool = False
+    preset: str = "run95"
+    seed: int = 0
+
+    # Curriculum / deck sampling for self-play search games
+    stake: int = 8
+    stake_only: int = 8
+    stake_weights: tuple[float, ...] = DEFAULT_STAKE_WEIGHTS
+    emphasize_hard_decks: bool = True
+
+    # Outer loop cycles
+    cycles: int = 10
+    games_per_cycle: int = 2000
+    concurrent_games: int = 128
+    max_search_workers: int = 1024
+    max_steps_per_game: int = 1200
+
+    # Cross-game Gumbel Top-K Sequential Halving & Value-Bootstrapped Shop Search
+    search_rounds: bool = True
+    search_shops: bool = True
+    gumbel_m: int = 16
+    round_sim_budget: int = 48
+    shop_sim_budget: int = 64
+    shop_horizon_blinds: int = 4
+    round_samples: int = 4
+    min_worlds: int = 2
+    max_final_worlds: int = 16
+    round_max_steps: int = 60
+    shop_max_steps: int = 200
+    c_visit: float = 50.0
+    c_scale: float = 1.0
+    risk_gate_during_selfplay: bool = False
+    value_source: str = "auto"
+
+    # Replay dataset & prioritized distillation
+    replay_capacity: int = 500_000
+    replay_alpha: float = 0.6
+    replay_beta: float = 0.4
+    replay_save: bool = True
+    min_replay_to_train: int = 4096
+
+    distill_steps_per_cycle: int = 400
+    batch_size: int = 2048
+    microbatch_size: int = 512
+    optimizer: str = "muon"
+    lr: float = 5e-5
+    lr_floor: float = 1e-5
+    muon_wd: float = 0.05
+    weight_decay: float = 0.0
+    embed_adam: bool = True
+    max_grad_norm: float = 0.5
+
+    pick_weight: float = 1.0
+    value_weight: float = 0.5
+    aux_coef: float = 0.25
+    ent_reg: float = 0.002
+
+    # Interleaved short on-policy P(win) PPO fine-tuning between distillation cycles
+    ppo_updates_per_cycle: int = 25
+    ppo_num_envs: int = 512
+    ppo_num_steps: int = 64
+    ppo_minibatch_size: int = 4096
+    ppo_microbatch_size: int = 4096
+    ppo_lr: float = 2.5e-5
+    ppo_gae_lambda: float = 0.98
+    ppo_anchor_kl: float = 0.02
+    share_ctl: bool = True
+
+    critic_type: str = "hl_gauss"
+    aux_heads: bool = True
+    env_threads: int = 16
+    reorder_mask: bool = True
+    disable_softlocks: bool = True
+    obs_hide_face_down: bool = True
+    bf16: bool = True
+    len_buckets: int = 4
+    device: str = "cuda"
+
+    # Evaluation & checkpointing
+    eval_every_cycles: int = 1
+    eval_episodes: int = 300
+    eval_seed: int = 200_000

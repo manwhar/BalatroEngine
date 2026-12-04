@@ -1,0 +1,230 @@
+"""Prioritized search-trace replay dataset for Expert Iteration (`ex_it.py`).
+
+Uses `torch.bfloat16` for 8,684-float observations so memory stays 2x smaller
+than float32 while preserving full float32 dynamic range (`~3.4e38`) without the
+`65,504` float16 overflow that corrupts high-ante Balatro chip counts.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+
+class SearchReplayDataset:
+    """Fixed-capacity CPU ring buffer with prioritized sampling and importance weights."""
+
+    def __init__(
+        self,
+        capacity: int,
+        obs_dim: int,
+        n_actions: int,
+        *,
+        alpha: float = 0.6,
+        beta: float = 0.4,
+    ) -> None:
+        self.capacity = max(1, int(capacity))
+        self.obs_dim = int(obs_dim)
+        self.n_actions = int(n_actions)
+        self.alpha = float(alpha)
+        self.beta = float(beta)
+
+        self.obs = torch.zeros((self.capacity, self.obs_dim), dtype=torch.bfloat16)
+        self.mask = torch.zeros((self.capacity, self.n_actions), dtype=torch.bool)
+        self.pi_search = torch.zeros((self.capacity, self.n_actions), dtype=torch.float32)
+        self.action = torch.zeros(self.capacity, dtype=torch.int32)
+        self.sel_spec = torch.zeros((self.capacity, 4), dtype=torch.int32)
+        self.picks = torch.full((self.capacity, 5), -1, dtype=torch.int8)
+        self.pick_masks = torch.zeros((self.capacity, 5), dtype=torch.int32)
+        self.z_win = torch.zeros(self.capacity, dtype=torch.float32)
+        self.z_ante = torch.zeros(self.capacity, dtype=torch.float32)
+        self.z_dlr = torch.zeros(self.capacity, dtype=torch.float32)
+        self.dlr_mask = torch.zeros(self.capacity, dtype=torch.float32)
+        self.q_search = torch.zeros(self.capacity, dtype=torch.float32)
+        self.v_prior = torch.zeros(self.capacity, dtype=torch.float32)
+        self.overrode = torch.zeros(self.capacity, dtype=torch.bool)
+
+        self.priorities = np.zeros(self.capacity, dtype=np.float64)
+        self.ptr = 0
+        self.size = 0
+        self.total_added = 0
+
+    def __len__(self) -> int:
+        return self.size
+
+    @staticmethod
+    def compute_priorities(
+        q_search: np.ndarray,
+        v_prior: np.ndarray,
+        kl_search_prior: np.ndarray,
+        overrode: np.ndarray,
+    ) -> np.ndarray:
+        """Prioritizes turning points: high search-vs-prior surprise, policy shift, and overrides."""
+        surprise = np.abs(np.asarray(q_search, dtype=np.float64) - np.asarray(v_prior, dtype=np.float64))
+        kl = np.clip(np.asarray(kl_search_prior, dtype=np.float64), 0.0, 10.0)
+        ov = np.where(np.asarray(overrode, dtype=bool), 0.75, 0.0)
+        return np.maximum(0.05, surprise + 0.25 * kl + ov + 0.1)
+
+    def add_batch(
+        self,
+        *,
+        obs: torch.Tensor | np.ndarray,
+        mask: torch.Tensor | np.ndarray,
+        pi_search: torch.Tensor | np.ndarray,
+        action: torch.Tensor | np.ndarray,
+        sel_spec: torch.Tensor | np.ndarray,
+        picks: torch.Tensor | np.ndarray,
+        pick_masks: torch.Tensor | np.ndarray,
+        z_win: torch.Tensor | np.ndarray,
+        z_ante: torch.Tensor | np.ndarray,
+        z_dlr: torch.Tensor | np.ndarray,
+        dlr_mask: torch.Tensor | np.ndarray,
+        q_search: torch.Tensor | np.ndarray,
+        v_prior: torch.Tensor | np.ndarray,
+        overrode: torch.Tensor | np.ndarray,
+        priorities: np.ndarray | None = None,
+    ) -> int:
+        """Inserts a batch of completed search-guided transitions into the ring buffer."""
+        obs_t = torch.as_tensor(obs, dtype=torch.bfloat16).cpu()
+        n = int(obs_t.shape[0])
+        if n == 0:
+            return 0
+        if priorities is None:
+            kl_dummy = np.zeros(n, dtype=np.float64)
+            prio = self.compute_priorities(
+                np.asarray(q_search, dtype=np.float64),
+                np.asarray(v_prior, dtype=np.float64),
+                kl_dummy,
+                np.asarray(overrode, dtype=bool),
+            )
+        else:
+            prio = np.maximum(1e-3, np.asarray(priorities, dtype=np.float64))
+
+        idx = (np.arange(n, dtype=np.int64) + self.ptr) % self.capacity
+        idx_t = torch.from_numpy(idx)
+
+        self.obs[idx_t] = obs_t
+        self.mask[idx_t] = torch.as_tensor(mask, dtype=torch.bool).cpu()
+        self.pi_search[idx_t] = torch.as_tensor(pi_search, dtype=torch.float32).cpu()
+        self.action[idx_t] = torch.as_tensor(action, dtype=torch.int32).cpu()
+        self.sel_spec[idx_t] = torch.as_tensor(sel_spec, dtype=torch.int32).cpu()
+        self.picks[idx_t] = torch.as_tensor(picks, dtype=torch.int8).cpu()
+        self.pick_masks[idx_t] = torch.as_tensor(pick_masks, dtype=torch.int32).cpu()
+        self.z_win[idx_t] = torch.as_tensor(z_win, dtype=torch.float32).cpu()
+        self.z_ante[idx_t] = torch.as_tensor(z_ante, dtype=torch.float32).cpu()
+        self.z_dlr[idx_t] = torch.as_tensor(z_dlr, dtype=torch.float32).cpu()
+        self.dlr_mask[idx_t] = torch.as_tensor(dlr_mask, dtype=torch.float32).cpu()
+        self.q_search[idx_t] = torch.as_tensor(q_search, dtype=torch.float32).cpu()
+        self.v_prior[idx_t] = torch.as_tensor(v_prior, dtype=torch.float32).cpu()
+        self.overrode[idx_t] = torch.as_tensor(overrode, dtype=torch.bool).cpu()
+        self.priorities[idx] = prio
+
+        self.ptr = int((self.ptr + n) % self.capacity)
+        self.size = min(self.capacity, self.size + n)
+        self.total_added += n
+        return n
+
+    def sample(
+        self,
+        batch_size: int,
+        rng: np.random.Generator,
+        device: torch.device,
+    ) -> dict[str, torch.Tensor]:
+        """Samples a prioritized minibatch with normalized importance-sampling weights."""
+        if self.size == 0:
+            raise RuntimeError("Cannot sample from empty SearchReplayDataset")
+        n = min(self.size, int(batch_size)) if self.size < batch_size else int(batch_size)
+        if self.alpha <= 0.0:
+            idx = rng.integers(0, self.size, size=n, dtype=np.int64)
+            is_w = np.ones(n, dtype=np.float32)
+        else:
+            p = np.power(self.priorities[: self.size], self.alpha)
+            p_sum = float(p.sum())
+            probs = (p / p_sum) if p_sum > 0.0 else np.full(self.size, 1.0 / self.size)
+            idx = rng.choice(self.size, size=n, replace=(self.size < batch_size), p=probs)
+            if self.beta > 0.0:
+                is_w = np.power(np.maximum(1e-12, self.size * probs[idx]), -self.beta)
+                is_w = (is_w / max(1e-8, float(is_w.max()))).astype(np.float32)
+            else:
+                is_w = np.ones(n, dtype=np.float32)
+
+        idx_t = torch.from_numpy(idx)
+        return {
+            "obs": self.obs[idx_t].to(device=device, dtype=torch.float32, non_blocking=True),
+            "mask": self.mask[idx_t].to(device=device, non_blocking=True),
+            "pi_search": self.pi_search[idx_t].to(device=device, non_blocking=True),
+            "action": self.action[idx_t].to(device=device, dtype=torch.long, non_blocking=True),
+            "sel_spec": self.sel_spec[idx_t].to(device=device, dtype=torch.long, non_blocking=True),
+            "picks": self.picks[idx_t].to(device=device, dtype=torch.long, non_blocking=True),
+            "pick_masks": self.pick_masks[idx_t].to(device=device, dtype=torch.int32, non_blocking=True),
+            "z_win": self.z_win[idx_t].to(device=device, non_blocking=True),
+            "z_ante": self.z_ante[idx_t].to(device=device, non_blocking=True),
+            "z_dlr": self.z_dlr[idx_t].to(device=device, non_blocking=True),
+            "dlr_mask": self.dlr_mask[idx_t].to(device=device, non_blocking=True),
+            "weights": torch.from_numpy(is_w).to(device=device, non_blocking=True),
+        }
+
+    def save(self, path: str | Path) -> Path:
+        """Atomically writes active buffer contents to disk for resumable ExIt runs."""
+        dst = Path(path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        n = self.size
+        payload: dict[str, Any] = {
+            "obs": self.obs[:n],
+            "mask": self.mask[:n],
+            "pi_search": self.pi_search[:n],
+            "action": self.action[:n],
+            "sel_spec": self.sel_spec[:n],
+            "picks": self.picks[:n],
+            "pick_masks": self.pick_masks[:n],
+            "z_win": self.z_win[:n],
+            "z_ante": self.z_ante[:n],
+            "z_dlr": self.z_dlr[:n],
+            "dlr_mask": self.dlr_mask[:n],
+            "q_search": self.q_search[:n],
+            "v_prior": self.v_prior[:n],
+            "overrode": self.overrode[:n],
+            "priorities": self.priorities[:n],
+            "size": n,
+            "ptr": self.ptr,
+            "total_added": self.total_added,
+        }
+        tmp = dst.with_name(dst.name + ".tmp")
+        torch.save(payload, tmp)
+        os.replace(tmp, dst)
+        return dst
+
+    def load(self, path: str | Path) -> int:
+        """Loads saved replay transitions up to `self.capacity` and returns loaded count."""
+        p = Path(path)
+        if not p.exists():
+            return 0
+        data = torch.load(p, map_location="cpu", weights_only=False)
+        n_saved = int(data["size"])
+        n = min(self.capacity, n_saved)
+        if n <= 0:
+            return 0
+        src = slice(n_saved - n, n_saved)
+        self.obs[:n] = data["obs"][src]
+        self.mask[:n] = data["mask"][src]
+        self.pi_search[:n] = data["pi_search"][src]
+        self.action[:n] = data["action"][src]
+        self.sel_spec[:n] = data["sel_spec"][src]
+        self.picks[:n] = data["picks"][src]
+        self.pick_masks[:n] = data["pick_masks"][src]
+        self.z_win[:n] = data["z_win"][src]
+        self.z_ante[:n] = data["z_ante"][src]
+        self.z_dlr[:n] = data["z_dlr"][src]
+        self.dlr_mask[:n] = data["dlr_mask"][src]
+        self.q_search[:n] = data["q_search"][src]
+        self.v_prior[:n] = data["v_prior"][src]
+        self.overrode[:n] = data["overrode"][src]
+        self.priorities[:n] = np.asarray(data["priorities"][src], dtype=np.float64)
+        self.size = n
+        self.ptr = n % self.capacity
+        self.total_added = int(data.get("total_added", n))
+        return n

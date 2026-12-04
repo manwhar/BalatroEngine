@@ -265,6 +265,7 @@ def evaluate_all_stakes(
     seed: int = 200_000,
     amp: bool = True,
     reorder_mask: bool = True,
+    progress: bool = True,
 ) -> dict[str, Any]:
     """Evaluates greedy win rate across all 8 Balatro stakes in a single batched `BalatroVecEnv`."""
     t0 = time.perf_counter()
@@ -310,9 +311,18 @@ def evaluate_all_stakes(
     ep_blinds = np.zeros(n_envs, dtype=np.int32)
     prev_round = np.zeros(n_envs, dtype=np.int32)
     done_games = 0
+    done_wins = 0
     step_i = 0
     max_slot_games = max(1, (max_per_combo + slots_per_combo - 1) // slots_per_combo)
     max_loop_steps = max_slot_games * 2000
+
+    pbar = None
+    if progress:
+        try:
+            from tqdm import tqdm
+            pbar = tqdm(total=total_target, desc="All-Stakes Eval", unit="game", dynamic_ncols=True)
+        except ImportError:
+            pbar = None
 
     try:
         while done_games < total_target and step_i < max_loop_steps:
@@ -343,17 +353,26 @@ def evaluate_all_stakes(
             ep_blinds += np.maximum(0, info["round"] - prev_round)
             prev_round = np.where(done, 0, info["round"])
 
+            newly_done = 0
             for i in np.flatnonzero(done):
                 dk, st = env_combo[i]
                 ds = stats[st][dk]
                 if ds["games"] < combo_target[(dk, st)]:
+                    won_i = bool(info["won"][i])
                     ds["games"] += 1.0
-                    ds["wins"] += 1.0 if bool(info["won"][i]) else 0.0
+                    ds["wins"] += 1.0 if won_i else 0.0
                     ds["ante_sum"] += float(info["ante"][i])
                     ds["blinds_sum"] += float(ep_blinds[i])
                     done_games += 1
+                    done_wins += 1 if won_i else 0
+                    newly_done += 1
                 ep_blinds[i] = 0
+            if pbar is not None and newly_done > 0:
+                pbar.update(newly_done)
+                pbar.set_postfix(win=f"{done_wins / max(1, done_games):.1%}", refresh=False)
     finally:
+        if pbar is not None:
+            pbar.close()
         vec.close()
         if was_training:
             model.train()
@@ -423,14 +442,16 @@ def render_all_stakes_image(
     out_path: str | Path,
     *,
     title: str | None = None,
+    baseline: dict[str, Any] | None = None,
 ) -> Path:
-    """Renders a dark-themed deck x stake win-rate heatmap table to PNG."""
+    """Renders a dark-themed deck x stake win-rate heatmap table to PNG, with optional baseline deltas."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.patches import FancyBboxPatch
 
     by_stake = ares["by_stake"]
+    base_by_stake = baseline["by_stake"] if baseline is not None else None
     gold_decks = by_stake["Gold"]["per_deck"]
     sorted_decks = sorted(
         DECKS,
@@ -440,19 +461,24 @@ def render_all_stakes_image(
 
     n_rows = len(sorted_decks)
     n_stakes = len(STAKE_LABELS)
-    fig_w = 14.5
-    fig_h = 0.65 * n_rows + 1.8
+    fig_w = 15.0 if baseline is not None else 14.5
+    fig_h = 0.70 * n_rows + 1.8 if baseline is not None else 0.65 * n_rows + 1.8
     bg_color = "#161922"
     fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=180)
     fig.patch.set_facecolor(bg_color)
     ax.set_facecolor(bg_color)
-    ax.set_xlim(0, 12.0)
+    ax.set_xlim(0, 12.2 if baseline is not None else 12.0)
     ax.set_ylim(0, n_rows + 1.8)
     ax.axis("off")
 
     lo, hi = ares["overall_ci"]
+    delta_hdr = ""
+    if baseline is not None:
+        d_all = (ares["overall_win"] - baseline["overall_win"]) * 100.0
+        sign = "+" if d_all >= 0 else ""
+        delta_hdr = f" ({sign}{d_all:.1f}%)"
     hdr = title or (
-        f"All-Stakes Greedy Evaluation  |  Overall: {ares['overall_win']:.1%} "
+        f"All-Stakes Greedy Evaluation  |  Overall: {ares['overall_win']:.1%}{delta_hdr} "
         f"[{lo:.1%}..{hi:.1%}]  (n={ares['total_games']})"
     )
     ax.text(
@@ -468,7 +494,7 @@ def render_all_stakes_image(
             col_x[i] + 0.45, n_rows + 0.65, f"{label} ({i + 1})",
             color="#94a3b8", fontsize=9.5, fontweight="bold", va="center", ha="center",
         )
-    ax.text(ante_x + 0.45, n_rows + 0.65, "Gold Ante", color="#94a3b8", fontsize=9.5, fontweight="bold", va="center", ha="center")
+    ax.text(ante_x + 0.55, n_rows + 0.65, "Gold Ante", color="#94a3b8", fontsize=9.5, fontweight="bold", va="center", ha="center")
 
     for r_idx, deck in enumerate(sorted_decks):
         y = n_rows - 1 - r_idx
@@ -484,21 +510,91 @@ def render_all_stakes_image(
                 edgecolor="none",
             )
             ax.add_patch(box)
-            ax.text(
-                col_x[s_idx] + 0.45, y + 0.42, f"{wr:.0%}",
-                color="#f8fafc", fontsize=10, fontweight="bold", va="center", ha="center",
-            )
+            if base_by_stake is not None:
+                b_wr = base_by_stake[label]["per_deck"][deck]["win_rate"]
+                d_pp = round((wr - b_wr) * 100.0)
+                ax.text(
+                    col_x[s_idx] + 0.45, y + 0.50, f"{wr:.0%}",
+                    color="#f8fafc", fontsize=10, fontweight="bold", va="center", ha="center",
+                )
+                if d_pp > 0:
+                    d_txt, d_col = f"+{d_pp}%", "#a7f3d0"
+                elif d_pp < 0:
+                    d_txt, d_col = f"{d_pp}%", "#fecaca"
+                else:
+                    d_txt, d_col = "0%", "#cbd5e1"
+                ax.text(
+                    col_x[s_idx] + 0.45, y + 0.22, d_txt,
+                    color=d_col, fontsize=7.5, fontweight="bold", va="center", ha="center",
+                )
+            else:
+                ax.text(
+                    col_x[s_idx] + 0.45, y + 0.42, f"{wr:.0%}",
+                    color="#f8fafc", fontsize=10, fontweight="bold", va="center", ha="center",
+                )
         gold_ante = gold_decks[deck]["mean_ante"]
-        ax.text(
-            ante_x + 0.45, y + 0.42, f"{gold_ante:.2f}",
-            color="#f59e0b", fontsize=10, fontweight="bold", va="center", ha="center",
-        )
+        if base_by_stake is not None:
+            b_ante = base_by_stake["Gold"]["per_deck"][deck]["mean_ante"]
+            da = gold_ante - b_ante
+            da_col = "#6ee7b7" if da >= 0.05 else ("#fca5a5" if da <= -0.05 else "#94a3b8")
+            ax.text(
+                ante_x + 0.35, y + 0.42, f"{gold_ante:.2f}",
+                color="#f59e0b", fontsize=10, fontweight="bold", va="center", ha="center",
+            )
+            ax.text(
+                ante_x + 0.85, y + 0.42, f"({da:+.2f})",
+                color=da_col, fontsize=8, fontweight="bold", va="center", ha="center",
+            )
+        else:
+            ax.text(
+                ante_x + 0.55, y + 0.42, f"{gold_ante:.2f}",
+                color="#f59e0b", fontsize=10, fontweight="bold", va="center", ha="center",
+            )
 
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_p, bbox_inches="tight", pad_inches=0.25, facecolor=bg_color)
     plt.close(fig)
     return out_p
+
+
+def _load_or_eval_baseline(
+    compare_path: str,
+    groups,
+    dev: torch.device,
+    *,
+    episodes: int,
+    threads: int,
+    seed: int,
+    reorder_mask: bool,
+) -> dict[str, Any]:
+    """Loads saved `all_stakes_eval.json` or evaluates a baseline checkpoint on matching seeds."""
+    p = Path(compare_path)
+    if p.suffix.lower() == ".json":
+        return json.loads(p.read_text(encoding="utf-8"))
+    if p.is_dir():
+        json_cand = p / "all_stakes_eval.json"
+        if json_cand.exists():
+            return json.loads(json_cand.read_text(encoding="utf-8"))
+    else:
+        json_cand = p.parent / "all_stakes_eval.json"
+        if json_cand.exists():
+            return json.loads(json_cand.read_text(encoding="utf-8"))
+
+    print(f"[Compare] No JSON found at {p}; evaluating baseline checkpoint ({episodes}/stake)...", flush=True)
+    base_net = build_policy(groups, dev, weights=str(p), len_buckets=4)
+    bres = evaluate_all_stakes(
+        base_net,
+        dev,
+        episodes_per_stake=episodes,
+        threads=threads,
+        seed=seed,
+        amp=(dev.type == "cuda"),
+        reorder_mask=reorder_mask,
+    )
+    cache_dir = p if p.is_dir() else p.parent
+    (cache_dir / "all_stakes_eval.json").write_text(json.dumps(bres, indent=2), encoding="utf-8")
+    return bres
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -516,9 +612,15 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--search-final", type=int, default=32)
     p.add_argument("--search-samples", type=int, default=12)
     p.add_argument("--search-endgame", action="store_true")
+    p.add_argument("--search-shop", action="store_true", help="Enable Phase 4 value-bootstrapped Gumbel shop search.")
+    p.add_argument("--search-shop-horizon", type=int, default=4, help="Shop search lookahead horizon in blinds.")
+    p.add_argument("--search-m", type=int, default=16, help="Gumbel Top-K macro-action budget per state.")
+    p.add_argument("--search-batched", action="store_true", help="Multiplex games concurrently via BatchedSearchEngine.")
+    p.add_argument("--search-batch-games", type=int, default=128)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--out-json", default="", help="Optional JSON output path for deck metrics.")
     p.add_argument("--out-image", default="", help="Optional PNG output path for --all-stakes heatmap table.")
+    p.add_argument("--compare", default="", help="Optional previous all-stakes JSON, run dir, or `.pt` to show per-cell deltas.")
     args = p.parse_args(argv)
 
     dev = torch.device(args.device)
@@ -546,12 +648,26 @@ def main(argv: list[str] | None = None) -> None:
                 f"  {label:<7s} (S{st['stake']}): win={st['win_rate']:6.2%} "
                 f"[{slo:5.1%}..{shi:5.1%}]  ante={st['mean_ante']:4.2f}  blinds={st['mean_blinds']:5.2f}"
             )
+        weights_dir = Path(args.weights) if Path(args.weights).is_dir() else Path(args.weights).parent
+        default_json = weights_dir / "all_stakes_eval.json"
+        default_json.write_text(json.dumps(ares, indent=2), encoding="utf-8")
         if args.out_json:
             out_p = Path(args.out_json)
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(json.dumps(ares, indent=2), encoding="utf-8")
-        img_path = args.out_image or str(Path(args.weights).parent / "all_stakes_eval.png")
-        saved_img = render_all_stakes_image(ares, img_path)
+        baseline = None
+        if args.compare:
+            baseline = _load_or_eval_baseline(
+                args.compare,
+                groups,
+                dev,
+                episodes=args.episodes,
+                threads=args.threads,
+                seed=args.seed,
+                reorder_mask=args.reorder_mask,
+            )
+        img_path = args.out_image or str(weights_dir / "all_stakes_eval.png")
+        saved_img = render_all_stakes_image(ares, img_path, baseline=baseline)
         print(f"Saved all-stakes heatmap: {saved_img}")
         return
     res = evaluate_policy(
@@ -591,6 +707,11 @@ def main(argv: list[str] | None = None) -> None:
             final=args.search_final,
             samples=args.search_samples,
             endgame=args.search_endgame,
+            shop_search=args.search_shop,
+            shop_horizon_blinds=args.search_shop_horizon,
+            gumbel_m=args.search_m,
+            batched=args.search_batched,
+            batch_games=args.search_batch_games,
             reorder_mask=args.reorder_mask,
             threads=args.threads,
             amp=(dev.type == "cuda"),

@@ -737,6 +737,40 @@ class Policy(nn.Module):
             return lp + lp_pk, v, ent_sum + ent_pk.sum(), v_logits, aux_preds
         return lp + lp_pk, v, ent_sum + ent_pk.sum()
 
+    @staticmethod
+    def augment_discard_picks(mb_sp: torch.Tensor, mb_pk: torch.Tensor, mb_pm: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Randomly permutes picks on unordered `DISCARD` rows and rebuilds exact step bitmasks."""
+        pk_in = mb_pk
+        pm_in = mb_pm
+        is_disc = (mb_sp[:, 0] == 1) & (mb_sp[:, 2] >= 0)
+        if not is_disc.any():
+            return pk_in, pm_in
+        pk_in = mb_pk.clone()
+        pm_in = mb_pm.clone()
+        valid = pk_in >= 0
+        rnd = torch.rand(pk_in.shape, device=pk_in.device).masked_fill(~valid, 2.0)
+        perm_pk = pk_in.gather(1, rnd.argsort(dim=1))
+        pk_in = torch.where(is_disc[:, None], perm_pk, pk_in)
+        d_idx = is_disc.nonzero(as_tuple=True)[0]
+        d_pk = pk_in[d_idx]
+        d_lo = mb_sp[d_idx, 1]
+        d_hi = mb_sp[d_idx, 2]
+        d_ok = ((mb_sp[d_idx, 3][:, None] >> torch.arange(MAX_HAND, device=pk_in.device)) & 1).bool()
+        d_chosen = torch.zeros(len(d_idx), MAX_HAND, dtype=torch.bool, device=pk_in.device)
+        d_done = torch.zeros(len(d_idx), dtype=torch.bool, device=pk_in.device)
+        d_pms = []
+        for k in range(5):
+            cnt_ok = k < d_hi
+            allow_c = d_ok & ~d_chosen & cnt_ok[:, None] & ~d_done[:, None]
+            allow_s = (k >= d_lo) | d_done | ~allow_c.any(1)
+            d_pms.append(HS.pack_allow(torch.cat([allow_c, allow_s[:, None]], dim=1)))
+            ck = d_pk[:, k]
+            has_c = (ck >= 0) & ~d_done
+            d_chosen = d_chosen | (F.one_hot(ck.clamp(min=0, max=MAX_HAND - 1), MAX_HAND).bool() & has_c[:, None])
+            d_done = d_done | ~has_c
+        pm_in[d_idx] = torch.stack(d_pms, dim=1)
+        return pk_in, pm_in
+
     def bc_loss(
         self,
         xb: torch.Tensor,
@@ -768,40 +802,10 @@ class Policy(nn.Module):
         else:
             action_loss_vec = action_nll
 
-        # During BC training, randomly permute valid picks on DISCARD (verb == 1) where `allow_cards`
-        # is purely order-independent (`ok & ~chosen`), breaking ascending-index conditioning bias.
-        pk_in = mb_pk
-        pm_in = mb_pm
         if self.training:
-            is_disc = (mb_sp[:, 0] == 1) & (mb_sp[:, 2] >= 0)
-            if is_disc.any():
-                pk_in = mb_pk.clone()
-                pm_in = mb_pm.clone()
-                valid = pk_in >= 0
-                rnd = torch.rand(pk_in.shape, device=pk_in.device)
-                rnd = rnd.masked_fill(~valid, 2.0)  # keep -1 padding at the end
-                perm = rnd.argsort(dim=1)
-                perm_pk = pk_in.gather(1, perm)
-                pk_in = torch.where(is_disc[:, None], perm_pk, pk_in)
-                # Rebuild exact `pm_in` bitmasks for permuted DISCARD rows (`ok & ~chosen & count < hi`, stop `count >= lo`)
-                d_idx = is_disc.nonzero(as_tuple=True)[0]
-                d_pk = pk_in[d_idx]
-                d_lo = mb_sp[d_idx, 1]
-                d_hi = mb_sp[d_idx, 2]
-                d_ok = ((mb_sp[d_idx, 3][:, None] >> torch.arange(MAX_HAND, device=pk_in.device)) & 1).bool()
-                d_chosen = torch.zeros(len(d_idx), MAX_HAND, dtype=torch.bool, device=pk_in.device)
-                d_done = torch.zeros(len(d_idx), dtype=torch.bool, device=pk_in.device)
-                d_pms = []
-                for k in range(5):
-                    cnt_ok = k < d_hi
-                    allow_c = d_ok & ~d_chosen & cnt_ok[:, None] & ~d_done[:, None]
-                    allow_s = (k >= d_lo) | d_done | ~allow_c.any(1)
-                    d_pms.append(HS.pack_allow(torch.cat([allow_c, allow_s[:, None]], dim=1)))
-                    ck = d_pk[:, k]
-                    has_c = (ck >= 0) & ~d_done
-                    d_chosen = d_chosen | (F.one_hot(ck.clamp(min=0, max=MAX_HAND - 1), MAX_HAND).bool() & has_c[:, None])
-                    d_done = d_done | ~has_c
-                pm_in[d_idx] = torch.stack(d_pms, dim=1)
+            pk_in, pm_in = self.augment_discard_picks(mb_sp, mb_pk, mb_pm)
+        else:
+            pk_in, pm_in = mb_pk, mb_pm
 
         with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
             _, lp_pk, ent_pk, pick_match = pick_fn(

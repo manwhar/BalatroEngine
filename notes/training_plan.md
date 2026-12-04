@@ -191,8 +191,8 @@ Once win rate passes `~85–90%`, uniform random seeds spend 90% of compute on e
 - [x] **Phase 1 (Obs + HL-Gauss Critic + `p_win`):** Implemented `deck_stats` + `macro_ctx` + zero-padded loader + `HLGaussValueHead` + `AuxiliaryHeads` + `--all-stakes` eval heatmap (`testing/test_phase1.py` 5/5 pass).
 - [x] **Phase 2 (Neuro-Symbolic Rust Previews):** Implemented `sim/src/balatro/tactical_preview.rs` (`play_preview` `12×8` + `tactical_ctx` `1×32`, `OBS_SIZE = 8640`) + `training/models/tactical.py` (`TacticalEncoder`) + zero-disruption `8282/8512 → 8640` checkpoint migration.
   - **Next activation step (once active background training stops):** run `cd training/reinforcement/antezero_sim_rs/sim/py && maturin develop --release` to install the `8640`-dim wheel, then warm-start Phase 2 PPO (`--weights training/weights/<run>/best.pt --critic-type hl_gauss --aux-heads ...`) toward **`~60–65%` greedy**.
-- [ ] **Phase 3 (`P(win)` Objective):** Anneal `reward_blind -> 0`, `endless_ante = 8` → **`~65–72%` greedy**.
-- [ ] **Phase 4 (Batched Shop+Round Expert Iteration):** Cross-game Gumbel MCTS + distillation → **`~85–90%+`**.
+- [x] **Phase 3 (`P(win)` Objective):** Implemented `--pwin-mode`, `reward_blind` annealing in `RolloutCollector`, `endless_ante=8`, `gae_lambda=0.98`, and frozen `AnchorPolicy` KL transition guardrail (`training/reinforcement/anchor.py`, `testing/test_phase3.py` 4/4 pass). Activate once Phase 2 crosses **`>= 45%`** fixed-seed Gold greedy (`python -m training.train_rl --name rl_phase3_pwin --weights training/weights/rl_<phase2_run>/best.pt --pwin-mode --share-ctl --start-frac 0.05 --start-frac-end 0.0`) → target **`~65–72%` greedy**.
+- [x] **Phase 4 (Batched Shop+Round Expert Iteration):** Implemented `BalatroVecEnv.load_slots` (`balatro.rs`), Gumbel AlphaZero operators & macro-actions ([mcts.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/mcts.py)), cross-game multiplexed `BatchedSearchEngine` with value-bootstrapped short-horizon Shop Search ([search.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/search.py)), `bfloat16` prioritized `SearchReplayDataset` ([replay.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/replay.py)), Expert Iteration + interleaved `P(win)` PPO loop ([ex_it.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/ex_it.py) / `python -m training.train_exit`), and `--search-shop` support in `eval.py` & `live_play.py`. → target **`~85–90%+`**.
 - [ ] **Phase 5 (Hard-Seed Mining):** Offline deep-solve lost seeds + replay → **`~95–99%+`**.
 
 ### Useful Commands
@@ -210,9 +210,12 @@ python -m training.reinforcement.soup --run-dir training/weights/rl_rl_run2 --la
 # 4. High-precision 1,500-game fixed Gold Stake evaluation (100/deck)
 python -m training.reinforcement.eval --weights training/weights/rl_rl_run2/best.pt --episodes 1500 --seed 500000 --greedy-only --reorder-mask
 
-# 5. Benchmark RoundSearch lookahead boost
-python -m training.reinforcement.eval --weights training/weights/rl_rl_run2/best.pt --episodes 150 --seed 200000 --greedy-only --reorder-mask --search
+# 5. Benchmark Batched Gumbel Round + Value-Bootstrapped Shop Search
+python -m training.reinforcement.eval --weights training/weights/<run>/best.pt --episodes 150 --seed 200000 --greedy-only --reorder-mask --search --search-shop
 
-# 6. Watch Mode live inside Balatro (auto-picks latest best rl_ checkpoint, with RoundSearch)
-python -m training.live_play --search --reorder-mask --watch-weights
+# 6. Phase 4 Expert Iteration (once Phase 3 P(win) is ready)
+python -m training.train_exit --name phase4_exit --weights training/weights/rl_phase3_pwin/best.pt --cycles 10 --games-per-cycle 2000 --concurrent-games 128
+
+# 7. Watch Mode live inside Balatro (auto-picks latest best exit_/rl_ checkpoint, with Shop+Round Search)
+python -m training.live_play --search --search-shop --reorder-mask --watch-weights
 ```

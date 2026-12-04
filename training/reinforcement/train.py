@@ -23,6 +23,7 @@ from ..metrics.plots import plot_rl_dashboard
 from ..models.io import PRESETS, build_policy, save_checkpoint
 from ..sim.env import ACTIONS, BalatroVecEnv, SEL_FEATURES, obs_layout
 from ..sim.pool_builder import DEFAULT_POOL_CACHE_DIR
+from .anchor import AnchorPolicy
 from .collector import RolloutCollector
 from .config import RLConfig, STAKE_NAMES, TRAINING_DIR, parse_stake_weights
 from .curriculum import TaskCurriculum
@@ -62,7 +63,21 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         len_buckets=cfg.len_buckets,
         compile_model=cfg.compile_model,
     )
-    trainer = PPOTrainer(cfg, net, device)
+
+    peek_update = int(resumed_payload.get("state", {}).get("update", 0)) if resumed_payload is not None else 0
+    anchor: AnchorPolicy | None = None
+    if cfg.anchor_kl_coef > 0.0 and not AnchorPolicy.should_release(cfg, peek_update):
+        anchor_path = cfg.anchor_weights or cfg.weights or init_weights
+        if not anchor_path:
+            raise ValueError("Phase 3 anchor KL requires --anchor-weights or --weights when anchor_kl_coef > 0")
+        anchor = AnchorPolicy(anchor_path, groups, device, len_buckets=cfg.len_buckets)
+        print(
+            f"[RL:{cfg.name}] Loaded frozen anchor policy from {anchor_path} "
+            f"(anchor_kl={cfg.anchor_kl_coef:.4g}->{cfg.anchor_kl_end:.4g} over {cfg.anchor_kl_anneal_updates}u)",
+            flush=True,
+        )
+
+    trainer = PPOTrainer(cfg, net, device, anchor=anchor)
     trainer.setup(obs_dim=obs_size + len(SEL_FEATURES), n_actions=len(ACTIONS), amp=amp)
 
     start_update = 0
@@ -81,12 +96,17 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
     else:
         (metrics_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
 
+    dyn_reward = cfg.uses_dynamic_reward_shaping()
     env = BalatroVecEnv(
         cfg.num_envs,
         stake=cfg.stake,
         max_steps=cfg.max_steps,
         endless_ante=cfg.endless_ante,
-        reward_win_log=cfg.win_log,
+        reward_blind=1.0 if dyn_reward else cfg.reward_blind,
+        reward_win=0.0 if dyn_reward else cfg.reward_win,
+        reward_win_log=False if dyn_reward else cfg.win_log,
+        reward_lose=0.0 if dyn_reward else cfg.reward_lose,
+        reward_lose_partial=False if dyn_reward else cfg.reward_lose_partial,
         reward_skip_deferred=cfg.reward_skip_deferred,
         reward_money=(cfg.reward_mode == "money"),
         money_per_reward=cfg.money_per_reward,
@@ -121,6 +141,10 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         amp=amp,
         seed=cfg.seed + start_update,
         log_dir=metrics_dir,
+        dynamic_reward_shaping=dyn_reward,
+        reward_blind=cfg.reward_blind_at(start_update),
+        reward_win=cfg.reward_win,
+        reward_lose=cfg.reward_lose,
     )
     collector.reset()
 
@@ -149,6 +173,8 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         for update in range(start_update + 1, max_updates + 1):
             t0 = time.perf_counter()
             curriculum.set_start_frac(cfg.start_frac_at(update - 1))
+            r_blind_now = cfg.reward_blind_at(update - 1)
+            collector.set_reward_blind(r_blind_now)
             lr_now = trainer.begin_update(update - 1, total_steps)
 
             roll = collector.collect(trainer.buffer, cfg.num_steps, update)  # type: ignore[arg-type]
@@ -175,6 +201,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                 "pool_games": cur["pool_games_total"],
                 "blinds_per_game": roll["blinds_per_game"],
                 "mean_ep_return": roll["mean_ep_return"],
+                "reward_blind": r_blind_now,
                 "illegal": roll["illegal"],
                 "dead_ends": roll["dead_ends"],
                 "games": roll["games"],
@@ -375,10 +402,32 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--lr-decay-updates", type=int, default=800)
     p.add_argument("--ent-coef", type=float, default=0.01)
     p.add_argument("--vf-coef", type=float, default=0.5)
-    p.add_argument("--critic-type", choices=("scalar", "hl_gauss"), default="scalar")
+    p.add_argument("--critic-type", choices=("scalar", "hl_gauss"), default=None)
     p.add_argument("--aux-heads", action="store_true", help="Enable unbiased P(win)/P(ante)/dollars aux heads.")
     p.add_argument("--aux-coef", type=float, default=0.25)
-    p.add_argument("--critic-warmup-updates", type=int, default=0, help="Critic+aux-only updates before full PPO.")
+    p.add_argument("--critic-warmup-updates", type=int, default=None, help="Critic+aux-only updates before full PPO.")
+
+    # Phase 3: P(win) objective, reward annealing & anchor KL
+    p.add_argument(
+        "--pwin-mode",
+        action="store_true",
+        help="Phase 3 preset: endless_ante=8, reward_win=1.0, no win_log/partial, reward_blind 0.5->0.0, gae_lambda=0.98, hl_gauss+aux, anchor KL.",
+    )
+    p.add_argument("--endless-ante", type=int, default=None)
+    p.add_argument("--reward-blind", type=float, default=None)
+    p.add_argument("--reward-blind-end", type=float, default=None)
+    p.add_argument("--reward-blind-anneal-updates", type=int, default=None)
+    p.add_argument("--reward-win", type=float, default=None)
+    p.add_argument("--reward-lose", type=float, default=None)
+    p.add_argument("--no-reward-lose-partial", action="store_true")
+    p.add_argument("--no-win-log", action="store_true")
+    p.add_argument("--gae-lambda", type=float, default=None)
+    p.add_argument("--gamma", type=float, default=None)
+    p.add_argument("--anchor-weights", default=None, help="Frozen Phase-2 checkpoint for transition KL penalty.")
+    p.add_argument("--anchor-kl-coef", type=float, default=None)
+    p.add_argument("--anchor-kl-end", type=float, default=None)
+    p.add_argument("--anchor-kl-anneal-updates", type=int, default=None)
+
     p.add_argument("--target-kl", type=float, default=0.0012)
     p.add_argument("--kl-start", type=int, default=2000)
     p.add_argument("--share-ctl", action="store_true", help="Enable gradient-share controller for vf_coef.")
@@ -393,10 +442,78 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--eval-seed", type=int, default=200_000)
     p.add_argument("--no-bf16", action="store_true")
     p.add_argument("--len-buckets", type=int, default=4)
+    p.add_argument("--compile", action="store_true", help="Enable torch.compile (Inductor/Triton on Linux/WSL2).")
     p.add_argument("--buf-device", default="", help="Set `cpu` if low on VRAM; empty keeps obs buffer on GPU.")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
 
     ns = p.parse_args(argv)
+    base = RLConfig()
+    if ns.pwin_mode:
+        endless_ante = 8
+        reward_blind = 0.5
+        reward_blind_end = 0.0
+        reward_blind_anneal_updates = 750
+        reward_win = 1.0
+        reward_lose = 0.0
+        reward_lose_partial = False
+        win_log = False
+        gae_lambda = 0.98
+        critic_type = "hl_gauss"
+        aux_heads = True
+        anchor_kl_coef = 0.02
+        anchor_kl_end = 0.0
+        anchor_kl_anneal_updates = 1000
+        critic_warmup_updates = 150
+    else:
+        endless_ante = base.endless_ante
+        reward_blind = base.reward_blind
+        reward_blind_end = base.reward_blind_end
+        reward_blind_anneal_updates = base.reward_blind_anneal_updates
+        reward_win = base.reward_win
+        reward_lose = base.reward_lose
+        reward_lose_partial = base.reward_lose_partial
+        win_log = base.win_log
+        gae_lambda = base.gae_lambda
+        critic_type = base.critic_type
+        aux_heads = base.aux_heads
+        anchor_kl_coef = base.anchor_kl_coef
+        anchor_kl_end = base.anchor_kl_end
+        anchor_kl_anneal_updates = base.anchor_kl_anneal_updates
+        critic_warmup_updates = base.critic_warmup_updates
+
+    # Explicit flags override `--pwin-mode` preset cleanly
+    if ns.endless_ante is not None:
+        endless_ante = ns.endless_ante
+    if ns.reward_blind is not None:
+        reward_blind = ns.reward_blind
+    if ns.reward_blind_end is not None:
+        reward_blind_end = ns.reward_blind_end
+    if ns.reward_blind_anneal_updates is not None:
+        reward_blind_anneal_updates = ns.reward_blind_anneal_updates
+    if ns.reward_win is not None:
+        reward_win = ns.reward_win
+    if ns.reward_lose is not None:
+        reward_lose = ns.reward_lose
+    if ns.no_reward_lose_partial:
+        reward_lose_partial = False
+    if ns.no_win_log:
+        win_log = False
+    if ns.gae_lambda is not None:
+        gae_lambda = ns.gae_lambda
+    gamma = ns.gamma if ns.gamma is not None else base.gamma
+    if ns.critic_type is not None:
+        critic_type = ns.critic_type
+    if ns.aux_heads:
+        aux_heads = True
+    if ns.critic_warmup_updates is not None:
+        critic_warmup_updates = ns.critic_warmup_updates
+    if ns.anchor_kl_coef is not None:
+        anchor_kl_coef = ns.anchor_kl_coef
+    if ns.anchor_kl_end is not None:
+        anchor_kl_end = ns.anchor_kl_end
+    if ns.anchor_kl_anneal_updates is not None:
+        anchor_kl_anneal_updates = ns.anchor_kl_anneal_updates
+
     return RLConfig(
         name=ns.name,
         weights=ns.weights,
@@ -413,10 +530,19 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         num_envs=ns.num_envs,
         num_steps=ns.num_steps,
         env_threads=ns.env_threads,
+        endless_ante=endless_ante,
         stake=ns.stake,
         stake_only=ns.stake_only,
         stake_weights=parse_stake_weights(ns.stake_weights),
         emphasize_hard_decks=not ns.uniform_decks,
+        reward_blind=reward_blind,
+        reward_blind_end=reward_blind_end,
+        reward_blind_anneal_updates=reward_blind_anneal_updates,
+        reward_win=reward_win,
+        win_log=win_log,
+        reward_lose=reward_lose,
+        reward_lose_partial=reward_lose_partial,
+        pwin_mode=bool(ns.pwin_mode),
         reorder_mask=not ns.no_reorder_mask,
         total_steps=ns.total_steps,
         epochs=ns.epochs,
@@ -426,12 +552,18 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         lr=ns.lr,
         lr_floor=ns.lr_floor,
         lr_decay_updates=ns.lr_decay_updates,
+        gamma=gamma,
+        gae_lambda=gae_lambda,
         ent_coef=ns.ent_coef,
         vf_coef=ns.vf_coef,
-        critic_type=ns.critic_type,
-        aux_heads=ns.aux_heads,
+        critic_type=critic_type,
+        aux_heads=aux_heads,
         aux_coef=ns.aux_coef,
-        critic_warmup_updates=ns.critic_warmup_updates,
+        critic_warmup_updates=critic_warmup_updates,
+        anchor_weights=ns.anchor_weights,
+        anchor_kl_coef=anchor_kl_coef,
+        anchor_kl_end=anchor_kl_end,
+        anchor_kl_anneal_updates=anchor_kl_anneal_updates,
         target_kl=ns.target_kl,
         kl_start=ns.kl_start,
         share_ctl=ns.share_ctl,
@@ -445,6 +577,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         eval_seed=ns.eval_seed,
         bf16=not ns.no_bf16,
         len_buckets=ns.len_buckets,
+        compile_model=ns.compile,
         buf_device=ns.buf_device,
         device=ns.device,
     )

@@ -45,6 +45,10 @@ class RolloutCollector:
         amp: bool = True,
         seed: int = 0,
         log_dir: Path | None = None,
+        dynamic_reward_shaping: bool = False,
+        reward_blind: float = 1.0,
+        reward_win: float = 1.0,
+        reward_lose: float = 0.0,
     ) -> None:
         self.env = env
         self.net = net
@@ -53,6 +57,10 @@ class RolloutCollector:
         self.amp = bool(amp and dev.type == "cuda")
         self.seed_rng = np.random.default_rng(int(seed) + 999_983)
         self.log_dir = log_dir
+        self.dynamic_reward_shaping = bool(dynamic_reward_shaping)
+        self.reward_blind = float(reward_blind)
+        self.reward_win = float(reward_win)
+        self.reward_lose = float(reward_lose)
 
         self.obs_pin: torch.Tensor | None = None
         self.sel_pin: torch.Tensor | None = None
@@ -138,6 +146,10 @@ class RolloutCollector:
     def last_x(self) -> torch.Tensor:
         return self.inputs[0]
 
+    def set_reward_blind(self, value: float) -> None:
+        """Updates blind-beaten reward multiplier for dynamic shaped -> P(win) annealing."""
+        self.reward_blind = float(value)
+
     def collect(self, buf: RolloutBuffer, T: int, update: int) -> dict[str, float]:
         model = self.net.model
         model.eval()
@@ -185,6 +197,16 @@ class RolloutCollector:
             softlocks += int(info["softlocks_avoided"].sum())
             if "reorder_unneeded" in info:
                 reorder_unneeded += int(info["reorder_unneeded"].sum())
+            # Ante-8 win fires once per run (either on terminal win or crossing Ante 8 into endless)
+            now_won = (info["won"].astype(bool) | (info["ante"] > 8)) & (~self.ep_won_seen)
+            if self.dynamic_reward_shaping:
+                now_lost = done & (~info["won"].astype(bool)) & (~self.ep_won_seen)
+                r = (
+                    r * np.float32(self.reward_blind)
+                    + now_won.astype(np.float32) * np.float32(self.reward_win)
+                    + now_lost.astype(np.float32) * np.float32(self.reward_lose)
+                ).astype(np.float32)
+
             delta_b = np.maximum(0, info["round"] - self.prev_round)
             blinds_step += int(delta_b.sum())
             self.ep_blinds += delta_b
@@ -202,17 +224,13 @@ class RolloutCollector:
                 self.ep_ret[i] = 0.0
             buf.store_outcome(t, r, done)
             if buf.track_aux:
-                # Ante-8 win fires once per run (either on terminal win or crossing Ante 8 into endless)
-                now_won = (info["won"].astype(bool) | (info["ante"] > 8)) & (~self.ep_won_seen)
                 done_win = done | now_won
                 ante_up = ((~done) & (info["ante"] > self.cur_ante)) | now_won
                 done_ante = done | ante_up
                 dlr_f = info["dollars"].astype(np.float32)
                 dlr_sym = np.sign(dlr_f) * np.log1p(np.abs(dlr_f))
                 buf.store_aux(t, now_won, done_win, ante_up, done_ante, dlr_sym)
-                self.ep_won_seen = np.where(done, False, self.ep_won_seen | now_won)
-            else:
-                self.ep_won_seen = np.where(done, False, self.ep_won_seen)
+            self.ep_won_seen = np.where(done, False, self.ep_won_seen | now_won)
 
             games += len(done_idx)
             next_antes = np.maximum(1, info["ante"].astype(np.int32))

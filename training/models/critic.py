@@ -82,12 +82,20 @@ class HLGaussValueHead(nn.Module):
         z = probs.sum(dim=-1, keepdim=True).clamp(min=1e-8)
         return probs / z
 
-    def loss(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        """Cross-entropy between HL-Gauss target distribution and predicted bin logits."""
+    def loss_per_sample(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """Per-sample HL-Gauss cross-entropy `(B,)` against binned distribution of `targets`."""
         with torch.no_grad():
             tgt = self.target_probs(targets)
         log_p = F.log_softmax(logits.float(), dim=-1)
-        return -(tgt * log_p).sum(dim=-1).mean()
+        return -(tgt * log_p).sum(dim=-1)
+
+    def loss(self, logits: torch.Tensor, targets: torch.Tensor, weights: torch.Tensor | None = None) -> torch.Tensor:
+        """Cross-entropy between HL-Gauss target distribution and predicted bin logits."""
+        vec = self.loss_per_sample(logits, targets)
+        if weights is not None:
+            w = weights.float()
+            return (vec * w).sum() / w.sum().clamp(min=1e-6)
+        return vec.mean()
 
 
 class AuxiliaryHeads(nn.Module):
@@ -122,14 +130,26 @@ class AuxiliaryHeads(nn.Module):
         ret_ante: torch.Tensor,
         ret_dlr: torch.Tensor,
         dlr_mask: torch.Tensor,
+        weights: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Computes combined auxiliary loss and scalar logging breakdown."""
         logit_win, logit_ante, pred_dlr = preds
-        win_bce = F.binary_cross_entropy_with_logits(logit_win, ret_win.float().clamp(0.0, 1.0))
-        ante_bce = F.binary_cross_entropy_with_logits(logit_ante, ret_ante.float().clamp(0.0, 1.0))
+        win_vec = F.binary_cross_entropy_with_logits(logit_win, ret_win.float().clamp(0.0, 1.0), reduction="none")
+        ante_vec = F.binary_cross_entropy_with_logits(logit_ante, ret_ante.float().clamp(0.0, 1.0), reduction="none")
+        dlr_vec = F.smooth_l1_loss(pred_dlr, ret_dlr.float(), reduction="none")
+
         mask_f = dlr_mask.float()
-        denom = mask_f.sum().clamp(min=1.0)
-        dlr_l1 = (F.smooth_l1_loss(pred_dlr, ret_dlr.float(), reduction="none") * mask_f).sum() / denom
+        if weights is not None:
+            w = weights.float()
+            w_denom = w.sum().clamp(min=1e-6)
+            win_bce = (win_vec * w).sum() / w_denom
+            ante_bce = (ante_vec * w).sum() / w_denom
+            dlr_w = mask_f * w
+            dlr_l1 = (dlr_vec * dlr_w).sum() / dlr_w.sum().clamp(min=1e-6)
+        else:
+            win_bce = win_vec.mean()
+            ante_bce = ante_vec.mean()
+            dlr_l1 = (dlr_vec * mask_f).sum() / mask_f.sum().clamp(min=1.0)
         total = win_bce + ante_bce + 0.25 * dlr_l1
         metrics = {
             "aux_win_bce": float(win_bce.detach().item()),
