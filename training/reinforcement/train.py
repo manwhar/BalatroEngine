@@ -383,6 +383,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--kl-start", type=int, default=2000)
     p.add_argument("--share-ctl", action="store_true", help="Enable gradient-share controller for vf_coef.")
     p.add_argument("--share-vf-target", type=float, default=0.5)
+    p.add_argument("--share-every", type=int, default=4, help="Measure gradient-share norms every N updates.")
     p.add_argument("--share-ent-ctl", action="store_true", help="Also let share_ctl adapt ent_coef.")
     p.add_argument("--share-start", type=int, default=0)
     p.add_argument("--no-reorder-mask", action="store_true", help="Disable static joker reorder masking.")
@@ -435,6 +436,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         kl_start=ns.kl_start,
         share_ctl=ns.share_ctl,
         share_vf_target=ns.share_vf_target,
+        share_every=ns.share_every,
         share_ent_ctl=ns.share_ent_ctl,
         share_start=ns.share_start,
         save_every=ns.save_every,

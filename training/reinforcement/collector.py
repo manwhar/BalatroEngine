@@ -19,6 +19,18 @@ _REROLL_ID = ACTION_INDEX["REROLL"]
 _END_SHOP_ID = ACTION_INDEX["END_SHOP"]
 _SKIP_PACK_ID = ACTION_INDEX["SKIP_PACK"]
 
+# Action category LUT: 0=other, 1=play, 2=discard, 3=jmove, 4=shop
+_ACTION_CAT = np.zeros(len(ACTIONS), dtype=np.int32)
+for _aid, _aname in enumerate(ACTIONS):
+    if _aname == "PLAY" or _aname.startswith("PLAY_"):
+        _ACTION_CAT[_aid] = 1
+    elif _aid == _DISCARD_ID:
+        _ACTION_CAT[_aid] = 2
+    elif _aname.startswith(("JOKER_", "REORDER")):
+        _ACTION_CAT[_aid] = 3
+    elif _aname.startswith(("BUY", "REROLL", "END_SHOP", "REDEEM", "OPEN", "PICK", "SKIP_PACK")):
+        _ACTION_CAT[_aid] = 4
+
 
 class RolloutCollector:
     """Runs `T` vectorized env steps on-policy into `RolloutBuffer` with fresh random seeds."""
@@ -43,9 +55,21 @@ class RolloutCollector:
         self.log_dir = log_dir
 
         self.obs_pin: torch.Tensor | None = None
+        self.sel_pin: torch.Tensor | None = None
+        self.mask_pin: torch.Tensor | None = None
+        self.spec_pin: torch.Tensor | None = None
+        self.hctx_pin: torch.Tensor | None = None
         if dev.type == "cuda":
-            self.obs_pin = torch.zeros(env.obs_buffer.shape, dtype=torch.float32, pin_memory=True)
+            self.obs_pin = torch.zeros(env._obs.shape, dtype=torch.float32, pin_memory=True)
+            self.sel_pin = torch.zeros(env._sel.shape, dtype=torch.float32, pin_memory=True)
+            self.mask_pin = torch.zeros(env._masks.shape, dtype=torch.uint8, pin_memory=True)
+            self.spec_pin = torch.zeros(env._specs.shape, dtype=torch.int32, pin_memory=True)
+            self.hctx_pin = torch.zeros(env._hctx.shape, dtype=torch.int32, pin_memory=True)
             env._obs = self.obs_pin.numpy()
+            env._sel = self.sel_pin.numpy()
+            env._masks = self.mask_pin.numpy()
+            env._specs = self.spec_pin.numpy()
+            env._hctx = self.hctx_pin.numpy()
 
         self.prev_round = np.zeros(env.n, dtype=np.int32)
         self.cur_ante = np.ones(env.n, dtype=np.int32)
@@ -58,27 +82,41 @@ class RolloutCollector:
         self.info: dict[str, Any] = {}
         self.inputs: tuple[Any, ...] = ()
 
-    def _build_inputs(self, o: dict[str, np.ndarray], info: dict[str, Any], update: int) -> tuple[Any, ...]:
-        buf = self.env.obs_buffer
-        if not np.isfinite(buf).all():
-            bad = ~np.isfinite(buf)
-            rows = np.flatnonzero(bad.any(1))
-            if self.log_dir is not None:
-                rec = {
-                    "update": update,
-                    "envs": rows.tolist(),
-                    "cols": {int(r): np.flatnonzero(bad[r]).tolist()[:16] for r in rows},
-                }
-                with (self.log_dir / "nonfinite_obs.jsonl").open("a", encoding="utf-8") as f:
-                    f.write(json.dumps(rec) + "\n")
-            raise RuntimeError(f"Non-finite obs features at update {update}: env={int(rows[0])}")
+    def _raise_nonfinite(self, buf: torch.Tensor | np.ndarray, update: int) -> None:
+        arr = buf.detach().cpu().numpy() if isinstance(buf, torch.Tensor) else buf
+        bad = ~np.isfinite(arr)
+        rows = np.flatnonzero(bad.any(1))
+        if self.log_dir is not None:
+            rec = {
+                "update": update,
+                "envs": rows.tolist(),
+                "cols": {int(r): np.flatnonzero(bad[r]).tolist()[:16] for r in rows},
+            }
+            with (self.log_dir / "nonfinite_obs.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+        env_id = int(rows[0]) if rows.size > 0 else -1
+        raise RuntimeError(f"Non-finite obs features at update {update}: env={env_id}")
 
-        b = (self.obs_pin if self.obs_pin is not None else torch.from_numpy(buf)).to(self.dev, non_blocking=True)
-        sel = torch.from_numpy(o["selection"]).to(self.dev, non_blocking=True)
+    def _build_inputs(self, o: dict[str, np.ndarray], info: dict[str, Any]) -> tuple[Any, ...]:
+        if self.obs_pin is not None:
+            assert (
+                self.sel_pin is not None
+                and self.mask_pin is not None
+                and self.spec_pin is not None
+                and self.hctx_pin is not None
+            )
+            b = self.obs_pin.to(self.dev, non_blocking=True)
+            sel = self.sel_pin.to(self.dev, non_blocking=True)
+            mask = self.mask_pin.to(self.dev, non_blocking=True).bool()
+            spec_t = self.spec_pin.to(self.dev, non_blocking=True).long()
+            hctx_t = self.hctx_pin.to(self.dev, non_blocking=True)
+        else:
+            b = torch.from_numpy(self.env.obs_buffer).to(self.dev)
+            sel = torch.from_numpy(o["selection"]).to(self.dev)
+            mask = torch.from_numpy(info["action_mask"]).to(self.dev)
+            spec_t = torch.from_numpy(info["sel_spec"]).to(self.dev).long()
+            hctx_t = torch.from_numpy(info["hand_ctx"]).to(self.dev)
         x = torch.cat([b, sel], dim=1)
-        mask = torch.from_numpy(info["action_mask"]).to(self.dev, non_blocking=True)
-        spec_t = torch.from_numpy(info["sel_spec"]).to(self.dev, non_blocking=True).long()
-        hctx_t = torch.from_numpy(info["hand_ctx"]).to(self.dev, non_blocking=True)
         return x, mask, spec_t, hctx_t, info["hand_ctx"]
 
     def reset(self) -> tuple[Any, ...]:
@@ -91,7 +129,9 @@ class RolloutCollector:
         self.ep_won_seen.fill(False)
         self.ep_blinds.fill(0)
         self.ep_ret.fill(0.0)
-        self.inputs = self._build_inputs(self.o, self.info, 0)
+        self.inputs = self._build_inputs(self.o, self.info)
+        if not bool(torch.isfinite(self.inputs[0]).all().item()):
+            self._raise_nonfinite(self.env.obs_buffer, 0)
         return self.inputs
 
     @property
@@ -114,8 +154,10 @@ class RolloutCollector:
 
         self.completed_blinds.clear()
         self.completed_returns.clear()
+        finite_ok = torch.tensor(True, device=self.dev)
 
         for t in range(T):
+            finite_ok = finite_ok & torch.isfinite(x).all()
             a, lp, v, pk, sp, pm = model.act(
                 x, mask, spec_t, hctx_t, hctx_np, amp=self.amp, pick_fn=self.net.pick_roll
             )
@@ -128,16 +170,11 @@ class RolloutCollector:
             pk_np = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
 
             total_actions += len(a_np)
-            for aid in a_np.tolist():
-                aname = ACTIONS[aid]
-                if aname == "PLAY" or aname.startswith("PLAY_"):
-                    act_play += 1
-                elif aid == _DISCARD_ID:
-                    act_disc += 1
-                elif aname.startswith(("JOKER_", "REORDER")):
-                    act_jmove += 1
-                elif aname.startswith(("BUY", "REROLL", "END_SHOP", "REDEEM", "OPEN", "PICK", "SKIP_PACK")):
-                    act_shop += 1
+            cats = np.bincount(_ACTION_CAT[a_np], minlength=5)
+            act_play += int(cats[1])
+            act_disc += int(cats[2])
+            act_jmove += int(cats[3])
+            act_shop += int(cats[4])
 
             rseeds = self.curriculum.random_seeds(self.seed_rng)
             o, r, term, trunc, info = self.env.step(a_np, pk_np, reset_seeds=rseeds)
@@ -154,7 +191,8 @@ class RolloutCollector:
             self.ep_ret += r
             self.prev_round = np.where(done, 0, info["round"])
 
-            for i in np.flatnonzero(done):
+            done_idx = np.flatnonzero(done)
+            for i in done_idx:
                 won = bool(info["won"][i])
                 end_ante = int(info["ante"][i])
                 self.curriculum.game_over(i, won, end_ante)
@@ -176,14 +214,20 @@ class RolloutCollector:
             else:
                 self.ep_won_seen = np.where(done, False, self.ep_won_seen)
 
-            games += int(done.sum())
+            games += len(done_idx)
             next_antes = np.maximum(1, info["ante"].astype(np.int32))
-            for i in np.flatnonzero(done):
+            for i in done_idx:
                 next_antes[i] = self.curriculum.cur[i].start_ante
             self.cur_ante[:] = next_antes
 
-            x, mask, spec_t, hctx_t, hctx_np = self.inputs = self._build_inputs(o, info, update)
+            x, mask, spec_t, hctx_t, hctx_np = self.inputs = self._build_inputs(o, info)
             self.o, self.info = o, info
+
+        if not bool((finite_ok & torch.isfinite(x).all()).item()):
+            for t in range(T):
+                if not bool(torch.isfinite(buf.x[t]).all().item()):
+                    self._raise_nonfinite(buf.x[t], update)
+            self._raise_nonfinite(self.env.obs_buffer, update)
 
         denom = max(1, total_actions)
         return {

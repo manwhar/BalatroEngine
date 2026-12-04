@@ -85,6 +85,7 @@ class TaskCurriculum:
 
         self.cur: list[EpisodeMeta] = [EpisodeMeta(DECKS[0], self.stake, False, 1) for _ in range(self.n)]
         self.nxt: list[EpisodeMeta] = [EpisodeMeta(DECKS[0], self.stake, False, 1) for _ in range(self.n)]
+        self._is_pool = np.zeros(self.n, dtype=bool)
 
         # Rolling statistics split cleanly between Fresh Ante-1 starts and Pool-Seeded starts
         self.fresh_recent: deque[tuple[int, int, str, int]] = deque(maxlen=2000)
@@ -97,7 +98,7 @@ class TaskCurriculum:
 
     @property
     def cur_is_pool_mask(self) -> np.ndarray:
-        return np.array([m.is_pool for m in self.cur], dtype=bool)
+        return self._is_pool
 
     def _assign_next(self, i: int) -> None:
         if self.pool is not None and self.points and self.rng.random() < self.start_frac:
@@ -124,6 +125,7 @@ class TaskCurriculum:
         for i in range(self.n):
             self._assign_next(i)
             self.cur[i] = self.nxt[i]
+            self._is_pool[i] = self.cur[i].is_pool
 
     def after_reset(self) -> None:
         """Schedules episode 1 (`nxt`) immediately after initial `env.reset()`."""
@@ -150,6 +152,7 @@ class TaskCurriculum:
             self.stake_recent[st_i].append(w_int)
             self.stake_games_total[st_i] += 1
         self.cur[i] = self.nxt[i]
+        self._is_pool[i] = self.cur[i].is_pool
         self._assign_next(i)
         return finished
 

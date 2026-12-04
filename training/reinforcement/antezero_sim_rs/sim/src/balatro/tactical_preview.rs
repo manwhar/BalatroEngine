@@ -7,13 +7,12 @@
 //! hints) at every combat decision.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
 
 use super::hand_eval::MAX_HAND;
 use super::order_mask::order_may_matter;
 use crate::actions::Action;
-use crate::card::CardMask;
-use crate::data::{Enhancement, Seal};
+use crate::card::{CardMask, Kind};
+use crate::data::{BlindKind, Enhancement, Joker, Seal};
 use crate::game::{Game, Scratch, State};
 use crate::num;
 use crate::obs::Scenarios;
@@ -29,7 +28,7 @@ pub const TACTICAL_CTX_F: usize = 8 + MAX_HAND;
 /// Number of scenarios evaluated when a play or state depends on chance/hidden cards.
 const TACTICAL_SAMPLES: usize = 4;
 /// Maximum total play simulations per step across all hand types.
-const MAX_TOTAL_SIM: usize = 16;
+const MAX_TOTAL_SIM: usize = 12;
 /// Minimum capped score ratio (each + 1) to report a joker reorder gain.
 const MIN_REORDER_GAIN: f64 = 1.01;
 /// Maximum jokers for which the exact single-move oracle runs.
@@ -53,7 +52,6 @@ struct EvalCandidate {
 	chance: bool,
 	econ_delta: f64,
 	held_value: f64,
-	side: SideSummary,
 }
 
 #[inline]
@@ -79,6 +77,37 @@ fn held_card_value(g: &Game, nh: usize, played_mask: CardMask) -> f64 {
 		}
 	}
 	(score / 5.0).clamp(0.0, 2.0)
+}
+
+/// Conservative check for whether playing a hand can change `$` during `preview_hand`,
+/// allowing non-econ rounds to skip expensive full-chain `preview_hand` rollouts.
+fn may_change_dollars_on_play(g: &Game, nh: usize) -> bool {
+	if g.blind.kind == Some(BlindKind::Tooth) {
+		return true;
+	}
+	if g.areas.hand.cards.iter().take(nh).any(|c| {
+		!c.core.debuff
+			&& !c.core.face_down
+			&& (c.seal == Some(Seal::Gold) || c.enhancement == Enhancement::Lucky)
+	}) {
+		return true;
+	}
+	g.areas.jokers.iter().any(|j| {
+		!j.core.debuff
+			&& matches!(
+				j.kind,
+				Kind::Joker(
+					Joker::Business
+						| Joker::RoughGem
+						| Joker::Ticket
+						| Joker::Matador
+						| Joker::TodoList
+						| Joker::ReservedParking
+						| Joker::Blueprint
+						| Joker::Brainstorm
+				)
+			)
+	})
 }
 
 /// Evaluates full `preview_hand` side effects & cash delta on scenario 0.
@@ -129,7 +158,7 @@ fn shortlist_per_hand_type(
 	let mut tier1: Vec<(usize, CardMask)> = Vec::with_capacity(N_HAND_TYPES);
 	let mut tier2: Vec<(usize, CardMask)> = Vec::with_capacity(N_HAND_TYPES);
 	let mut top_cores: Vec<CardMask> = Vec::with_capacity(N_HAND_TYPES);
-	let mut seen_masks: HashSet<CardMask> = HashSet::with_capacity(MAX_TOTAL_SIM * 2);
+	let mut seen_masks: Vec<CardMask> = Vec::with_capacity(MAX_TOTAL_SIM * 2);
 
 	for (ht, group) in by_type.iter_mut().enumerate() {
 		if group.is_empty() {
@@ -141,11 +170,13 @@ fn shortlist_per_hand_type(
 				.then(a.mask.len().cmp(&b.mask.len()))
 				.then(a.mask.cmp(&b.mask))
 		});
-		let mut seen_cores = HashSet::new();
+		let mut first_core: Option<(crate::data::HandType, CardMask)> = None;
 		let mut picked = 0usize;
 		for r in group.iter() {
-			if seen_cores.insert(r.core) && seen_masks.insert(r.mask) {
+			if r.core != first_core && !seen_masks.contains(&r.mask) {
+				seen_masks.push(r.mask);
 				if picked == 0 {
+					first_core = r.core;
 					tier1.push((ht, r.mask));
 					top_cores.push(r.mask);
 				} else {
@@ -163,9 +194,8 @@ fn shortlist_per_hand_type(
 	for km in kicker_plays(&view.areas, &top_cores[..top_cores.len().min(6)], nh) {
 		if !seen_masks.contains(&km) && legal.contains(&Action::Play(km)) {
 			let r = rough_score(&view.areas, &view.blind, &view.hands, km, flags);
-			if let Some((ht, _)) = r.core
-				&& seen_masks.insert(km)
-			{
+			if let Some((ht, _)) = r.core {
+				seen_masks.push(km);
 				tier2.push((ht as usize, km));
 			}
 		}
@@ -266,6 +296,7 @@ pub(super) fn write_tactical_preview(
 
 	let mut candidates: [Option<EvalCandidate>; N_HAND_TYPES] = [None; N_HAND_TYPES];
 	let mut n_lethal = 0usize;
+	let has_econ = may_change_dollars_on_play(scenarios.view(0), nh);
 
 	for ht in 0..N_HAND_TYPES {
 		let Some((mask, s0, chance)) = best_s0[ht] else {
@@ -292,7 +323,11 @@ pub(super) fn write_tactical_preview(
 		if lethal {
 			n_lethal += 1;
 		}
-		let (side, econ_delta) = side_and_econ(&mut scratch, &scenarios, mask, None);
+		let econ_delta = if has_econ {
+			side_and_econ(&mut scratch, &scenarios, mask, None).1
+		} else {
+			0.0
+		};
 		let held_value = held_card_value(g, nh, mask);
 
 		let row = &mut play_out[ht * PLAY_PREVIEW_F..(ht + 1) * PLAY_PREVIEW_F];
@@ -314,7 +349,6 @@ pub(super) fn write_tactical_preview(
 			chance,
 			econ_delta,
 			held_value,
-			side,
 		});
 	}
 
@@ -383,8 +417,9 @@ pub(super) fn write_tactical_preview(
 		}
 
 		if let Some((mv, m_capped, m_min)) = top_move {
+			let (base_side, _) = side_and_econ(&mut scratch, &scenarios, best.mask, None);
 			let (moved_side, _) = side_and_econ(&mut scratch, &scenarios, best.mask, Some(mv));
-			if moved_side == best.side {
+			if moved_side == base_side {
 				let gain_log = ((m_capped + 1.0) / (curr_capped + 1.0))
 					.ln()
 					.clamp(0.0, 4.0);
