@@ -316,41 +316,43 @@ class ExItConfig:
 
     # Outer loop cycles
     cycles: int = 10
-    games_per_cycle: int = 2000
-    concurrent_games: int = 128
-    max_search_workers: int = 1024
-    max_steps_per_game: int = 1200
+    games_per_cycle: int = 512
+    concurrent_games: int = 256
+    max_search_workers: int = 2048
+    max_steps_per_game: int = 3000
 
     # Cross-game Gumbel Top-K Sequential Halving & Value-Bootstrapped Shop Search
     search_rounds: bool = True
     search_shops: bool = True
-    gumbel_m: int = 16
+    gumbel_m: int = 10
     round_sim_budget: int = 48
     shop_sim_budget: int = 64
-    shop_horizon_blinds: int = 4
+    shop_horizon_blinds: int = 2
     round_samples: int = 4
-    min_worlds: int = 2
+    min_worlds: int = 4
     max_final_worlds: int = 16
-    round_max_steps: int = 60
-    shop_max_steps: int = 200
+    round_max_steps: int = 32
+    shop_max_steps: int = 110
     c_visit: float = 50.0
-    c_scale: float = 1.0
-    risk_gate_during_selfplay: bool = False
+    c_scale: float = 2.0
+    risk_gate_during_selfplay: bool = True
     value_source: str = "auto"
+    lp_prior_mix: float = 0.005
+    q_span_floor: float = 0.0
 
     # Replay dataset & prioritized distillation
     replay_capacity: int = 500_000
-    replay_alpha: float = 0.6
+    replay_alpha: float = 0.3
     replay_beta: float = 0.4
     replay_save: bool = True
     min_replay_to_train: int = 4096
 
-    distill_steps_per_cycle: int = 400
+    distill_steps_per_cycle: int = 200
     batch_size: int = 2048
     microbatch_size: int = 512
     optimizer: str = "muon"
-    lr: float = 5e-5
-    lr_floor: float = 1e-5
+    lr: float = 2e-5
+    lr_floor: float = 5e-6
     muon_wd: float = 0.05
     weight_decay: float = 0.0
     embed_adam: bool = True
@@ -360,16 +362,18 @@ class ExItConfig:
     value_weight: float = 0.5
     aux_coef: float = 0.25
     ent_reg: float = 0.002
+    distill_anchor_kl: float = 0.05
+    distill_rollback_drop: float = 0.03
 
     # Interleaved short on-policy P(win) PPO fine-tuning between distillation cycles
-    ppo_updates_per_cycle: int = 25
+    ppo_updates_per_cycle: int = 12
     ppo_num_envs: int = 512
     ppo_num_steps: int = 64
     ppo_minibatch_size: int = 4096
     ppo_microbatch_size: int = 4096
-    ppo_lr: float = 2.5e-5
+    ppo_lr: float = 1.5e-5
     ppo_gae_lambda: float = 0.98
-    ppo_anchor_kl: float = 0.02
+    ppo_anchor_kl: float = 0.05
     share_ctl: bool = True
 
     critic_type: str = "hl_gauss"

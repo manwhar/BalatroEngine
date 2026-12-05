@@ -658,7 +658,7 @@ class Policy(nn.Module):
         lo_, hi_, el_ = spec_t.gather(1, vi.clamp(min=0)[:, None, None].expand(-1, 1, 3)).squeeze(1).unbind(1)
         hi_ = torch.where(vi >= 0, hi_, torch.full_like(hi_, -1))
         tgt = torch.where((vi >= 0) & (hi_ >= 0), self.sel_ht[vi.clamp(min=0)], -1)
-        msk = HS.HandMasker(hctx_t, tgt, boss=True, ctx_host=hctx_np)
+        msk = HS.HandMasker(hctx_t, tgt, boss=True, ctx_host=hctx_np) if bool((tgt >= 0).any().item()) else None
         with torch.autocast("cuda", torch.bfloat16, enabled=amp and x.device.type == "cuda"):
             pk, lp_pk, _, pm_ = pick_fn(
                 out[2].float(),

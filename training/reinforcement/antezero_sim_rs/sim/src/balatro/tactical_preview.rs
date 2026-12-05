@@ -12,7 +12,7 @@ use super::hand_eval::MAX_HAND;
 use super::order_mask::order_may_matter;
 use crate::actions::Action;
 use crate::card::{CardMask, Kind};
-use crate::data::{BlindKind, Enhancement, Joker, Seal};
+use crate::data::{BlindKind, Enhancement, HandType, Joker, Rank, Seal};
 use crate::game::{Game, Scratch, State};
 use crate::num;
 use crate::obs::Scenarios;
@@ -59,21 +59,40 @@ fn nan_to_zero(x: f64) -> f64 {
 	if x.is_nan() { 0.0 } else { x }
 }
 
-/// Counts gold/blue-seal/steel cards remaining in hand outside `played_mask`.
+/// Scores Econ/Planet/xMult value retained in hand outside `played_mask`
+/// (`Gold`, `Blue Seal`, `Steel`, `Baron` Kings, `Shoot the Moon` Queens,
+/// amplified by `Mime` and `Red Seal` retriggers).
 fn held_card_value(g: &Game, nh: usize, played_mask: CardMask) -> f64 {
+	let has_joker = |target: Joker| {
+		g.areas
+			.jokers
+			.iter()
+			.any(|j| !j.core.debuff && !j.core.face_down && j.kind == Kind::Joker(target))
+	};
+	let held_mult = if has_joker(Joker::Mime) { 2.0 } else { 1.0 };
+	let has_baron = has_joker(Joker::Baron);
+	let has_stm = has_joker(Joker::ShootTheMoon);
 	let mut score = 0.0f64;
 	for (i, c) in g.areas.hand.cards.iter().enumerate().take(nh) {
 		if played_mask.contains(i) || c.core.face_down || c.core.debuff {
 			continue;
 		}
+		let trig = held_mult + if c.seal == Some(Seal::Red) { 1.0 } else { 0.0 };
 		if c.enhancement == Enhancement::Gold {
-			score += 1.0;
+			score += 1.0 * trig;
 		}
 		if c.seal == Some(Seal::Blue) {
-			score += 1.0;
+			score += 1.0 * held_mult;
 		}
 		if c.enhancement == Enhancement::Steel {
-			score += 0.5;
+			score += 0.5 * trig;
+		}
+		if !c.is_stone() {
+			if has_baron && c.rank == Rank::King {
+				score += 0.75 * trig;
+			} else if has_stm && c.rank == Rank::Queen {
+				score += 0.35 * trig;
+			}
 		}
 	}
 	(score / 5.0).clamp(0.0, 2.0)
@@ -187,6 +206,28 @@ fn shortlist_per_hand_type(
 					break;
 				}
 			}
+		}
+	}
+
+	// Ensure solo un-debuffed 6 enters tier2 on Hand 1 when Sixth Sense is active.
+	if g.round.hands_played < 0.5
+		&& g.areas
+			.jokers
+			.iter()
+			.any(|j| !j.core.debuff && !j.core.face_down && j.kind == Kind::Joker(Joker::SixthSense))
+		&& let Some((six_idx, _)) = view
+			.areas
+			.hand
+			.cards
+			.iter()
+			.enumerate()
+			.take(nh)
+			.find(|(_, c)| !c.core.face_down && !c.core.debuff && !c.is_stone() && c.rank == Rank::Six)
+	{
+		let six_mask = CardMask::from_bits(1u32 << six_idx);
+		if !seen_masks.contains(&six_mask) && legal.contains(&Action::Play(six_mask)) {
+			seen_masks.push(six_mask);
+			tier2.insert(0, (HandType::HighCard as usize, six_mask));
 		}
 	}
 
@@ -569,5 +610,41 @@ mod tests {
 		write_tactical_preview(&g, true, &mut pp1, &mut tc1);
 		assert!(pp1.iter().all(|&x| x == 0.0));
 		assert!(tc1.iter().all(|&x| x == 0.0));
+	}
+
+	#[test]
+	fn held_value_accounts_for_baron_king_and_mime() {
+		let mut g = Game::new_run("TAC_HELD", Back::Red, Stake::White);
+		g.inject(Inject::joker(Joker::Baron));
+		g.inject(Inject::joker(Joker::Mime));
+		g.step(Action::SelectBlind).unwrap();
+		g.areas.hand.cards[0].rank = Rank::Ace;
+		g.areas.hand.cards[1].rank = Rank::King;
+		g.areas.hand.cards[1].seal = Some(Seal::Red);
+		let v_with_baron = held_card_value(&g, g.areas.hand.cards.len(), CardMask::from_bits(1));
+		let v_playing_king = held_card_value(&g, g.areas.hand.cards.len(), CardMask::from_bits(2));
+		assert!(
+			v_with_baron > v_playing_king,
+			"Holding Red-Seal King with Baron+Mime ({v_with_baron}) must outweigh holding only Ace ({v_playing_king})"
+		);
+	}
+
+	#[test]
+	fn sixth_sense_shortlists_solo_six_on_hand_one() {
+		let mut g = Game::new_run("TAC_SIXTH", Back::Red, Stake::White);
+		g.inject(Inject::joker(Joker::SixthSense));
+		g.step(Action::SelectBlind).unwrap();
+		for c in &mut g.areas.hand.cards {
+			c.rank = Rank::Two;
+			c.suit = Suit::Spades;
+		}
+		g.areas.hand.cards[0].rank = Rank::Ace;
+		g.areas.hand.cards[1].rank = Rank::King;
+		g.areas.hand.cards[2].rank = Rank::Queen;
+		g.areas.hand.cards[3].rank = Rank::Six;
+		let nh = g.areas.hand.cards.len().min(MAX_HAND);
+		let sl = shortlist_per_hand_type(&g, &g, nh);
+		let has_solo_six = sl.iter().any(|&(_, m)| m == CardMask::from_bits(1u32 << 3));
+		assert!(has_solo_six, "Sixth Sense shortlist should include solo 6 on Hand 1");
 	}
 }

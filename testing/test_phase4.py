@@ -14,21 +14,29 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from training.models.io import build_policy
+from training.models import hand_select as HS
+from training.models.io import build_policy, save_checkpoint
+from training.reinforcement.anchor import AnchorPolicy
 from training.reinforcement.config import ExItConfig
 from training.reinforcement.ex_it import distill_batch_loss, run_ex_it
 from training.reinforcement.mcts import (
+    _validate_and_pack_symbolic,
+    build_macro_candidates_batch,
     gumbel_top_k_indices,
+    has_utility_reorder_opp,
     improved_policy_from_q,
     sequential_halving_stages,
+    should_hold_risk_gate,
 )
 from training.reinforcement.replay import SearchReplayDataset
+from training.reinforcement import search as search_mod
 from training.reinforcement.search import (
     BatchedSearchEngine,
     Run95RoundSearch,
+    _RolloutTask,
     evaluate_batched_search,
 )
-from training.sim.env import ACTIONS, BalatroEnv, BalatroVecEnv, DECKS, SEL_FEATURES, obs_layout
+from training.sim.env import ACTION_INDEX, ACTIONS, BalatroEnv, BalatroVecEnv, DECKS, SEL_FEATURES, obs_layout
 
 
 def test_gumbel_mcts_operators() -> None:
@@ -45,10 +53,12 @@ def test_gumbel_mcts_operators() -> None:
     assert len(sel) == 3 and len(set(sel)) == 3
     assert all(mask[a] for a in sel) and 145 in sel
 
-    # Sequential halving schedule stays non-empty and shrinks properly
+    # Sequential halving schedule stays non-empty and never starves final stage below min_worlds
     stages = sequential_halving_stages(16, total_sims=48, min_worlds=2, max_final_worlds=16)
     assert len(stages) >= 3 and stages[0][0] == 16 and stages[-1][0] <= 2
     assert sum(k * w for k, w in stages) >= 48
+    stages_10 = sequential_halving_stages(10, total_sims=64, min_worlds=4, max_final_worlds=16)
+    assert all(w >= 4 for _, w in stages_10) and sum(w for _, w in stages_10) <= 16
 
     # Completed-Q improved policy puts zero mass on illegal actions, sums to 1, and lifts best Q
     pi_imp = improved_policy_from_q(
@@ -336,8 +346,460 @@ def test_ex_it_end_to_end_cycle() -> None:
     print(f"PASS: test_ex_it_end_to_end_cycle (distill loss {m0['loss']:.4f} -> {m1['loss']:.4f}, replay={res['replay_size']})")
 
 
+def _make_joker_json(key: str, sort_id: int, extra: dict | None = None) -> dict:
+    ab = {
+        "couponed": False,
+        "eternal": False,
+        "extra_value": 0,
+        "hands_played_at_create": 0,
+        "mult": 0,
+        "queue_negative_removal": False,
+        "rental": False,
+        "set": "Joker",
+        "x_mult": 1,
+    }
+    if extra is not None:
+        ab["extra"] = extra
+    return {
+        "ability": ab,
+        "added_to_deck": True,
+        "base_cost": 5,
+        "cost": 5,
+        "debuff": False,
+        "edition": None,
+        "extra_cost": 0,
+        "facing": "front",
+        "key": key,
+        "sell_cost": 2,
+        "sort_id": sort_id,
+    }
+
+
+def test_symbolic_macro_candidates_and_utility_reorders() -> None:
+    import json
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, _ = obs_layout()
+    gmap = {n: (o, r, c) for n, o, r, c in groups}
+    net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss", aux_heads=True, embed_from="", len_buckets=1)
+    net.model.eval()
+    rng = np.random.default_rng(123)
+
+    # 1. Prior smoothing + Q-span normalization rescues collapsed -18 priors when Q gap >= +0.08
+    n_act = len(ACTIONS)
+    mask = np.zeros(n_act, dtype=bool)
+    mask[[0, 2, 3]] = True
+    collapsed_lp = np.full(n_act, -1e9, dtype=np.float64)
+    collapsed_lp[2] = np.log(0.999999)
+    collapsed_lp[3] = -18.0
+    collapsed_lp[0] = -18.0
+    pi_discovered = improved_policy_from_q(
+        collapsed_lp,
+        mask,
+        v_prior=0.40,
+        cand_actions=[2, 3, 0],
+        cand_q=[0.40, 0.50, 0.38],
+        cand_visits=[8, 8, 2],
+        c_visit=50.0,
+        c_scale=1.0,
+        prior_mix=0.03,
+        q_span_floor=0.12,
+    )
+    # Prior smoothing + c_scale=2.0 (raw Q advantage, q_span_floor=0.0) overrides collapsed -8 prior when Q gap=+0.08
+    pi_discovered_raw = improved_policy_from_q(
+        collapsed_lp,
+        mask,
+        v_prior=0.40,
+        cand_actions=[2, 3, 0],
+        cand_q=[0.40, 0.49, 0.38],
+        cand_visits=[8, 8, 2],
+        c_visit=50.0,
+        c_scale=2.0,
+        prior_mix=0.005,
+        q_span_floor=0.0,
+    )
+    assert pi_discovered_raw[3] > 0.70, f"Raw +0.09 P(win) with c_scale=2.0 must override -8 prior, got {pi_discovered_raw[[0,2,3]]}"
+    # Noise jitter (<0.02) with c_scale=2.0, q_span_floor=0.0 must NOT flip a confident 50% prior
+    pi_no_flip = improved_policy_from_q(
+        np.where(mask, np.array([np.log(0.49) if i == 2 else (np.log(0.49) if i == 0 else np.log(0.02)) for i in range(n_act)]), -1e9),
+        mask,
+        v_prior=0.50,
+        cand_actions=[2, 3, 0],
+        cand_q=[0.50, 0.515, 0.49],
+        cand_visits=[4, 4, 4],
+        c_visit=50.0,
+        c_scale=2.0,
+        prior_mix=0.005,
+        q_span_floor=0.0,
+    )
+    assert pi_no_flip[2] > pi_no_flip[3], f"Tiny +0.015 MC jitter must not beat strong prior, got {pi_no_flip[[0,2,3]]}"
+
+    # 2. Construct live states via state_json for BlindSelect utility reorder (Blueprint + Burglar on Boss),
+    #    and Combat (DNA + Sixth Sense + Trading Card + Square Joker + Blueprint -> Mail)
+    env_blind = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True)
+    env_combat = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True)
+    try:
+        # Set env_blind directly at Boss BlindSelect with [Jolly, Blueprint, Burglar] (no Skip/Reroll legal)
+        env_blind.reset(seed=77)
+        st_b = json.loads(env_blind.state_json())
+        st_b["jokers"] = [
+            _make_joker_json("j_blueprint", 9001),
+            _make_joker_json("j_jolly", 9002),
+            _make_joker_json("j_burglar", 9003),
+        ]
+        st_b["blind_on_deck"] = "Boss"
+        st_b["blind_states"] = {"Small": "Skipped", "Big": "Skipped", "Boss": "Select"}
+        _, inf_b = env_blind.load_state_json(json.dumps(st_b), auto_advance=False)
+        assert env_blind.status()[0] == "BlindSelect"
+        assert has_utility_reorder_opp(env_blind.obs_buffer, gmap)
+        mode_b = BatchedSearchEngine._classify_state(
+            "BlindSelect",
+            inf_b["action_mask"].astype(bool),
+            False,
+            False,
+            search_rounds=True,
+            search_shops=True,
+            obs_row=env_blind.obs_buffer,
+            gmap=gmap,
+        )
+        assert mode_b == "shop", f"Boss BlindSelect with Blueprint->Burglar reorder opp must classify as searchable, got {mode_b}"
+
+        # Combat state with [Blueprint, Mail, DNA, Sixth Sense, Trading Card, Square Joker] + rank-6 & Red Seal King
+        env_combat.reset(seed=88)
+        env_combat.step((ACTION_INDEX["SELECT_BLIND"], []))
+        st_c = json.loads(env_combat.state_json())
+        st_c["joker_limit"] = 6
+        st_c["joker_real_limit"] = 6
+        st_c["jokers"] = [
+            _make_joker_json("j_jolly", 9101),
+            _make_joker_json("j_blueprint", 9102),
+            _make_joker_json("j_dna", 9103),
+            _make_joker_json("j_sixth_sense", 9104),
+            _make_joker_json("j_trading", 9105),
+            _make_joker_json("j_square", 9106, extra={"chips": 0}),
+        ]
+        # Ensure hand has rank 6 (slot 0) and high cards
+        st_c["hand"][0]["rank"] = 6
+        st_c["hand"][0]["suit"] = "Spades"
+        st_c["hand"][0]["card"] = "S_6"
+        st_c["hand"][1]["rank"] = 13
+        st_c["hand"][1]["suit"] = "Hearts"
+        st_c["hand"][1]["card"] = "H_K"
+        st_c["hand"][1]["seal"] = "Red"
+        _, inf_c = env_combat.load_state_json(json.dumps(st_c), auto_advance=False)
+        assert env_combat.status()[0] == "SelectingHand"
+
+        envs = [env_blind, env_combat]
+        infs = [inf_b, inf_c]
+        raw_np = np.stack([e.obs_buffer for e in envs], axis=0)
+        sel_np = np.stack([e._selbuf for e in envs], axis=0)
+        mask_np = np.stack([inf["action_mask"] for inf in infs], axis=0).astype(bool)
+        spec_np = np.stack([inf["sel_spec"] for inf in infs], axis=0)
+        hctx_np = np.stack([inf["hand_ctx"] for inf in infs], axis=0)
+
+        x_t = torch.cat([torch.from_numpy(raw_np).to(dev), torch.from_numpy(sel_np).to(dev)], dim=1)
+        mask_t = torch.from_numpy(mask_np).to(dev)
+        spec_t = torch.from_numpy(spec_np).to(dev).long()
+        hctx_t = torch.from_numpy(hctx_np).to(dev)
+
+        logits, _, hand_h, glob_h, hand_info, joker_h = net.model(x_t, extra=True)
+        lp_a, _ = net.model.action_dist(logits, glob_h, mask_t)
+        cands_batch, _ = build_macro_candidates_batch(
+            net.model,
+            x_t,
+            mask_t,
+            spec_t,
+            hctx_t,
+            hctx_np,
+            lp_a,
+            hand_h,
+            glob_h,
+            hand_info,
+            joker_h,
+            is_combat=[False, True],
+            top_m=16,
+            samples_per_state=2,
+            rng=rng,
+            gmap=gmap,
+        )
+
+        # Verify BlindSelect candidate list contains REORDER_JOKERS placing Blueprint before Burglar
+        reorder_id = ACTION_INDEX["REORDER_JOKERS"]
+        blind_reorders = [c for c in cands_batch[0] if c.action == reorder_id]
+        assert blind_reorders, "BlindSelect candidates missing Blueprint->Burglar REORDER_JOKERS"
+        assert should_hold_risk_gate(raw_np[1], ACTION_INDEX["PLAY"], (0, 1, 2, 3, 4), gmap)
+
+        # Verify Combat candidate list injects 1-card DNA/SixthSense PLAY, 1-card Trading DISCARD, 4-card Square PLAY, REORDER->DNA
+        combat_cands = cands_batch[1]
+        play_id = ACTION_INDEX["PLAY"]
+        disc_id = ACTION_INDEX["DISCARD"]
+        assert any(c.action == play_id and len(c.picks) == 1 for c in combat_cands), f"Missing 1-card PLAY in {combat_cands}"
+        assert any(c.action == play_id and c.picks == (0,) for c in combat_cands), f"Missing solo-6 Sixth Sense PLAY in {combat_cands}"
+        assert any(c.action == disc_id and len(c.picks) == 1 for c in combat_cands), f"Missing 1-card Trading DISCARD in {combat_cands}"
+        assert any(c.action == play_id and len(c.picks) == 4 for c in combat_cands), f"Missing 4-card Square PLAY in {combat_cands}"
+        assert any(c.action == reorder_id for c in combat_cands), f"Missing Blueprint->DNA REORDER in {combat_cands}"
+
+        # Verify bit-exact step legality AND finite pick_CE loss on every injected candidate
+        for cand in combat_cands:
+            snap = env_combat.clone_env()
+            try:
+                _, _, _, _, step_inf = snap.step((cand.action, list(cand.picks)))
+                assert int(step_inf.get("illegal", 0)) == 0, f"Injected candidate was illegal: {cand}"
+            finally:
+                snap.close()
+
+        # Check batch distill loss against injected symbolic picks works without NaNs
+        best_sym = next(c for c in combat_cands if c.action == play_id and len(c.picks) == 1)
+        pk5 = torch.full((1, 5), -1, device=dev, dtype=torch.long)
+        for j, pv in enumerate(best_sym.picks[:5]):
+            pk5[0, j] = pv
+        pm5 = torch.tensor([best_sym.pick_masks], device=dev, dtype=torch.int32)
+        sp4 = torch.tensor([best_sym.sel_spec], device=dev, dtype=torch.long)
+        with torch.no_grad():
+            net.model.eval()
+            _, lp_pk, _, _ = net.model.pick_cards(
+                hand_h[1:2].float(),
+                glob_h[1:2].float(),
+                sp4[:, 0],
+                sp4[:, 1],
+                sp4[:, 2],
+                sp4[:, 3],
+                picks=pk5,
+                hand_info=tuple(t[1:2] for t in hand_info),
+                pmask=pm5,
+                joker_h=joker_h[1:2].float(),
+                return_match=True,
+                set_invariant=True,
+            )
+            assert torch.isfinite(lp_pk).all(), f"Non-finite pick log-prob on injected symbolic candidate: {lp_pk}"
+    finally:
+        env_blind.close()
+        env_combat.close()
+    print("PASS: test_symbolic_macro_candidates_and_utility_reorders")
+
+
+def test_roundeval_cashout_investment_payout_in_leaf() -> None:
+    import json
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, _ = obs_layout()
+    gmap = {n: (o, r, c) for n, o, r, c in groups}
+    sc_off = gmap["scalars"][0]
+    net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss", aux_heads=True, embed_from="", len_buckets=1)
+    net.model.eval()
+
+    env = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True)
+    captured_obs: list[torch.Tensor] = []
+    orig_pred = search_mod.predict_pwin_from_obs
+
+    def capture_pred(model, obs_l, **kwargs):
+        captured_obs.append(obs_l.detach().cpu())
+        return orig_pred(model, obs_l, **kwargs)
+
+    eng = BatchedSearchEngine(
+        net,
+        dev,
+        max_workers=64,
+        threads=2,
+        shop_horizon_blinds=1,
+        round_max_steps=32,
+        shop_max_steps=110,
+        seed=42,
+    )
+    try:
+        env.reset(seed=91)
+        st = json.loads(env.state_json())
+        st["ante"] = 1
+        st["dollars"] = 4
+        st["blind_tags"]["Small"] = "tag_investment"
+        st["blind_tags"]["Big"] = "tag_handy"
+        st["jokers"] = [_make_joker_json("j_jolly", 9202)]
+        env.load_state_json(json.dumps(st), auto_advance=False)
+        # Earn tag_investment cleanly via SKIP_BLIND on Small, skip Big, then enter Boss SelectingHand
+        env.step((ACTION_INDEX["SKIP_BLIND"], []))
+        env.step((ACTION_INDEX["SKIP_BLIND"], []))
+        env.step((ACTION_INDEX["SELECT_BLIND"], []))
+        st_boss = json.loads(env.state_json())
+        assert env.status()[0] == "SelectingHand"
+        st_boss["blind"]["chips"] = 10.0  # Guaranteed 1-card clear -> pauses at Boss RoundEval
+        _, inf_boss = env.load_state_json(json.dumps(st_boss), auto_advance=False)
+        dollars_pre = float(env.obs_buffer[sc_off + 12])
+
+        search_mod.predict_pwin_from_obs = capture_pred
+        res = eng._run_rollout_tasks(
+            [
+                _RolloutTask(
+                    game_slot=0,
+                    cand_idx=0,
+                    action=ACTION_INDEX["PLAY"],
+                    picks=(0,),
+                    world_idx=0,
+                    world_seed=12345,
+                    mode="shop",
+                    max_steps=16,
+                    shop_horizon_blinds=1,
+                )
+            ],
+            [env],
+        )
+        assert (0, 0) in res and len(res[(0, 0)]) == 1
+        assert captured_obs, "Expected non-terminal leaf evaluation after Boss clear & CASH_OUT"
+        leaf_sc = captured_obs[0][0, sc_off : sc_off + 48]
+        st_idx = int(torch.argmax(leaf_sc[:10]).item())
+        leaf_dlr = float(leaf_sc[12].item())
+        assert st_idx != 2, f"Leaf stopped pre-cashout on RoundEval (st_idx=2); expected post-CASH_OUT Shop"
+        assert leaf_dlr >= dollars_pre + 25.0, (
+            f"Expected >= ${dollars_pre + 25.0:.1f} after +$25 Investment Tag cashout, got ${leaf_dlr:.1f}"
+        )
+    finally:
+        search_mod.predict_pwin_from_obs = orig_pred
+        eng.close()
+        env.close()
+    print(f"PASS: test_roundeval_cashout_investment_payout_in_leaf (post-cashout dollars=${leaf_dlr:.1f})")
+
+
+def test_distill_target_anchor_baseline_and_fast_masker() -> None:
+    from unittest.mock import patch
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, obs_size = obs_layout()
+    net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss", aux_heads=True, embed_from="", len_buckets=1)
+    net.model.eval()
+
+    # 1. Policy.act msk=None fast-path bit-parity on non-hand-constrained states (BlindSelect / Shop)
+    e_shop = BalatroEnv(deck="b_red", stake=8, reorder_mask=True)
+    try:
+        _, inf_s = e_shop.reset(seed=5)
+        raw_t = torch.from_numpy(e_shop.full_obs[None]).to(dev)
+        mask_t = torch.from_numpy(inf_s["action_mask"][None]).to(dev)
+        spec_t = torch.from_numpy(inf_s["sel_spec"][None]).to(dev).long()
+        hctx_np = inf_s["hand_ctx"][None]
+        hctx_t = torch.from_numpy(hctx_np).to(dev)
+        with torch.no_grad():
+            a1, lp1, _, pk1, sp1, pm1 = net.model.act(raw_t, mask_t, spec_t, hctx_t, hctx_np, greedy=True)
+            out = net.model(raw_t, extra=True)
+            vi = net.model.sel_vmap[a1]
+            lo_, hi_, el_ = spec_t.gather(1, vi.clamp(min=0)[:, None, None].expand(-1, 1, 3)).squeeze(1).unbind(1)
+            hi_ = torch.where(vi >= 0, hi_, torch.full_like(hi_, -1))
+            tgt = torch.where((vi >= 0) & (hi_ >= 0), net.model.sel_ht[vi.clamp(min=0)], -1)
+            assert not bool((tgt >= 0).any().item())
+            full_msk = HS.HandMasker(hctx_t, tgt, boss=True, ctx_host=hctx_np)
+            pk2, _, _, pm2 = net.model.pick_cards(
+                out[2].float(), out[3].float(), vi, lo_, hi_, el_, hand_info=out[4], masker=full_msk, record=True, joker_h=out[5].float(), greedy=True
+            )
+            assert torch.equal(pk1, pk2) and torch.equal(pm1, pm2)
+    finally:
+        e_shop.close()
+
+    # 2. SearchResult decouples distill_action/distill_picks matching argmax(pi_improved)
+    e_rnd = BalatroEnv(deck="b_red", stake=1, reorder_mask=True)
+    try:
+        e_rnd.reset(seed=17)
+        _, _, _, _, inf_r = e_rnd.step((ACTION_INDEX["SELECT_BLIND"], []))
+        eng = BatchedSearchEngine(net, dev, max_workers=64, threads=2, use_gumbel_noise=True, risk_gate=False, seed=7)
+        try:
+            sr = eng.search_batch([e_rnd], [inf_r], [1], [1])[0]
+            legal_m = inf_r["action_mask"].astype(bool)
+            pi_arg = int(np.argmax(np.where(legal_m, sr.pi_improved, -1e9)))
+            assert sr.distill_action == pi_arg
+            assert sr.distill_picks is not None and sr.distill_sel_spec is not None and sr.distill_pick_masks is not None
+        finally:
+            eng.close()
+    finally:
+        e_rnd.close()
+
+    # 3. AnchorPolicy KL inside distill_batch_loss starts ~0 and grows on policy drift
+    obs_dim = obs_size + len(SEL_FEATURES)
+    ds = SearchReplayDataset(capacity=32, obs_dim=obs_dim, n_actions=len(ACTIONS))
+    B = 8
+    msk_b = np.zeros((B, len(ACTIONS)), dtype=bool)
+    msk_b[:, [0, 1, 2]] = True
+    pi_b = np.zeros((B, len(ACTIONS)), dtype=np.float32)
+    pi_b[:, 0] = 0.90
+    pi_b[:, 1] = 0.10
+    ds.add_batch(
+        obs=np.zeros((B, obs_dim), dtype=np.float32),
+        mask=msk_b,
+        pi_search=pi_b,
+        action=np.zeros(B, dtype=np.int32),
+        sel_spec=np.full((B, 4), -1, dtype=np.int32),
+        picks=np.full((B, 5), -1, dtype=np.int8),
+        pick_masks=np.zeros((B, 5), dtype=np.int32),
+        z_win=np.ones(B, dtype=np.float32),
+        z_ante=np.ones(B, dtype=np.float32),
+        z_dlr=np.ones(B, dtype=np.float32),
+        dlr_mask=np.ones(B, dtype=np.float32),
+        q_search=np.ones(B, dtype=np.float32),
+        v_prior=np.full(B, 0.5, dtype=np.float32),
+        overrode=np.zeros(B, dtype=bool),
+    )
+    mb = ds.sample(B, np.random.default_rng(0), dev)
+    anch = AnchorPolicy.from_model(net.model)
+    net.model.train()
+    opt = torch.optim.Adam(net.model.parameters(), lr=2e-4)
+    _, m0 = distill_batch_loss(net.model, mb, anchor=anch, anchor_kl_coef=0.05)
+    assert m0["anchor_kl"] < 1e-4, f"Initial anchor KL vs clone must be ~0, got {m0['anchor_kl']}"
+    for _ in range(3):
+        opt.zero_grad()
+        l_a, m1 = distill_batch_loss(net.model, mb, anchor=anch, anchor_kl_coef=0.05)
+        l_a.backward()
+        opt.step()
+    assert m1["anchor_kl"] > 0.0
+
+    # 4. Cycle-0 baseline floor + post-distill rollback guardrail preserves best.pt
+    with tempfile.TemporaryDirectory() as tmp:
+        eval_seq = iter(
+            [
+                {"greedy_win": 0.50, "greedy_ante": 6.0, "greedy_per_deck": {}},  # Cycle 0 baseline -> best=0.50
+                {"greedy_win": 0.42, "greedy_ante": 5.0, "greedy_per_deck": {}},  # Cycle 1 post-distill drop >3% -> rollback!
+            ]
+        )
+        cfg = ExItConfig(
+            name="rb_guard",
+            weights="",
+            run_root=tmp,
+            preset="d256",
+            stake=1,
+            stake_only=1,
+            cycles=1,
+            games_per_cycle=2,
+            concurrent_games=2,
+            max_search_workers=64,
+            max_steps_per_game=25,
+            gumbel_m=4,
+            round_sim_budget=8,
+            shop_sim_budget=8,
+            shop_horizon_blinds=1,
+            round_samples=1,
+            min_worlds=2,
+            max_final_worlds=4,
+            replay_capacity=256,
+            min_replay_to_train=4,
+            distill_steps_per_cycle=2,
+            batch_size=8,
+            microbatch_size=8,
+            ppo_updates_per_cycle=2,
+            eval_every_cycles=1,
+            eval_episodes=15,
+            env_threads=2,
+            bf16=(dev.type == "cuda"),
+            device=str(dev),
+        )
+        with patch("training.reinforcement.ex_it.evaluate_policy", side_effect=lambda *a, **kw: next(eval_seq)):
+            res_rb = run_ex_it(cfg)
+        assert res_rb["last_row"].get("rolled_back") == 1.0
+        assert "ppo_ev" not in res_rb["last_row"]
+        best_blob = torch.load(res_rb["best_checkpoint"], map_location="cpu", weights_only=False)
+        assert abs(float(best_blob["state"]["best_win"]) - 0.50) < 1e-6
+
+    print("PASS: test_distill_target_anchor_baseline_and_fast_masker")
+
+
 if __name__ == "__main__":
     test_gumbel_mcts_operators()
+    test_symbolic_macro_candidates_and_utility_reorders()
+    test_roundeval_cashout_investment_payout_in_leaf()
+    test_distill_target_anchor_baseline_and_fast_masker()
     test_load_slots_and_determinization_hygiene()
     test_batched_search_engine_round_and_shop()
     test_replay_dataset_and_bf16_safety()

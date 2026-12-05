@@ -193,6 +193,7 @@ Once win rate passes `~85–90%`, uniform random seeds spend 90% of compute on e
   - **Next activation step (once active background training stops):** run `cd training/reinforcement/antezero_sim_rs/sim/py && maturin develop --release` to install the `8640`-dim wheel, then warm-start Phase 2 PPO (`--weights training/weights/<run>/best.pt --critic-type hl_gauss --aux-heads ...`) toward **`~60–65%` greedy**.
 - [x] **Phase 3 (`P(win)` Objective):** Implemented `--pwin-mode`, `reward_blind` annealing in `RolloutCollector`, `endless_ante=8`, `gae_lambda=0.98`, and frozen `AnchorPolicy` KL transition guardrail (`training/reinforcement/anchor.py`, `testing/test_phase3.py` 4/4 pass). Activate once Phase 2 crosses **`>= 45%`** fixed-seed Gold greedy (`python -m training.train_rl --name rl_phase3_pwin --weights training/weights/rl_<phase2_run>/best.pt --pwin-mode --share-ctl --start-frac 0.05 --start-frac-end 0.0`) → target **`~65–72%` greedy**.
 - [x] **Phase 4 (Batched Shop+Round Expert Iteration):** Implemented `BalatroVecEnv.load_slots` (`balatro.rs`), Gumbel AlphaZero operators & macro-actions ([mcts.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/mcts.py)), cross-game multiplexed `BatchedSearchEngine` with value-bootstrapped short-horizon Shop Search ([search.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/search.py)), `bfloat16` prioritized `SearchReplayDataset` ([replay.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/replay.py)), Expert Iteration + interleaved `P(win)` PPO loop ([ex_it.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/ex_it.py) / `python -m training.train_exit`), and `--search-shop` support in `eval.py` & `live_play.py`. → target **`~85–90%+`**.
+- [x] **Pre-Phase-4 Diagnostic Audit & Search Upgrades ([phase2_4_search_audit.md](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/notes/phase2_4_search_audit.md)):** Diagnosed 450 Gold Stake episodes on `rl_rl_run4_p2/best.pt` (`47.78%`) and 300 on `rl_phase3_pwin_v2/best.pt` (`46.33%`), uncovering `0.0%` blind skipping, `0.0%` Hand-1 `DNA` / Disc-1 `Trading Card`, suppressed `Blueprint`/`Brainstorm` utility positioning (`0.0%–31.6%`), `14.6%–14.9%` lethal clear misses (69% card-pick misses), and collapsed PPO priors overpowering `sigma(Q)`. Fixed via `HandMasker`-validated symbolic combat/utility macro-candidates + copy-joker permutations (`mcts.py`), `prior_mix=0.03` + `q_span_floor=0.12` Gumbel scaling, Boss `BlindSelect` utility-reorder search & `risk_gate` guard (`search.py`), `kl_prior` replay priority + `max_steps_per_game=3000` (`ex_it.py`, `config.py`), and `held_card_value` + Hand-1 solo-`6` shortlist (`tactical_preview.rs`, pending WSL `maturin develop --release` after active Phase 3 stops).
 - [ ] **Phase 5 (Hard-Seed Mining):** Offline deep-solve lost seeds + replay → **`~95–99%+`**.
 
 ### Useful Commands
@@ -213,9 +214,14 @@ python -m training.reinforcement.eval --weights training/weights/rl_rl_run2/best
 # 5. Benchmark Batched Gumbel Round + Value-Bootstrapped Shop Search
 python -m training.reinforcement.eval --weights training/weights/<run>/best.pt --episodes 150 --seed 200000 --greedy-only --reorder-mask --search --search-shop
 
-# 6. Phase 4 Expert Iteration (once Phase 3 P(win) is ready)
-python -m training.train_exit --name phase4_exit --weights training/weights/rl_phase3_pwin/best.pt --cycles 10 --games-per-cycle 2000 --concurrent-games 128
+# 6. Pre-Phase-4 failure-mode diagnostics & targeted search upgrade verification
+python -m tools.diagnose_failures --weights training/weights/rl_rl_run4_p2/best.pt --episodes 450 --out-json tools/diag_run4_p2.json
+python -m tools.verify_search_upgrades --weights training/weights/rl_phase3_pwin_v2/best.pt --episodes 0
 
-# 7. Watch Mode live inside Balatro (auto-picks latest best exit_/rl_ checkpoint, with Shop+Round Search)
+# 7. Rebuild Rust wheel once active training stops, then launch Phase 4 Expert Iteration
+# cd training/reinforcement/antezero_sim_rs && maturin develop --release && cd ../../..
+python -m training.train_exit --name phase4_exit_v1 --weights training/weights/rl_phase3_pwin_v2/best.pt --cycles 12 --games-per-cycle 1024 --concurrent-games 128 --shop-horizon-blinds 2
+
+# 8. Watch Mode live inside Balatro (auto-picks latest best exit_/rl_ checkpoint, with Shop+Round Search)
 python -m training.live_play --search --search-shop --reorder-mask --watch-weights
 ```

@@ -48,7 +48,7 @@ from .curriculum import TaskCurriculum
 from .eval import evaluate_policy
 from .ppo import PPOTrainer
 from .replay import SearchReplayDataset
-from .search import BatchedSearchEngine
+from .search import BatchedSearchEngine, detect_critic_is_pwin
 
 
 def _symlog_np(x: float) -> float:
@@ -63,10 +63,12 @@ def distill_batch_loss(
     value_weight: float = 0.5,
     aux_coef: float = 0.25,
     ent_reg: float = 0.002,
+    anchor: AnchorPolicy | None = None,
+    anchor_kl_coef: float = 0.0,
     amp: bool = False,
     pick_fn=None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Computes `KL(pi_search || pi_theta) + pick_CE + HL-Gauss(V, z_win) + aux` with IS weights."""
+    """Computes `KL(pi_search || pi_theta) + pick_CE + HL-Gauss(V, z_win) + aux + anchor_KL`."""
     pick_fn = pick_fn or model.pick_cards
     xb = batch["obs"]
     mb_mask = batch["mask"]
@@ -151,11 +153,57 @@ def distill_batch_loss(
         loss_aux = torch.zeros((), device=xb.device, dtype=torch.float32)
 
     mean_ent = (ent_a.float() * w).sum() / w_sum
+
+    # 5. Anchor-policy KL regularizer preventing policy collapse / entropy blowup during off-policy distill
+    if anchor is not None and float(anchor_kl_coef) > 0.0:
+        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+            ref_out = anchor.model(xb, extra=True)
+            ref_logits, _, ref_hand_h, ref_glob_h, ref_hand_info, ref_joker_h = ref_out
+            ref_lp_all, _ = anchor.model.action_dist(ref_logits, ref_glob_h, mb_mask)
+        ref_p_a = torch.where(
+            mb_mask,
+            ref_lp_all.float().exp(),
+            torch.zeros_like(ref_lp_all, dtype=torch.float32),
+        )
+        ref_pos_a = (ref_p_a > 1e-12) & mb_mask
+        act_kl_terms = torch.where(
+            ref_pos_a,
+            ref_p_a * (ref_lp_all.float().clamp(min=-30.0) - lp_all.float().clamp(min=-30.0)),
+            torch.zeros_like(ref_p_a),
+        )
+        loss_anch = (act_kl_terms.sum(dim=1) * w).sum() / w_sum
+
+        if bool(active_pick.any().item()):
+            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+                ref_pick_fn = anchor.pick_fn or anchor.model.pick_cards
+                _, ref_lp_pk, _ = ref_pick_fn(
+                    ref_hand_h.float(),
+                    ref_glob_h.float(),
+                    mb_sp[:, 0],
+                    mb_sp[:, 1],
+                    mb_sp[:, 2],
+                    mb_sp[:, 3],
+                    picks=pk_in,
+                    hand_info=ref_hand_info,
+                    pmask=pm_in,
+                    joker_h=ref_joker_h.float(),
+                    set_invariant=True,
+                )
+            delta_pk = (ref_lp_pk.float() - lp_pk.float()).clamp(-10.0, 10.0)
+            kl_pk_vec = delta_pk.exp() - 1.0 - delta_pk
+            pk_w_anch = w * active_pick.float()
+            loss_anch = loss_anch + 0.5 * ((kl_pk_vec * pk_w_anch).sum() / pk_w_anch.sum().clamp(min=1e-6))
+        anchor_kl_val = float(loss_anch.detach().item())
+    else:
+        loss_anch = torch.zeros((), device=xb.device, dtype=torch.float32)
+        anchor_kl_val = 0.0
+
     total = (
         loss_kl
         + float(pick_weight) * loss_pick
         + float(value_weight) * loss_val
         + float(aux_coef) * loss_aux
+        + float(anchor_kl_coef) * loss_anch
         - float(ent_reg) * mean_ent
     )
 
@@ -170,6 +218,7 @@ def distill_batch_loss(
         "policy_kl": float(loss_kl.detach().item()),
         "pick_ce": float(loss_pick.detach().item()),
         "val_loss": float(loss_val.detach().item()),
+        "anchor_kl": anchor_kl_val,
         "top1_agree": top1_agree,
         "pick_acc": pick_acc,
         "brier": brier,
@@ -217,6 +266,9 @@ def _collect_search_games(
     override_cnt = 0
     search_cnt = 0
     next_gi = 0
+    t_sp0 = time.perf_counter()
+    log_step = min(64, max(16, num_games // 4))
+    next_log_done = log_step if num_games >= 16 else (num_games + 1)
 
     try:
         for s in range(n_conc):
@@ -256,8 +308,14 @@ def _collect_search_games(
                 mask_now = inf["action_mask"].copy().astype(bool)
                 dlr_now = float(inf.get("dollars", 0.0))
 
+                # Record noise-free argmax(pi_improved) action & picks for clean distillation
+                d_act = int(sres.distill_action) if sres.distill_action >= 0 else int(sres.action)
+                d_pks = sres.distill_picks if sres.distill_picks is not None else sres.picks
+                d_spec = sres.distill_sel_spec if sres.distill_sel_spec is not None else sres.sel_spec
+                d_pms = sres.distill_pick_masks if sres.distill_pick_masks is not None else sres.pick_masks
+
                 pk5 = np.full(5, -1, dtype=np.int8)
-                for pj, pv in enumerate(sres.picks[:5]):
+                for pj, pv in enumerate(d_pks[:5]):
                     pk5[pj] = int(pv)
 
                 dec_ids[s] += 1
@@ -279,12 +337,13 @@ def _collect_search_games(
                         "obs": full_obs_now,
                         "mask": mask_now,
                         "pi": sres.pi_improved,
-                        "action": sres.action,
-                        "spec": sres.sel_spec,
+                        "action": d_act,
+                        "spec": d_spec,
                         "picks": pk5,
-                        "pms": sres.pick_masks,
+                        "pms": d_pms,
                         "q": sres.q_root,
                         "v": sres.v_prior,
+                        "kl": sres.kl_prior,
                         "ov": sres.overrode_greedy,
                         "ante_up": ante_up,
                     }
@@ -293,7 +352,11 @@ def _collect_search_games(
 
                 if done:
                     games_done += 1
-                    z_outcome = 1.0 if won_flag else 0.0
+                    is_trunc_timeout = bool(trunc and not term and not won_flag)
+                    if is_trunc_timeout and trajs[s]:
+                        z_outcome = float(np.clip(trajs[s][-1]["q"], 0.0, 1.0))
+                    else:
+                        z_outcome = 1.0 if won_flag else 0.0
                     wins += int(won_flag)
                     ante_sum += float(next_ante)
                     blinds_sum += float(cur_blinds[s])
@@ -305,11 +368,11 @@ def _collect_search_games(
                     if ep_len > 0:
                         z_win_arr = np.full(ep_len, z_outcome, dtype=np.float32)
                         z_ante_arr = np.zeros(ep_len, dtype=np.float32)
-                        cur_a = 1.0 if won_flag else 0.0
+                        cur_a = 1.0 if won_flag else (z_outcome if is_trunc_timeout else 0.0)
                         for t in range(ep_len - 1, -1, -1):
                             if tr[t]["ante_up"]:
                                 cur_a = 1.0
-                            elif t == ep_len - 1 and not won_flag:
+                            elif t == ep_len - 1 and not won_flag and not is_trunc_timeout:
                                 cur_a = 0.0
                             z_ante_arr[t] = cur_a
 
@@ -330,10 +393,9 @@ def _collect_search_games(
                         pm_b = np.stack([x["pms"] for x in tr], axis=0)
                         q_b = np.array([x["q"] for x in tr], dtype=np.float32)
                         v_b = np.array([x["v"] for x in tr], dtype=np.float32)
+                        kl_b = np.array([x["kl"] for x in tr], dtype=np.float32)
                         ov_b = np.array([x["ov"] for x in tr], dtype=bool)
-                        # Approximate policy shift priority weight
-                        ent_s = -(np.where(pi_b > 1e-8, pi_b * np.log(np.clip(pi_b, 1e-8, 1.0)), 0.0).sum(axis=1))
-                        prio = replay.compute_priorities(q_b, v_b, ent_s * 0.1 + np.abs(z_win_arr - v_b), ov_b)
+                        prio = replay.compute_priorities(q_b, v_b, kl_b + 0.25 * np.abs(z_win_arr - v_b), ov_b)
 
                         steps_added += replay.add_batch(
                             obs=obs_b,
@@ -355,6 +417,18 @@ def _collect_search_games(
 
                     trajs[s].clear()
                     dlr_hist[s].clear()
+
+                    if games_done >= next_log_done and games_done < num_games:
+                        dt_sp = time.perf_counter() - t_sp0
+                        rate_gpm = games_done / max(1e-6, dt_sp / 60.0)
+                        print(
+                            f"[ExIt:{cfg.name}] selfplay games={games_done}/{num_games} "
+                            f"search_win={wins / games_done:.1%} ov={override_cnt / max(1, search_cnt):.1%} "
+                            f"rate={rate_gpm:.1f} games/min ({dt_sp:.1f}s)",
+                            flush=True,
+                        )
+                        while next_log_done <= games_done:
+                            next_log_done += log_step
 
                     if next_gi < num_games:
                         ndk, nst = sample_combo()
@@ -561,12 +635,16 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
 
     start_cycle = 0
     best_score = -1e9
+    best_eval_win = 0.0
+    best_eval_ante = 0.0
     if resumed_payload is not None:
         if "opt" in resumed_payload:
             opt.load_state_dict(resumed_payload["opt"])
         st = resumed_payload.get("state", {})
         start_cycle = int(st.get("cycle", 0))
         best_score = float(st.get("best_score", -1e9))
+        best_eval_win = float(st.get("best_win", 0.0))
+        best_eval_ante = float(st.get("best_ante", 0.0))
         if cfg.replay_save and replay_path.exists():
             n_loaded = replay.load(replay_path)
             print(f"[ExIt:{cfg.name}] Resumed cycle={start_cycle}, replay={n_loaded:,} transitions", flush=True)
@@ -574,27 +652,53 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
         (metrics_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
 
     # Auto-detect whether critic head is calibrated on [0, 1] P(win) vs blind rewards
-    critic_is_pwin = bool(
-        resumed_payload is not None
-        or (init_weights and (
-            Path(init_weights).parent / "config.json"
-        ).exists() and json.loads((Path(init_weights).parent / "config.json").read_text(encoding="utf-8")).get("pwin_mode", False))
-    )
+    critic_is_pwin = bool(resumed_payload is not None or detect_critic_is_pwin(init_weights))
 
     logger = MetricsLogger(metrics_dir, resume=(resumed_payload is not None), resume_step=start_cycle if resumed_payload else None)
     history: list[dict[str, Any]] = list(logger.rows)
 
     print(
-        f"[ExIt:{cfg.name}] cycles={cfg.cycles} games/cycle={cfg.games_per_cycle} "
+        f"[ExIt:{cfg.name}] cycles={cfg.cycles} games/cycle={cfg.games_per_cycle} conc={cfg.concurrent_games} "
         f"shop_search={cfg.search_shops} (H={cfg.shop_horizon_blinds}blinds) round_search={cfg.search_rounds} "
-        f"m={cfg.gumbel_m} distill={cfg.distill_steps_per_cycle}steps ppo={cfg.ppo_updates_per_cycle}upd",
+        f"m={cfg.gumbel_m} min_w={cfg.min_worlds} c_scale={cfg.c_scale} mix={cfg.lp_prior_mix} "
+        f"risk_gate={cfg.risk_gate_during_selfplay} distill={cfg.distill_steps_per_cycle}steps ppo={cfg.ppo_updates_per_cycle}upd",
         flush=True,
     )
+
+    # Cycle-0 fixed-seed baseline evaluation protects `best.pt` against overwriting with regressions
+    if cfg.eval_episodes > 0 and (resumed_payload is None or best_score < -1e8 or not (weights_dir / "best.pt").exists()):
+        ev0 = evaluate_policy(
+            net,
+            device,
+            episodes=cfg.eval_episodes,
+            stake=cfg.stake,
+            threads=cfg.env_threads,
+            seed=cfg.eval_seed,
+            amp=amp,
+            reorder_mask=cfg.reorder_mask,
+            include_sampled=False,
+        )
+        best_eval_win = float(ev0["greedy_win"])
+        best_eval_ante = float(ev0["greedy_ante"])
+        best_score = best_eval_win * 100.0 + best_eval_ante * 0.1
+        save_checkpoint(
+            weights_dir / "best.pt",
+            net.model,
+            net.config,
+            opt=opt,
+            state={"cycle": start_cycle, "best_score": best_score, "best_win": best_eval_win, "best_ante": best_eval_ante},
+            extra={"exit_metrics": {"cycle": start_cycle, "eval_greedy_win": best_eval_win, "eval_greedy_ante": best_eval_ante}, "pwin_mode": critic_is_pwin},
+        )
+        print(
+            f"[ExIt:{cfg.name}] Cycle 0 baseline: eval={best_eval_win:.2%} ante={best_eval_ante:.2f} (score={best_score:.2f})",
+            flush=True,
+        )
 
     for cycle in range(start_cycle + 1, cfg.cycles + 1):
         t0 = time.perf_counter()
 
         # 1. Search Self-Play Generation
+        t_phase = time.perf_counter()
         engine = BatchedSearchEngine(
             net,
             device,
@@ -620,6 +724,8 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             bootstrap_round_pwin=True,
             value_source=cfg.value_source,
             critic_is_pwin=critic_is_pwin,
+            lp_prior_mix=cfg.lp_prior_mix,
+            q_span_floor=cfg.q_span_floor,
             seed=cfg.seed + cycle * 1_000_000,
         )
         try:
@@ -633,8 +739,10 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             )
         finally:
             engine.close()
+        selfplay_s = time.perf_counter() - t_phase
 
-        # 2. Prioritized Distillation on replay buffer
+        # 2. Prioritized Distillation anchored to Cycle-start Policy Snapshot
+        t_phase = time.perf_counter()
         distill_accum: dict[str, list[float]] = {}
         if len(replay) >= min(cfg.min_replay_to_train, cfg.batch_size):
             frac = min(1.0, float(cycle - 1) / max(1, cfg.cycles - 1)) if cfg.cycles > 1 else 0.0
@@ -642,57 +750,52 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             for gp in opt.param_groups:
                 gp["lr"] = lr_now
 
+            distill_anchor = AnchorPolicy.from_model(net.model) if cfg.distill_anchor_kl > 0.0 else None
             net.model.train()
             mb_size = min(cfg.batch_size, cfg.microbatch_size) if cfg.microbatch_size > 0 else cfg.batch_size
-            n_micro = max(1, math.ceil(cfg.batch_size / max(1, mb_size)))
 
-            for _step_i in range(cfg.distill_steps_per_cycle):
-                batch_full = replay.sample(cfg.batch_size, rng, device)
-                opt.zero_grad(set_to_none=True)
-                bs_tot = int(batch_full["obs"].shape[0])
-                step_m: dict[str, float] = {}
-                for s0 in range(0, bs_tot, mb_size):
-                    sub = {k: v[s0 : s0 + mb_size] for k, v in batch_full.items()}
-                    scale = float(sub["obs"].shape[0]) / float(bs_tot)
-                    loss_sub, m_sub = distill_batch_loss(
-                        net.model,
-                        sub,
-                        pick_weight=cfg.pick_weight,
-                        value_weight=cfg.value_weight,
-                        aux_coef=cfg.aux_coef,
-                        ent_reg=cfg.ent_reg,
-                        amp=amp,
-                        pick_fn=pick_fn,
-                    )
-                    (loss_sub * scale).backward()
-                    for mk, mv in m_sub.items():
-                        step_m[mk] = step_m.get(mk, 0.0) + mv * scale
-                nn.utils.clip_grad_norm_(net.model.parameters(), cfg.max_grad_norm)
-                opt.step()
-                for mk, mv in step_m.items():
-                    distill_accum.setdefault(mk, []).append(mv)
+            try:
+                for _step_i in range(cfg.distill_steps_per_cycle):
+                    batch_full = replay.sample(cfg.batch_size, rng, device)
+                    opt.zero_grad(set_to_none=True)
+                    bs_tot = int(batch_full["obs"].shape[0])
+                    step_m: dict[str, float] = {}
+                    for s0 in range(0, bs_tot, mb_size):
+                        sub = {k: v[s0 : s0 + mb_size] for k, v in batch_full.items()}
+                        scale = float(sub["obs"].shape[0]) / float(bs_tot)
+                        loss_sub, m_sub = distill_batch_loss(
+                            net.model,
+                            sub,
+                            pick_weight=cfg.pick_weight,
+                            value_weight=cfg.value_weight,
+                            aux_coef=cfg.aux_coef,
+                            ent_reg=cfg.ent_reg,
+                            anchor=distill_anchor,
+                            anchor_kl_coef=cfg.distill_anchor_kl,
+                            amp=amp,
+                            pick_fn=pick_fn,
+                        )
+                        (loss_sub * scale).backward()
+                        for mk, mv in m_sub.items():
+                            step_m[mk] = step_m.get(mk, 0.0) + mv * scale
+                    nn.utils.clip_grad_norm_(net.model.parameters(), cfg.max_grad_norm)
+                    opt.step()
+                    for mk, mv in step_m.items():
+                        distill_accum.setdefault(mk, []).append(mv)
+            finally:
+                del distill_anchor
             critic_is_pwin = True
 
         distill_mean = {k: float(sum(v) / len(v)) for k, v in distill_accum.items() if v}
+        distill_s = time.perf_counter() - t_phase
 
-        # 3. Interleaved On-Policy P(win) PPO Fine-Tuning
-        ppo_stats = _interleaved_ppo_tune(net, device, cfg, cycle=cycle, metrics_dir=metrics_dir)
-        if cfg.ppo_updates_per_cycle > 0:
-            critic_is_pwin = True
-
-        # 4. Fixed-seed Eval & Checkpoints
-        row: dict[str, Any] = {
-            "update": cycle,
-            "cycle": cycle,
-            "replay_size": len(replay),
-            **gen_stats,
-            **distill_mean,
-            **ppo_stats,
-            "elapsed_sec": time.perf_counter() - t0,
-        }
-
-        if cfg.eval_episodes > 0 and cfg.eval_every_cycles > 0 and (cycle % cfg.eval_every_cycles == 0 or cycle == cfg.cycles):
-            ev_res = evaluate_policy(
+        # 2b. Post-Distill Eval & Rollback Guardrail (>3% drop rolls back to best.pt & skips PPO)
+        eval_s = 0.0
+        post_ev: dict[str, Any] | None = None
+        rolled_back = False
+        if cfg.eval_episodes > 0 and distill_mean and cfg.eval_every_cycles > 0 and (cycle % cfg.eval_every_cycles == 0 or cycle == cfg.cycles):
+            t_ev0 = time.perf_counter()
+            post_ev = evaluate_policy(
                 net,
                 device,
                 episodes=cfg.eval_episodes,
@@ -703,15 +806,79 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 reorder_mask=cfg.reorder_mask,
                 include_sampled=False,
             )
+            eval_s += time.perf_counter() - t_ev0
+            post_win = float(post_ev["greedy_win"])
+            if (best_eval_win - post_win) > cfg.distill_rollback_drop and (weights_dir / "best.pt").exists():
+                rolled_back = True
+                print(
+                    f"[ExIt:{cfg.name}] WARNING: post-distill eval={post_win:.2%} dropped "
+                    f">{cfg.distill_rollback_drop:.0%} below best={best_eval_win:.2%}; rolling back to best.pt & skipping PPO",
+                    flush=True,
+                )
+                best_blob = torch.load(weights_dir / "best.pt", map_location=device, weights_only=False)
+                net.model.load_state_dict(best_blob["model"])
+                if "opt" in best_blob:
+                    opt.load_state_dict(best_blob["opt"])
+
+        # 3. Interleaved On-Policy P(win) PPO Fine-Tuning
+        t_phase = time.perf_counter()
+        if rolled_back:
+            ppo_stats: dict[str, float] = {"rolled_back": 1.0}
+        else:
+            ppo_stats = _interleaved_ppo_tune(net, device, cfg, cycle=cycle, metrics_dir=metrics_dir)
+            if cfg.ppo_updates_per_cycle > 0:
+                critic_is_pwin = True
+        ppo_s = time.perf_counter() - t_phase
+
+        # 4. Fixed-seed Eval & Protected Checkpoints
+        row: dict[str, Any] = {
+            "update": cycle,
+            "cycle": cycle,
+            "replay_size": len(replay),
+            **gen_stats,
+            **distill_mean,
+            **ppo_stats,
+            "selfplay_s": round(selfplay_s, 2),
+            "distill_s": round(distill_s, 2),
+            "ppo_s": round(ppo_s, 2),
+        }
+        if post_ev is not None:
+            row["post_distill_win"] = float(post_ev["greedy_win"])
+            row["post_distill_ante"] = float(post_ev["greedy_ante"])
+
+        if cfg.eval_episodes > 0 and cfg.eval_every_cycles > 0 and (cycle % cfg.eval_every_cycles == 0 or cycle == cfg.cycles):
+            if rolled_back:
+                ev_res = {
+                    "greedy_win": best_eval_win,
+                    "greedy_ante": best_eval_ante,
+                    "greedy_per_deck": post_ev.get("greedy_per_deck", {}) if post_ev else {},
+                }
+            elif post_ev is not None and cfg.ppo_updates_per_cycle <= 0:
+                ev_res = post_ev
+            else:
+                t_ev1 = time.perf_counter()
+                ev_res = evaluate_policy(
+                    net,
+                    device,
+                    episodes=cfg.eval_episodes,
+                    stake=cfg.stake,
+                    threads=cfg.env_threads,
+                    seed=cfg.eval_seed,
+                    amp=amp,
+                    reorder_mask=cfg.reorder_mask,
+                    include_sampled=False,
+                )
+                eval_s += time.perf_counter() - t_ev1
             row["eval_greedy_win"] = ev_res["greedy_win"]
             row["eval_greedy_ante"] = ev_res["greedy_ante"]
             (metrics_dir / "eval_decks.json").write_text(json.dumps(ev_res, indent=2), encoding="utf-8")
 
             score = ev_res["greedy_win"] * 100.0 + ev_res["greedy_ante"] * 0.1
-            state_blob = {"cycle": cycle, "best_score": best_score}
-            if score >= best_score or not (weights_dir / "best.pt").exists():
+            if not rolled_back and (score >= best_score or not (weights_dir / "best.pt").exists()):
                 best_score = max(best_score, score)
-                state_blob["best_score"] = best_score
+                best_eval_win = float(ev_res["greedy_win"])
+                best_eval_ante = float(ev_res["greedy_ante"])
+                state_blob = {"cycle": cycle, "best_score": best_score, "best_win": best_eval_win, "best_ante": best_eval_ante}
                 save_checkpoint(
                     weights_dir / "best.pt",
                     net.model,
@@ -720,12 +887,11 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                     state=state_blob,
                     extra={"exit_metrics": row, "pwin_mode": True},
                 )
-        else:
+        elif cfg.eval_episodes <= 0:
             score = gen_stats["search_win"] * 100.0 + gen_stats["search_ante"] * 0.1
-            state_blob = {"cycle": cycle, "best_score": best_score}
             if score >= best_score or not (weights_dir / "best.pt").exists():
                 best_score = max(best_score, score)
-                state_blob["best_score"] = best_score
+                state_blob = {"cycle": cycle, "best_score": best_score, "best_win": best_eval_win, "best_ante": best_eval_ante}
                 save_checkpoint(
                     weights_dir / "best.pt",
                     net.model,
@@ -734,13 +900,16 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                     state=state_blob,
                     extra={"exit_metrics": row, "pwin_mode": True},
                 )
+
+        row["eval_s"] = round(eval_s, 2)
+        row["elapsed_sec"] = time.perf_counter() - t0
 
         save_checkpoint(
             ckpt_path,
             net.model,
             net.config,
             opt=opt,
-            state={"cycle": cycle, "best_score": best_score},
+            state={"cycle": cycle, "best_score": best_score, "best_win": best_eval_win, "best_ante": best_eval_ante},
             extra={"exit_metrics": row, "pwin_mode": True},
         )
         if cfg.replay_save:
@@ -756,17 +925,21 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 "Search Self-Play Win%": f"{gen_stats['search_win']:.2%}",
                 "Search Override Rate": f"{gen_stats['override_rate']:.2%}",
                 "Distill Policy KL": distill_mean.get("policy_kl", float("nan")),
+                "Distill Anchor KL": distill_mean.get("anchor_kl", float("nan")),
                 "Distill Top1 Agree": f"{distill_mean.get('top1_agree', 0.0):.1%}",
                 "Distill Pick Acc": f"{distill_mean.get('pick_acc', 0.0):.1%}",
+                "Post-Distill Win%": f"{row['post_distill_win']:.2%}" if "post_distill_win" in row else "n/a",
                 "Eval Greedy Win%": f"{row['eval_greedy_win']:.2%}" if "eval_greedy_win" in row else "n/a",
+                "Timings (sp/dist/ppo/ev)": f"{selfplay_s:.0f}s / {distill_s:.0f}s / {ppo_s:.0f}s / {eval_s:.0f}s",
                 "Best Checkpoint": str(weights_dir / "best.pt"),
             },
         )
         print(
             f"[ExIt:{cfg.name}] cyc {cycle:03d}/{cfg.cycles} | search_win={gen_stats['search_win']:.1%} "
             f"ov={gen_stats['override_rate']:.1%} replay={len(replay):,} | "
-            f"kl={distill_mean.get('policy_kl', float('nan')):.4f} agree={distill_mean.get('top1_agree', 0.0):.1%} "
-            f"eval={row.get('eval_greedy_win', float('nan')):.2%} ({row['elapsed_sec']:.1f}s)",
+            f"kl={distill_mean.get('policy_kl', float('nan')):.4f} anch={distill_mean.get('anchor_kl', 0.0):.4f} "
+            f"agree={distill_mean.get('top1_agree', 0.0):.1%} eval={row.get('eval_greedy_win', float('nan')):.2%} "
+            f"[sp={selfplay_s:.0f}s ds={distill_s:.0f}s ppo={ppo_s:.0f}s ev={eval_s:.0f}s tot={row['elapsed_sec']:.1f}s]",
             flush=True,
         )
 
@@ -782,47 +955,55 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
 
 
 def parse_args(argv: list[str] | None = None) -> ExItConfig:
+    dflt = ExItConfig()
     p = argparse.ArgumentParser(description="Phase 4 Expert Iteration (Batched Gumbel Shop+Round Search).")
-    p.add_argument("--name", default="phase4_exit")
+    p.add_argument("--name", default=dflt.name)
     p.add_argument("--weights", required=True, help="Starting checkpoint `.pt` (Phase 3 P(win) recommended).")
     p.add_argument("--resume", action="store_true")
-    p.add_argument("--preset", choices=sorted(PRESETS.keys()), default="run95")
-    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--preset", choices=sorted(PRESETS.keys()), default=dflt.preset)
+    p.add_argument("--seed", type=int, default=dflt.seed)
 
-    p.add_argument("--stake", type=int, default=8)
-    p.add_argument("--stake-only", type=int, default=8)
-    p.add_argument("--stake-weights", default="1,2,3,5,9,15,25,40")
+    p.add_argument("--stake", type=int, default=dflt.stake)
+    p.add_argument("--stake-only", type=int, default=dflt.stake_only)
+    p.add_argument("--stake-weights", default=",".join(str(int(w)) if w.is_integer() else str(w) for w in dflt.stake_weights))
     p.add_argument("--uniform-decks", action="store_true")
 
-    p.add_argument("--cycles", type=int, default=10)
-    p.add_argument("--games-per-cycle", type=int, default=2000)
-    p.add_argument("--concurrent-games", type=int, default=128)
-    p.add_argument("--max-search-workers", type=int, default=1024)
-    p.add_argument("--env-threads", type=int, default=16)
+    p.add_argument("--cycles", type=int, default=dflt.cycles)
+    p.add_argument("--games-per-cycle", type=int, default=dflt.games_per_cycle)
+    p.add_argument("--concurrent-games", type=int, default=dflt.concurrent_games)
+    p.add_argument("--max-search-workers", type=int, default=dflt.max_search_workers)
+    p.add_argument("--env-threads", type=int, default=dflt.env_threads)
 
     p.add_argument("--no-search-rounds", action="store_true")
     p.add_argument("--no-search-shops", action="store_true")
-    p.add_argument("--gumbel-m", type=int, default=16)
-    p.add_argument("--round-sim-budget", type=int, default=48)
-    p.add_argument("--shop-sim-budget", type=int, default=64)
-    p.add_argument("--shop-horizon-blinds", type=int, default=4)
+    p.add_argument("--gumbel-m", type=int, default=dflt.gumbel_m)
+    p.add_argument("--round-sim-budget", type=int, default=dflt.round_sim_budget)
+    p.add_argument("--shop-sim-budget", type=int, default=dflt.shop_sim_budget)
+    p.add_argument("--shop-horizon-blinds", type=int, default=dflt.shop_horizon_blinds)
+    p.add_argument("--min-worlds", type=int, default=dflt.min_worlds)
+    p.add_argument("--c-scale", type=float, default=dflt.c_scale)
+    p.add_argument("--lp-prior-mix", type=float, default=dflt.lp_prior_mix)
+    p.add_argument("--q-span-floor", type=float, default=dflt.q_span_floor)
+    p.add_argument("--no-risk-gate", action="store_true", help="Disable self-play unanimous-clear risk gate.")
 
-    p.add_argument("--replay-capacity", type=int, default=500_000)
-    p.add_argument("--distill-steps", type=int, default=400)
-    p.add_argument("--batch-size", type=int, default=2048)
-    p.add_argument("--microbatch-size", type=int, default=512)
-    p.add_argument("--lr", type=float, default=5e-5)
-    p.add_argument("--lr-floor", type=float, default=1e-5)
+    p.add_argument("--replay-capacity", type=int, default=dflt.replay_capacity)
+    p.add_argument("--replay-alpha", type=float, default=dflt.replay_alpha)
+    p.add_argument("--distill-steps", type=int, default=dflt.distill_steps_per_cycle)
+    p.add_argument("--distill-anchor-kl", type=float, default=dflt.distill_anchor_kl)
+    p.add_argument("--batch-size", type=int, default=dflt.batch_size)
+    p.add_argument("--microbatch-size", type=int, default=dflt.microbatch_size)
+    p.add_argument("--lr", type=float, default=dflt.lr)
+    p.add_argument("--lr-floor", type=float, default=dflt.lr_floor)
 
-    p.add_argument("--ppo-updates", type=int, default=25)
-    p.add_argument("--ppo-num-envs", type=int, default=512)
-    p.add_argument("--ppo-num-steps", type=int, default=64)
-    p.add_argument("--ppo-lr", type=float, default=2.5e-5)
-    p.add_argument("--ppo-anchor-kl", type=float, default=0.02)
+    p.add_argument("--ppo-updates", type=int, default=dflt.ppo_updates_per_cycle)
+    p.add_argument("--ppo-num-envs", type=int, default=dflt.ppo_num_envs)
+    p.add_argument("--ppo-num-steps", type=int, default=dflt.ppo_num_steps)
+    p.add_argument("--ppo-lr", type=float, default=dflt.ppo_lr)
+    p.add_argument("--ppo-anchor-kl", type=float, default=dflt.ppo_anchor_kl)
 
-    p.add_argument("--eval-every", type=int, default=1)
-    p.add_argument("--eval-episodes", type=int, default=300)
-    p.add_argument("--eval-seed", type=int, default=200_000)
+    p.add_argument("--eval-every", type=int, default=dflt.eval_every_cycles)
+    p.add_argument("--eval-episodes", type=int, default=dflt.eval_episodes)
+    p.add_argument("--eval-seed", type=int, default=dflt.eval_seed)
     p.add_argument("--no-bf16", action="store_true")
     p.add_argument("--no-reorder-mask", action="store_true")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -849,8 +1030,15 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         round_sim_budget=ns.round_sim_budget,
         shop_sim_budget=ns.shop_sim_budget,
         shop_horizon_blinds=ns.shop_horizon_blinds,
+        min_worlds=ns.min_worlds,
+        c_scale=ns.c_scale,
+        lp_prior_mix=ns.lp_prior_mix,
+        q_span_floor=ns.q_span_floor,
+        risk_gate_during_selfplay=not ns.no_risk_gate,
         replay_capacity=ns.replay_capacity,
+        replay_alpha=ns.replay_alpha,
         distill_steps_per_cycle=ns.distill_steps,
+        distill_anchor_kl=ns.distill_anchor_kl,
         batch_size=ns.batch_size,
         microbatch_size=ns.microbatch_size,
         lr=ns.lr,

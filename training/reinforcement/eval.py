@@ -695,7 +695,7 @@ def main(argv: list[str] | None = None) -> None:
             f"mean_ante={res['sampled_ante']:.2f} blinds={res['sampled_blinds']:.2f}"
         )
     if args.search:
-        from .search import evaluate_with_search
+        from .search import detect_critic_is_pwin, evaluate_with_search
 
         sres = evaluate_with_search(
             net,
@@ -715,6 +715,7 @@ def main(argv: list[str] | None = None) -> None:
             reorder_mask=args.reorder_mask,
             threads=args.threads,
             amp=(dev.type == "cuda"),
+            critic_is_pwin=detect_critic_is_pwin(args.weights),
         )
         slo2, shi2 = sres["search_ci"]
         print(
