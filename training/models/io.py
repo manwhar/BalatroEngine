@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,15 @@ PRESETS: dict[str, dict[str, Any]] = {
         "deck_emb": True,
         "obs_hide_face_down": True,
         "embed_from": str(WEIGHTS_DIR / "text_embeddings_256_v2.pt"),
+    },
+    "d512": {
+        "arch": "policy",
+        "d_model": 512,
+        "layers": 12,
+        "heads": 16,
+        "deck_emb": True,
+        "obs_hide_face_down": True,
+        "embed_from": str(WEIGHTS_DIR / "text_embeddings_512_v2.pt"),
     },
 }
 
@@ -73,6 +83,25 @@ def make_policy_from_config(mc: dict[str, Any], groups) -> Policy:
         critic_type=str(mc.get("critic_type", "scalar")),
         aux_heads=bool(mc.get("aux_heads", False)),
     )
+
+
+def unblock_skip_blind(model: Policy, target_prob: float) -> None:
+    """Re-initializes `SKIP_BLIND` logit row from `SELECT_BLIND` to sample at `target_prob` cleanly.
+
+    Preserves step-0 greedy behavior (`SELECT_BLIND > SKIP_BLIND` for `target_prob < 0.5`) while
+    giving `SKIP_BLIND` immediate `Ratio = 1.0` on-policy PPO gradients without fighting prior biases.
+    """
+    p = float(target_prob)
+    if not (0.0 < p < 0.5):
+        raise ValueError(f"target_prob must lie in (0.0, 0.5), got {target_prob!r}")
+    sel_aid = model.actions.index("SELECT_BLIND")
+    skip_aid = model.actions.index("SKIP_BLIND")
+    sel_slot = int(model.aslot[sel_aid].item())
+    skip_slot = int(model.aslot[skip_aid].item())
+    offset = math.log(p / (1.0 - p))
+    with torch.no_grad():
+        model.glob_head.weight[skip_slot].copy_(model.glob_head.weight[sel_slot])
+        model.glob_head.bias[skip_slot].copy_(model.glob_head.bias[sel_slot] + offset)
 
 
 def copy_text_embeddings(model: nn.Module, path: str | Path, dev: torch.device | str) -> list[nn.Parameter]:
@@ -173,7 +202,16 @@ def load_checkpoint(
 
     missing, unexpected = model.load_state_dict(to_load, strict=False)
     # Fail loudly if any core trunk / embedding / action head weights failed to load
-    allowed_missing_prefixes = ("glob_deck_stats.", "glob_macro.", "tactical.", "v_dist.", "aux.", "v.")
+    allowed_missing_prefixes = (
+        "glob_deck_stats.",
+        "glob_macro.",
+        "tactical.",
+        "rust_mask.",
+        "shop_preview.",
+        "v_dist.",
+        "aux.",
+        "v.",
+    )
     bad_missing = [k for k in missing if not k.startswith(allowed_missing_prefixes)]
     if bad_missing:
         raise RuntimeError(f"Unexpected missing keys loading {p}: {bad_missing}")
@@ -236,7 +274,12 @@ def build_policy(
         )
         model = make_policy_from_config(mc, groups).to(device)
         emb_path = embed_from if embed_from is not None else PRESETS[preset]["embed_from"]
-        emb = copy_text_embeddings(model, emb_path, device) if emb_path else []
+        if emb_path and Path(emb_path).exists():
+            emb = copy_text_embeddings(model, emb_path, device)
+        else:
+            if emb_path:
+                print(f"[Policy] Pretrained text embeddings not found at {emb_path}; using random nn.Embedding init.", flush=True)
+            emb = []
 
     model.len_buckets = max(1, int(len_buckets))
     model.len_round = max(1, int(len_round)) if (model.len_buckets > 1 or compile_model) else 1

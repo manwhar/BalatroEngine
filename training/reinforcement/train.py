@@ -20,7 +20,7 @@ import torch
 from ..behavior_clone.dataset import DEFAULT_TRAJECTORIES_DIR
 from ..metrics.logger import MetricsLogger
 from ..metrics.plots import plot_rl_dashboard
-from ..models.io import PRESETS, build_policy, save_checkpoint
+from ..models.io import PRESETS, build_policy, save_checkpoint, unblock_skip_blind
 from ..sim.env import ACTIONS, BalatroVecEnv, SEL_FEATURES, obs_layout
 from ..sim.pool_builder import DEFAULT_POOL_CACHE_DIR
 from .anchor import AnchorPolicy
@@ -65,12 +65,17 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
     )
 
     peek_update = int(resumed_payload.get("state", {}).get("update", 0)) if resumed_payload is not None else 0
+    if cfg.unblock_skip_prob > 0.0 and resumed_payload is None:
+        unblock_skip_blind(net.model, cfg.unblock_skip_prob)
+        print(f"[RL:{cfg.name}] Unblocked SKIP_BLIND logit prior (p0={cfg.unblock_skip_prob:.1%})", flush=True)
     anchor: AnchorPolicy | None = None
     if cfg.anchor_kl_coef > 0.0 and not AnchorPolicy.should_release(cfg, peek_update):
         anchor_path = cfg.anchor_weights or cfg.weights or init_weights
         if not anchor_path:
             raise ValueError("Phase 3 anchor KL requires --anchor-weights or --weights when anchor_kl_coef > 0")
         anchor = AnchorPolicy(anchor_path, groups, device, len_buckets=cfg.len_buckets)
+        if cfg.unblock_skip_prob > 0.0 and resumed_payload is None:
+            unblock_skip_blind(anchor.model, cfg.unblock_skip_prob)
         print(
             f"[RL:{cfg.name}] Loaded frozen anchor policy from {anchor_path} "
             f"(anchor_kl={cfg.anchor_kl_coef:.4g}->{cfg.anchor_kl_end:.4g} over {cfg.anchor_kl_anneal_updates}u)",
@@ -145,6 +150,8 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         reward_blind=cfg.reward_blind_at(start_update),
         reward_win=cfg.reward_win,
         reward_lose=cfg.reward_lose,
+        toggle_cost=cfg.toggle_cost,
+        unneeded_reorder_penalty=cfg.unneeded_reorder_penalty,
     )
     collector.reset()
 
@@ -400,7 +407,17 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--lr", type=float, default=None)
     p.add_argument("--lr-floor", type=float, default=None)
     p.add_argument("--lr-decay-updates", type=int, default=800)
+    p.add_argument("--shop-preview-lr-mult", type=float, default=1.0, help="LR multiplier for shop_preview.* Adam group.")
     p.add_argument("--ent-coef", type=float, default=0.01)
+    p.add_argument("--ent-target", type=float, default=0.0)
+    p.add_argument("--ent-target-end", type=float, default=-1.0)
+    p.add_argument("--ent-target-anneal-updates", type=int, default=0)
+    p.add_argument("--ent-start", type=int, default=500)
+    p.add_argument("--ent-coef-min", type=float, default=1e-4)
+    p.add_argument("--ent-coef-max", type=float, default=0.05)
+    p.add_argument("--toggle-cost", type=float, default=0.0, help="Universal reward penalty per REORDER_JOKERS step.")
+    p.add_argument("--unneeded-reorder-penalty", type=float, default=0.0)
+    p.add_argument("--unblock-skip-prob", type=float, default=0.0)
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument("--critic-type", choices=("scalar", "hl_gauss"), default=None)
     p.add_argument("--aux-heads", action="store_true", help="Enable unbiased P(win)/P(ante)/dollars aux heads.")
@@ -552,9 +569,19 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         lr=ns.lr,
         lr_floor=ns.lr_floor,
         lr_decay_updates=ns.lr_decay_updates,
+        shop_preview_lr_mult=ns.shop_preview_lr_mult,
         gamma=gamma,
         gae_lambda=gae_lambda,
         ent_coef=ns.ent_coef,
+        ent_target=ns.ent_target,
+        ent_target_end=ns.ent_target_end,
+        ent_target_anneal_updates=ns.ent_target_anneal_updates,
+        ent_start=ns.ent_start,
+        ent_coef_min=ns.ent_coef_min,
+        ent_coef_max=ns.ent_coef_max,
+        toggle_cost=ns.toggle_cost,
+        unneeded_reorder_penalty=ns.unneeded_reorder_penalty,
+        unblock_skip_prob=ns.unblock_skip_prob,
         vf_coef=ns.vf_coef,
         critic_type=critic_type,
         aux_heads=aux_heads,

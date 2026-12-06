@@ -24,6 +24,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from training.models import hand_select as HS
 from training.models.io import build_policy
 from training.sim.env import ACTION_INDEX, ACTIONS, BalatroVecEnv, DECKS, HANDS, IDS, obs_layout
 
@@ -135,6 +136,8 @@ def diagnose_checkpoint(
     seed: int = 400_000,
     threads: int = 16,
     device_str: str = "cuda",
+    stochastic: bool = False,
+    progress: bool = True,
 ) -> dict[str, Any]:
     dev = torch.device(device_str if (device_str != "cuda" or torch.cuda.is_available()) else "cpu")
     groups, obs_size = obs_layout()
@@ -202,10 +205,21 @@ def diagnose_checkpoint(
     rctx_off = gmap["round_ctx"][0]
     pp_off, pp_r, pp_c = gmap.get("play_preview", (0, 0, 0))
     tc_off = gmap.get("tactical_ctx", (0, 0, 0))[0]
+    pm_obs_off, _, pm_obs_c = gmap.get("play_masks", (0, 0, 0))
 
     done_games = 0
+    done_wins = 0
     total_target = sum(slot_target)
     step_i = 0
+
+    pbar = None
+    if progress:
+        try:
+            from tqdm import tqdm
+
+            pbar = tqdm(total=total_target, desc=f"Diagnose (S{stake})", unit="game", dynamic_ncols=True)
+        except ImportError:
+            pbar = None
 
     try:
         while done_games < total_target and step_i < 12000:
@@ -215,7 +229,7 @@ def diagnose_checkpoint(
                 [torch.from_numpy(buf).to(dev), torch.from_numpy(o["selection"]).to(dev)],
                 dim=1,
             )
-            a_t, _, _, pk_t, _, _ = net.model.act(
+            a_t, _, _, pk_t, _, pm_t = net.model.act(
                 obs_t,
                 torch.from_numpy(info["action_mask"]).to(dev),
                 torch.from_numpy(info["sel_spec"]).to(dev).long(),
@@ -223,10 +237,12 @@ def diagnose_checkpoint(
                 info["hand_ctx"],
                 amp=amp,
                 pick_fn=net.pick_roll,
-                greedy=True,
+                greedy=not stochastic,
             )
             a_np = a_t.cpu().numpy()
             pk_np = pk_t.cpu().numpy()
+            pm_np = pm_t.cpu().numpy()
+            pre_chosen_ht_lethal = np.zeros(n_envs, dtype=bool)
 
             # Pre-step observation audit on all slots still under quota
             for i in range(n_envs):
@@ -319,12 +335,27 @@ def diagnose_checkpoint(
                                     m[f"bp_{util_j}_hit"] += 1
 
                 elif st_idx == 1:  # SelectingHand
-                    # Lethal availability from tactical_ctx[0]
+                    # Lethal availability from tactical_ctx[0] & RustMaskGate usage breakdown
                     is_lethal_avail = bool(tc_off > 0 and row[tc_off] > 0.5)
+                    if aid in _PLAY_ANY_IDS:
+                        chosen_ht = _PLAY_ACT_TO_HT[aid]
+                        chosen_ht_lethal = bool(pp_off > 0 and row[pp_off + chosen_ht * pp_c + 3] > 0.5)
+                        pre_chosen_ht_lethal[i] = chosen_ht_lethal
+                        if pm_obs_off > 0 and row[pm_obs_off + chosen_ht * pm_obs_c : pm_obs_off + (chosen_ht + 1) * pm_obs_c].any():
+                            m["rust_mask_eligible_plays"] += 1
+                            used_rm = bool((int(pm_np[i, 0]) & HS.RUST_MASK_BIT) != 0)
+                            if used_rm:
+                                m["rust_mask_used_plays"] += 1
+                            if chosen_ht_lethal:
+                                m["rust_mask_lethal_opp"] += 1
+                                if used_rm:
+                                    m["rust_mask_lethal_used"] += 1
+                            elif chosen_ht > 7 or chosen_ht == 4:
+                                m["rust_mask_sub5_nonlethal_opp"] += 1
+                                if used_rm:
+                                    m["rust_mask_sub5_nonlethal_used"] += 1
                     if is_lethal_avail and aid in _PLAY_ANY_IDS:
                         m["lethal_avail_play_steps"] += 1
-                        if aid == _PLAY_ID or (aid in _PLAY_ACT_TO_HT and row[pp_off + _PLAY_ACT_TO_HT[aid] * pp_c + 3] > 0.5):
-                            pass
                         # Exact step clear checked below via info["blinds"]!
                     if is_lethal_avail:
                         round_had_lethal[i] = True
@@ -523,11 +554,18 @@ def diagnose_checkpoint(
                 if pre_is_combat[i] and pre_lethal[i] and int(a_np[i]) in _PLAY_ANY_IDS:
                     if int(info["blinds"][i]) == 0:
                         m["lethal_play_failed_to_clear"] += 1
+                        if pre_chosen_ht_lethal[i]:
+                            m["lethal_fail_chosen_ht_lethal"] += 1
+                        elif int(a_np[i]) == _PLAY_ID:
+                            m["lethal_fail_chose_generic_play"] += 1
+                        else:
+                            m["lethal_fail_chose_other_nonlethal_ht"] += 1
                     else:
                         m["lethal_play_cleared"] += 1
                 if int(info["blinds"][i]) > 0:
                     round_had_lethal[i] = False
 
+            newly_done = 0
             for i in np.flatnonzero(done):
                 if slot_done[i] < slot_target[i]:
                     d = env_decks[i]
@@ -551,13 +589,20 @@ def diagnose_checkpoint(
                     m["total_shops"] += int(ep_shops[i])
                     slot_done[i] += 1
                     done_games += 1
+                    done_wins += 1 if won else 0
+                    newly_done += 1
                 round_had_lethal[i] = False
                 ep_steps[i] = 0
                 ep_reorders[i] = 0
                 ep_rerolls[i] = 0
                 ep_sells[i] = 0
                 ep_shops[i] = 0
+            if pbar is not None and newly_done > 0:
+                pbar.update(newly_done)
+                pbar.set_postfix(win=f"{done_wins / max(1, done_games):.1%}", refresh=False)
     finally:
+        if pbar is not None:
+            pbar.close()
         vec.close()
 
     total_wins = sum(v["wins"] for v in deck_stats.values())
@@ -641,6 +686,16 @@ def print_report(rep: dict[str, Any]) -> None:
     print(f"  $25+ interest on shop exits:    {_pct(m['shop_exit_ge25'], m['shop_exits'])}")
     print(f"  Rerolls/game={m['total_rerolls']/g:.2f} | Sells/game={m['total_sells']/g:.2f} | Reorders/game={m['total_reorders']/g:.2f}")
     print(f"  Lethal avail play failed clear: {_pct(m['lethal_play_failed_to_clear'], m['lethal_avail_play_steps'])}")
+    print(
+        f"    Breakdown -> chosen_ht_lethal={m['lethal_fail_chosen_ht_lethal']} | "
+        f"generic_PLAY={m['lethal_fail_chose_generic_play']} | "
+        f"other_nonlethal_ht={m['lethal_fail_chose_other_nonlethal_ht']}"
+    )
+    print(
+        f"  RustMaskGate usage -> all={_pct(m['rust_mask_used_plays'], m['rust_mask_eligible_plays'])} | "
+        f"lethal={_pct(m['rust_mask_lethal_used'], m['rust_mask_lethal_opp'])} | "
+        f"sub5_nonlethal={_pct(m['rust_mask_sub5_nonlethal_used'], m['rust_mask_sub5_nonlethal_opp'])}"
+    )
     print(f"  Lethal avail but didn't play:   {m['lethal_avail_but_not_play']} | Round losses after lethal seen: {m['lethal_throw_round_losses']}")
     print(f"  Illegal={m['illegal']} | DeadEnds={m['dead_ends']} | SoftlocksAvoided={m['softlocks_avoided']} | UnneededReorders={m['reorder_unneeded']}")
 
@@ -660,6 +715,7 @@ def main() -> None:
     p.add_argument("--stake", type=int, default=8)
     p.add_argument("--seed", type=int, default=400_000)
     p.add_argument("--threads", type=int, default=16)
+    p.add_argument("--stochastic", action="store_true", help="Sample stochastically instead of greedy argmax.")
     p.add_argument("--out-json", default="")
     args = p.parse_args()
 
@@ -669,6 +725,7 @@ def main() -> None:
         stake=args.stake,
         seed=args.seed,
         threads=args.threads,
+        stochastic=args.stochastic,
     )
     print_report(rep)
     if args.out_json:

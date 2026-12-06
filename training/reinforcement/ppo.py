@@ -47,9 +47,13 @@ class PPOTrainer:
                 fast_opt=True,
                 dev=dev,
                 emb_params=net.emb_params,
+                shop_preview_lr_mult=float(getattr(cfg, "shop_preview_lr_mult", 1.0)),
             )
         else:
             self.opt, self.emb_ids = opt, set()
+        self.shop_pv_ids: set[int] = {
+            id(p) for n, p in net.model.named_parameters() if n.startswith("shop_preview.")
+        }
         self.pick_train = net.pick_train or net.model.pick_cards
         self.state: dict = {
             "kl_ctl": {"m": 1.0, "ema": None},
@@ -71,7 +75,8 @@ class PPOTrainer:
         return self.state
 
     def load_state_dict(self, d: dict) -> None:
-        ent_ctl = d.get("ent_ctl") if self.cfg.ent_target > 0 else None
+        use_ent_ctl = (self.cfg.ent_target > 0.0) or (getattr(self.cfg, "ent_target_end", -1.0) >= 0.0)
+        ent_ctl = d.get("ent_ctl") if use_ent_ctl else None
         self.state = {
             "kl_ctl": dict(d["kl_ctl"]),
             "ent_ctl": dict(ent_ctl) if ent_ctl else {"coef": float(self.cfg.ent_coef), "ema": None},
@@ -98,9 +103,16 @@ class PPOTrainer:
         c = self.cfg
         lr = compute_lr(c, update, steps, self.state["kl_ctl"])
         frozen = bool(self.net.emb_params) and (c.embed_freeze_updates < 0 or update < c.embed_freeze_updates)
+        sp_mult = float(getattr(c, "shop_preview_lr_mult", 1.0))
         for gp in self.opt.param_groups:
             is_emb = frozen and any(id(p) in self.emb_ids for p in gp["params"])
-            gp["lr"] = 0.0 if is_emb else lr
+            is_sp = bool(self.shop_pv_ids) and all(id(p) in self.shop_pv_ids for p in gp["params"])
+            if is_emb:
+                gp["lr"] = 0.0
+            elif is_sp:
+                gp["lr"] = lr * sp_mult
+            else:
+                gp["lr"] = lr * float(gp.get("lr_mult", 1.0))
         self.lr = lr
         return lr
 
@@ -114,14 +126,22 @@ class PPOTrainer:
                 torch.cuda.empty_cache()
             print(f"[PPO] Released frozen anchor policy at update {update} (schedule complete)", flush=True)
 
+        ent_target_now = float(self.cfg.ent_target_at(update - 1)) if hasattr(self.cfg, "ent_target_at") else float(self.cfg.ent_target)
         if self.share:
             self._share_active = (update >= self.cfg.share_start) and (not critic_only)
             do_share = (not critic_only) and ((update - 1) % max(1, self.cfg.share_every) == 0)
+            use_ent_target = (not self.cfg.share_ent_ctl) and (ent_target_now > 0.0)
+            if use_ent_target:
+                self.state["share_ctl"]["ent"] = float(self.state["ent_ctl"]["coef"])
             pg, vl, ent, kl, ev, gnorm, vf_used, ent_used, aux_m = self._optimize(
                 last_x, None, share=do_share, critic_only=critic_only, anchor_coef=anchor_coef
             )
             if not critic_only:
                 update_kl_controller(self.cfg, update, kl, self.state["kl_ctl"])
+                if use_ent_target:
+                    self.state["share_ctl"]["ent"] = update_ent_controller(
+                        self.cfg, update, ent, self.state["ent_ctl"]
+                    )
             return {
                 "pg": pg,
                 "vl": vl,
@@ -132,6 +152,7 @@ class PPOTrainer:
                 "lr": self.lr,
                 "kl_factor": float(self.state["kl_ctl"]["m"]),
                 "ent_coef": ent_used,
+                "ent_target": ent_target_now,
                 "vf_coef": vf_used,
                 "anchor_kl_coef": anchor_coef if (self.anchor is not None and not critic_only) else 0.0,
                 **aux_m,
@@ -153,6 +174,7 @@ class PPOTrainer:
             "lr": self.lr,
             "kl_factor": float(self.state["kl_ctl"]["m"]),
             "ent_coef": ent_coef,
+            "ent_target": ent_target_now,
             "vf_coef": vf_used,
             "anchor_kl_coef": anchor_coef if (self.anchor is not None and not critic_only) else 0.0,
             **aux_m,

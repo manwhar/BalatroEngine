@@ -8,7 +8,8 @@
 
 use std::cmp::Ordering;
 
-use super::hand_eval::MAX_HAND;
+use super::MAX_PICKS;
+use super::hand_eval::{CoreCtx, HS_ANY, MAX_HAND, core_ctx, core_rule};
 use super::order_mask::order_may_matter;
 use crate::actions::Action;
 use crate::card::{CardMask, Kind};
@@ -22,6 +23,8 @@ use crate::obs::candidates::{Rough, kicker_plays, preview_in, rough_score};
 pub const N_HAND_TYPES: usize = 12;
 /// Features emitted per hand type in `play_preview`.
 pub const PLAY_PREVIEW_F: usize = 8;
+/// Features emitted per hand type in `play_masks` (`MAX_HAND` card mask bits).
+pub const PLAY_MASKS_F: usize = MAX_HAND;
 /// Number of floats in `tactical_ctx` (`8` scalars + `MAX_HAND` card mask bits).
 pub const TACTICAL_CTX_F: usize = 8 + MAX_HAND;
 
@@ -149,11 +152,51 @@ fn side_and_econ(scratch: &mut Scratch, scenarios: &Scenarios<'_>, mask: CardMas
 	(side, econ)
 }
 
+/// Returns `true` when `mask` can be played legally under active Boss Blind
+/// rules and `BalEnv::step_select`'s sequential `core_rule` checks for
+/// `HandType::ALL[ht]` (using `HS_ANY` / `ACT_PLAY` semantics at `ht == 11`).
+fn is_mask_valid_for_verb(g: &Game, core: &CoreCtx, ht: usize, mask: CardMask) -> bool {
+	let count = mask.len();
+	let bits = mask.bits();
+	if count == 0
+		|| count > MAX_PICKS
+		|| count < core.lo
+		|| count > core.hi
+		|| !mask.fits(core.nh)
+		|| (bits & core.forced) != core.forced
+	{
+		return false;
+	}
+	if crate::round::debuffs_play(&g.blind, count, HandType::ALL[ht]) {
+		return false;
+	}
+	let rule_hand = if ht < N_HAND_TYPES - 1 { ht } else { HS_ANY };
+	let mut prefix = core.forced;
+	let mut rem = bits & !core.forced;
+	let mut npicks = 0usize;
+	while rem != 0 {
+		let idx = num::index(rem.trailing_zeros());
+		let (cm, _) = core_rule(core, rule_hand, prefix);
+		if ((cm >> idx) & 1) == 0 {
+			return false;
+		}
+		prefix |= 1u32 << idx;
+		rem &= rem - 1;
+		npicks += 1;
+		if npicks > MAX_PICKS {
+			return false;
+		}
+	}
+	let (_, stop) = core_rule(core, rule_hand, prefix);
+	stop
+}
+
 /// Shortlists up to `MAX_TOTAL_SIM` plays grouped by `HandType`: up to 2 distinct
 /// scoring cores per present hand type (primary cores first, then secondary / kicker).
 fn shortlist_per_hand_type(
 	g: &Game,
 	view: &Game,
+	core: &CoreCtx,
 	nh: usize,
 ) -> Vec<(usize, CardMask)> {
 	let flags = view.areas.eval_flags();
@@ -170,7 +213,10 @@ fn shortlist_per_hand_type(
 		}
 		let r = rough_score(&view.areas, &view.blind, &view.hands, mask, flags);
 		if let Some((ht, _)) = r.core {
-			by_type[ht as usize].push(r);
+			let hti = ht as usize;
+			if is_mask_valid_for_verb(g, core, hti, mask) {
+				by_type[hti].push(r);
+			}
 		}
 	}
 
@@ -225,9 +271,13 @@ fn shortlist_per_hand_type(
 			.find(|(_, c)| !c.core.face_down && !c.core.debuff && !c.is_stone() && c.rank == Rank::Six)
 	{
 		let six_mask = CardMask::from_bits(1u32 << six_idx);
-		if !seen_masks.contains(&six_mask) && legal.contains(&Action::Play(six_mask)) {
+		let hc_idx = HandType::HighCard as usize;
+		if !seen_masks.contains(&six_mask)
+			&& legal.contains(&Action::Play(six_mask))
+			&& is_mask_valid_for_verb(g, core, hc_idx, six_mask)
+		{
 			seen_masks.push(six_mask);
-			tier2.insert(0, (HandType::HighCard as usize, six_mask));
+			tier2.insert(0, (hc_idx, six_mask));
 		}
 	}
 
@@ -236,8 +286,11 @@ fn shortlist_per_hand_type(
 		if !seen_masks.contains(&km) && legal.contains(&Action::Play(km)) {
 			let r = rough_score(&view.areas, &view.blind, &view.hands, km, flags);
 			if let Some((ht, _)) = r.core {
-				seen_masks.push(km);
-				tier2.push((ht as usize, km));
+				let hti = ht as usize;
+				if is_mask_valid_for_verb(g, core, hti, km) {
+					seen_masks.push(km);
+					tier2.push((hti, km));
+				}
 			}
 		}
 	}
@@ -283,8 +336,9 @@ fn eval_moved_play(
 	}
 }
 
-/// Writes `[N_HAND_TYPES * PLAY_PREVIEW_F]` per-hand-type preview features and
-/// `[TACTICAL_CTX_F]` global tactical context + best-play card mask bits.
+/// Writes `[N_HAND_TYPES * PLAY_PREVIEW_F]` per-hand-type preview features,
+/// `[TACTICAL_CTX_F]` global tactical context + best-play card mask bits, and
+/// `[N_HAND_TYPES * PLAY_MASKS_F]` per-`HandType` optimal candidate card masks.
 ///
 /// When `hide_face_down` is set and any joker lies face down, emits zeros so
 /// previews never leak hidden joker identities (matching `obs::hidden_scoring_state`).
@@ -293,9 +347,11 @@ pub(super) fn write_tactical_preview(
 	hide_face_down: bool,
 	play_out: &mut [f32],
 	ctx_out: &mut [f32],
+	masks_out: &mut [f32],
 ) {
 	play_out[..N_HAND_TYPES * PLAY_PREVIEW_F].fill(0.0);
 	ctx_out[..TACTICAL_CTX_F].fill(0.0);
+	masks_out[..N_HAND_TYPES * PLAY_MASKS_F].fill(0.0);
 
 	if g.flow.state != State::SelectingHand || g.is_terminal() {
 		return;
@@ -310,7 +366,8 @@ pub(super) fn write_tactical_preview(
 	}
 
 	let scenarios = Scenarios::new(g, TACTICAL_SAMPLES);
-	let shortlist = shortlist_per_hand_type(g, scenarios.view(0), nh);
+	let core = core_ctx(g, hide_face_down);
+	let shortlist = shortlist_per_hand_type(g, scenarios.view(0), &core, nh);
 	if shortlist.is_empty() {
 		return;
 	}
@@ -328,7 +385,19 @@ pub(super) fn write_tactical_preview(
 		let chance = p0.chance || scenarios.hidden();
 		let replace = match best_s0[ht] {
 			None => true,
-			Some((_, prev_s0, _)) => s0 > prev_s0,
+			Some((prev_mask, prev_s0, prev_chance)) => {
+				if need > 0.0 && !chance && !prev_chance && s0 >= need && prev_s0 >= need {
+					let hv = held_card_value(g, nh, mask);
+					let prev_hv = held_card_value(g, nh, prev_mask);
+					if (hv - prev_hv).abs() > 1e-9 {
+						hv > prev_hv
+					} else {
+						mask.len() < prev_mask.len() || (mask.len() == prev_mask.len() && s0 > prev_s0)
+					}
+				} else {
+					s0 > prev_s0
+				}
+			}
 		};
 		if replace {
 			best_s0[ht] = Some((mask, s0, chance));
@@ -380,6 +449,13 @@ pub(super) fn write_tactical_preview(
 		row[5] = 0.0;
 		row[6] = num::feat(econ_delta);
 		row[7] = num::feat(held_value);
+
+		let mrow = &mut masks_out[ht * PLAY_MASKS_F..(ht + 1) * PLAY_MASKS_F];
+		for i in mask.indices() {
+			if i < PLAY_MASKS_F {
+				mrow[i] = 1.0;
+			}
+		}
 
 		candidates[ht] = Some(EvalCandidate {
 			hand_type: ht,
@@ -499,25 +575,39 @@ fn cmp_candidates(a: &EvalCandidate, b: &EvalCandidate, need: f64) -> Ordering {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::balatro::{
+		ACT_PLAY, ACT_PLAY_HAND, BalConfig, BalEnv, N_ACTIONS, N_SEL_VERBS, OBS_GROUPS, OBS_SIZE,
+		SEL_F, write_obs,
+	};
 	use crate::data::{Back, Joker, Rank, Suit};
 	use crate::inject::Inject;
 	use crate::Stake;
 
-	fn zero_bufs() -> (Vec<f32>, Vec<f32>) {
+	fn zero_bufs() -> (Vec<f32>, Vec<f32>, Vec<f32>) {
 		(
 			vec![0.0; N_HAND_TYPES * PLAY_PREVIEW_F],
 			vec![0.0; TACTICAL_CTX_F],
+			vec![0.0; N_HAND_TYPES * PLAY_MASKS_F],
 		)
+	}
+
+	fn play_action_for_ht(ht: usize) -> usize {
+		if ht < N_HAND_TYPES - 1 {
+			ACT_PLAY_HAND + ht
+		} else {
+			ACT_PLAY
+		}
 	}
 
 	#[test]
 	fn non_combat_states_emit_exact_zeros() {
 		let mut g = Game::new_run("TAC_NONCOMBAT", Back::Red, Stake::White);
 		assert_eq!(g.flow.state, State::BlindSelect);
-		let (mut pp, mut tc) = zero_bufs();
-		write_tactical_preview(&g, true, &mut pp, &mut tc);
+		let (mut pp, mut tc, mut pm) = zero_bufs();
+		write_tactical_preview(&g, true, &mut pp, &mut tc, &mut pm);
 		assert!(pp.iter().all(|&x| x == 0.0));
 		assert!(tc.iter().all(|&x| x == 0.0));
+		assert!(pm.iter().all(|&x| x == 0.0));
 
 		// Beat round 1 and enter shop -> still zeros.
 		g.step(Action::SelectBlind).unwrap();
@@ -527,9 +617,11 @@ mod tests {
 		assert_eq!(g.flow.state, State::Shop);
 		pp.fill(9.0);
 		tc.fill(9.0);
-		write_tactical_preview(&g, true, &mut pp, &mut tc);
+		pm.fill(9.0);
+		write_tactical_preview(&g, true, &mut pp, &mut tc, &mut pm);
 		assert!(pp.iter().all(|&x| x == 0.0));
 		assert!(tc.iter().all(|&x| x == 0.0));
+		assert!(pm.iter().all(|&x| x == 0.0));
 	}
 
 	#[test]
@@ -537,8 +629,8 @@ mod tests {
 		let mut g = Game::new_run("TAC_LETHAL", Back::Red, Stake::White);
 		g.step(Action::SelectBlind).unwrap();
 		g.blind.chips = 20.0; // Low blind so a single high card/pair cleanly clears it
-		let (mut pp, mut tc) = zero_bufs();
-		write_tactical_preview(&g, true, &mut pp, &mut tc);
+		let (mut pp, mut tc, mut pm) = zero_bufs();
+		write_tactical_preview(&g, true, &mut pp, &mut tc, &mut pm);
 
 		assert_eq!(tc[0], 1.0, "any_guaranteed_lethal should be 1.0");
 		assert!(tc[1] >= 1.0, "best_overall_ratio should be >= 1.0");
@@ -546,6 +638,7 @@ mod tests {
 		let mask_bits: usize = tc[8..].iter().filter(|&&v| v == 1.0).count();
 		assert!((1..=5).contains(&mask_bits), "best play mask should select 1..5 cards, got {mask_bits}");
 		assert!(pp.iter().all(|x| x.is_finite()) && tc.iter().all(|x| x.is_finite()));
+		assert!(pm.iter().all(|&x| x == 0.0 || x == 1.0));
 	}
 
 	#[test]
@@ -553,14 +646,20 @@ mod tests {
 		let mut g = Game::new_run("TAC_NONLETHAL", Back::Red, Stake::White);
 		g.step(Action::SelectBlind).unwrap();
 		g.blind.chips = 1_000_000_000.0;
-		let (mut pp, mut tc) = zero_bufs();
-		write_tactical_preview(&g, true, &mut pp, &mut tc);
+		let (mut pp, mut tc, mut pm) = zero_bufs();
+		write_tactical_preview(&g, true, &mut pp, &mut tc, &mut pm);
 
 		assert_eq!(tc[0], 0.0, "unreachable blind must not report lethal");
 		assert_eq!(tc[7], 0.0);
 		assert!(tc[2] > 0.0, "best_overall_log must still be positive");
 		for ht in 0..N_HAND_TYPES {
 			assert_eq!(pp[ht * PLAY_PREVIEW_F + 3], 0.0);
+			let row_sum: f32 = pm[ht * PLAY_MASKS_F..(ht + 1) * PLAY_MASKS_F].iter().sum();
+			if pp[ht * PLAY_PREVIEW_F] > 0.0 {
+				assert!((1.0..=5.0).contains(&row_sum));
+			} else {
+				assert_eq!(row_sum, 0.0);
+			}
 		}
 	}
 
@@ -576,8 +675,8 @@ mod tests {
 		g.areas.hand.cards[0].suit = Suit::Spades;
 		g.blind.chips = 10_000.0;
 
-		let (mut pp, mut tc) = zero_bufs();
-		write_tactical_preview(&g, true, &mut pp, &mut tc);
+		let (mut pp, mut tc, mut pm) = zero_bufs();
+		write_tactical_preview(&g, true, &mut pp, &mut tc, &mut pm);
 		assert!(
 			tc[4] > 0.0,
 			"Moving Joker (+4 mult) before Cavendish (x3) must report positive reorder_best_gain_log, got {}",
@@ -585,6 +684,7 @@ mod tests {
 		);
 		let any_row_gain = (0..N_HAND_TYPES).any(|h| pp[h * PLAY_PREVIEW_F + 5] > 0.0);
 		assert!(any_row_gain);
+		assert!(pm.iter().any(|&v| v == 1.0));
 	}
 
 	#[test]
@@ -598,18 +698,20 @@ mod tests {
 		for j in &mut g.areas.jokers {
 			j.core.face_down = true;
 		}
-		let (mut pp1, mut tc1) = zero_bufs();
-		let (mut pp2, mut tc2) = zero_bufs();
-		write_tactical_preview(&g, false, &mut pp1, &mut tc1);
-		write_tactical_preview(&g, false, &mut pp2, &mut tc2);
+		let (mut pp1, mut tc1, mut pm1) = zero_bufs();
+		let (mut pp2, mut tc2, mut pm2) = zero_bufs();
+		write_tactical_preview(&g, false, &mut pp1, &mut tc1, &mut pm1);
+		write_tactical_preview(&g, false, &mut pp2, &mut tc2, &mut pm2);
 		assert_eq!(pp1, pp2);
 		assert_eq!(tc1, tc2);
+		assert_eq!(pm1, pm2);
 		assert_eq!(tc1[4], 0.0, "Face-down jokers must not leak reorder oracle");
 		assert!(pp1.iter().all(|x| x.is_finite()) && tc1.iter().all(|x| x.is_finite()));
 
-		write_tactical_preview(&g, true, &mut pp1, &mut tc1);
+		write_tactical_preview(&g, true, &mut pp1, &mut tc1, &mut pm1);
 		assert!(pp1.iter().all(|&x| x == 0.0));
 		assert!(tc1.iter().all(|&x| x == 0.0));
+		assert!(pm1.iter().all(|&x| x == 0.0));
 	}
 
 	#[test]
@@ -643,8 +745,188 @@ mod tests {
 		g.areas.hand.cards[2].rank = Rank::Queen;
 		g.areas.hand.cards[3].rank = Rank::Six;
 		let nh = g.areas.hand.cards.len().min(MAX_HAND);
-		let sl = shortlist_per_hand_type(&g, &g, nh);
+		let core = core_ctx(&g, true);
+		let sl = shortlist_per_hand_type(&g, &g, &core, nh);
 		let has_solo_six = sl.iter().any(|&(_, m)| m == CardMask::from_bits(1u32 << 3));
 		assert!(has_solo_six, "Sixth Sense shortlist should include solo 6 on Hand 1");
+	}
+
+	#[test]
+	fn play_masks_match_best_and_respect_boss_blinds() {
+		assert_eq!(OBS_SIZE, 9144);
+		let masks_end = OBS_GROUPS
+			.iter()
+			.take_while(|(n, ..)| *n != "shop_cap_ctx")
+			.map(|(_, r, c)| r * c)
+			.sum::<usize>();
+		let masks_off: usize = OBS_GROUPS
+			.iter()
+			.take_while(|(n, ..)| *n != "play_masks")
+			.map(|(_, r, c)| r * c)
+			.sum();
+		let tac_off: usize = OBS_GROUPS
+			.iter()
+			.take_while(|(n, ..)| *n != "tactical_ctx")
+			.map(|(_, r, c)| r * c)
+			.sum();
+		assert_eq!(masks_off, 8640);
+		assert_eq!(tac_off + TACTICAL_CTX_F, masks_off);
+
+		// 1. Normal combat: every non-zero play_masks row executes legally in BalEnv, and
+		//    the overall best HandType row matches tactical_ctx[8..32] identically.
+		let mut g = Game::new_run("TAC_PM_EXEC", Back::Red, Stake::White);
+		g.step(Action::SelectBlind).unwrap();
+		g.areas.hand.cards[0].rank = Rank::Ace;
+		g.areas.hand.cards[0].suit = Suit::Spades;
+		g.areas.hand.cards[1].rank = Rank::Ace;
+		g.areas.hand.cards[1].suit = Suit::Hearts;
+		g.areas.hand.cards[2].rank = Rank::King;
+		g.areas.hand.cards[2].suit = Suit::Spades;
+		g.areas.hand.cards[3].rank = Rank::Queen;
+		g.areas.hand.cards[3].suit = Suit::Spades;
+		g.areas.hand.cards[4].rank = Rank::Jack;
+		g.areas.hand.cards[4].suit = Suit::Spades;
+		g.areas.hand.cards[5].rank = Rank::Ten;
+		g.areas.hand.cards[5].suit = Suit::Spades;
+
+		let mut obs = vec![0.0f32; OBS_SIZE];
+		write_obs(&mut g, true, None, false, &mut obs);
+		let tc = &obs[tac_off..masks_off];
+		let pm = &obs[masks_off..masks_end];
+		let best_ht_feat = tc[6];
+		let best_ht = ((best_ht_feat * N_HAND_TYPES as f32).round() as usize).saturating_sub(1);
+		assert_eq!(
+			&pm[best_ht * PLAY_MASKS_F..(best_ht + 1) * PLAY_MASKS_F],
+			&tc[8..32],
+			"play_masks[best_ht] must match tactical_ctx[8..32]"
+		);
+
+		let cfg = BalConfig::default();
+		for ht in 0..N_HAND_TYPES {
+			let row = &pm[ht * PLAY_MASKS_F..(ht + 1) * PLAY_MASKS_F];
+			let cards: Vec<i32> = row
+				.iter()
+				.enumerate()
+				.filter(|&(_, &v)| v > 0.5)
+				.map(|(i, _)| i as i32)
+				.collect();
+			if cards.is_empty() {
+				continue;
+			}
+			let mut env = BalEnv::new(cfg.clone());
+			env.load_game(g.clone(), false);
+			let act = play_action_for_ht(ht) as i32;
+			let info = env.step_select(act, &cards);
+			assert_eq!(info.illegal, 0, "play_masks[{ht}] ({cards:?}) must execute legally");
+		}
+
+		// 2. The Psychic: every non-zero mask must select exactly 5 cards.
+		let mut gp = g.clone();
+		gp.blind.kind = Some(BlindKind::Psychic);
+		gp.blind.disabled = false;
+		write_obs(&mut gp, true, None, false, &mut obs);
+		let pm_p = &obs[masks_off..masks_end];
+		assert!(pm_p.iter().any(|&v| v > 0.5));
+		for ht in 0..N_HAND_TYPES {
+			let row = &pm_p[ht * PLAY_MASKS_F..(ht + 1) * PLAY_MASKS_F];
+			let cards: Vec<i32> = row
+				.iter()
+				.enumerate()
+				.filter(|&(_, &v)| v > 0.5)
+				.map(|(i, _)| i as i32)
+				.collect();
+			if cards.is_empty() {
+				continue;
+			}
+			assert_eq!(cards.len(), 5, "Psychic play_masks[{ht}] must have 5 cards");
+			let mut env = BalEnv::new(cfg.clone());
+			env.load_game(gp.clone(), false);
+			let info = env.step_select(play_action_for_ht(ht) as i32, &cards);
+			assert_eq!(info.illegal, 0);
+		}
+
+		// 3. Cerulean Bell: forced card must appear in every non-zero mask and stripping
+		//    forced cards yields legal BalEnv::step_select execution.
+		let mut gc = g.clone();
+		gc.blind.kind = Some(BlindKind::FinalBell);
+		gc.blind.disabled = false;
+		gc.areas.hand.cards[6].forced = crate::card::Forced::Locked { place: 0 };
+		let mut env_c = BalEnv::new(cfg.clone());
+		env_c.load_game(gc.clone(), false);
+		let mut sel = vec![0.0f32; SEL_F];
+		let mut m = vec![0u8; N_ACTIONS];
+		let mut sp = vec![0i32; N_SEL_VERBS * 3];
+		let mut hc = vec![0i32; super::super::HS_CTX];
+		env_c.write_all_obs(&mut obs, &mut sel, &mut m, &mut sp, &mut hc);
+		let pm_c = &obs[masks_off..OBS_SIZE];
+		assert!(pm_c.iter().any(|&v| v > 0.5));
+		for ht in 0..N_HAND_TYPES {
+			let row = &pm_c[ht * PLAY_MASKS_F..(ht + 1) * PLAY_MASKS_F];
+			if row.iter().all(|&v| v < 0.5) {
+				continue;
+			}
+			assert!(row[6] > 0.5, "Cerulean Bell forced card 6 must be in play_masks[{ht}]");
+			let non_forced: Vec<i32> = row
+				.iter()
+				.enumerate()
+				.filter(|&(i, &v)| i != 6 && v > 0.5)
+				.map(|(i, _)| i as i32)
+				.collect();
+			let mut env_step = env_c.clone();
+			let info = env_step.step_select(play_action_for_ht(ht) as i32, &non_forced);
+			assert_eq!(info.illegal, 0, "Cerulean Bell stripped picks must be legal for ht={ht}");
+		}
+
+		// 4. The Eye / The Mouth: debuffed hand types must emit all zeros.
+		let mut ge = g.clone();
+		ge.blind.kind = Some(BlindKind::Eye);
+		ge.blind.disabled = false;
+		ge.blind.eye_hands.insert(HandType::Pair);
+		ge.blind.eye_hands.insert(HandType::Flush);
+		write_obs(&mut ge, true, None, false, &mut obs);
+		let pm_e = &obs[masks_off..masks_end];
+		let pair_idx = HandType::Pair as usize;
+		let flush_idx = HandType::Flush as usize;
+		assert!(pm_e[pair_idx * PLAY_MASKS_F..(pair_idx + 1) * PLAY_MASKS_F].iter().all(|&v| v == 0.0));
+		assert!(pm_e[flush_idx * PLAY_MASKS_F..(flush_idx + 1) * PLAY_MASKS_F].iter().all(|&v| v == 0.0));
+
+		let mut gm = g.clone();
+		gm.blind.kind = Some(BlindKind::Mouth);
+		gm.blind.disabled = false;
+		gm.blind.only_hand = Some(HandType::Flush);
+		write_obs(&mut gm, true, None, false, &mut obs);
+		let pm_m = &obs[masks_off..masks_end];
+		for ht in 0..N_HAND_TYPES {
+			if ht != flush_idx {
+				assert!(
+					pm_m[ht * PLAY_MASKS_F..(ht + 1) * PLAY_MASKS_F].iter().all(|&v| v == 0.0),
+					"The Mouth (only Flush) must zero play_masks[{ht}]"
+				);
+			}
+		}
+
+		// 5. Face-down card with obs_hide_face_down=true: any emitted mask must be legal
+		//    in BalEnv::step_select even though face-down card has hidden rank/suit.
+		let mut gf = g.clone();
+		gf.areas.hand.cards[1].core.face_down = true;
+		let mut env_f = BalEnv::new(cfg);
+		env_f.load_game(gf, false);
+		env_f.write_all_obs(&mut obs, &mut sel, &mut m, &mut sp, &mut hc);
+		let pm_f = &obs[masks_off..masks_end];
+		for ht in 0..N_HAND_TYPES {
+			let row = &pm_f[ht * PLAY_MASKS_F..(ht + 1) * PLAY_MASKS_F];
+			let cards: Vec<i32> = row
+				.iter()
+				.enumerate()
+				.filter(|&(_, &v)| v > 0.5)
+				.map(|(i, _)| i as i32)
+				.collect();
+			if cards.is_empty() {
+				continue;
+			}
+			let mut env_step = env_f.clone();
+			let info = env_step.step_select(play_action_for_ht(ht) as i32, &cards);
+			assert_eq!(info.illegal, 0, "Face-down play_masks[{ht}] ({cards:?}) must not be illegal");
+		}
 	}
 }

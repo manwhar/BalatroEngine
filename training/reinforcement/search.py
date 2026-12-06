@@ -19,7 +19,9 @@ from typing import Any, Sequence
 import numpy as np
 import torch
 
-from ..sim.env import ACTION_INDEX, ACTIONS, BalatroEnv, BalatroVecEnv, DECKS
+from ..models import hand_select as HS
+from ..models.tactical import PLAY_HAND_ACTION_NAMES
+from ..sim.env import ACTION_INDEX, ACTIONS, BalatroEnv, BalatroVecEnv, DECKS, IDS
 from .mcts import (
     MacroCandidate,
     build_macro_candidates_batch,
@@ -35,10 +37,56 @@ from .mcts import (
 _REORDER_ID = ACTION_INDEX["REORDER_JOKERS"]
 _REROLL_BOSS_ID = ACTION_INDEX["REROLL_BOSS"]
 _SKIP_BLIND_ID = ACTION_INDEX["SKIP_BLIND"]
+_SELECT_BLIND_ID = ACTION_INDEX["SELECT_BLIND"]
+_END_SHOP_ID = ACTION_INDEX["END_SHOP"]
+_REROLL_ID = ACTION_INDEX["REROLL"]
+_SKIP_PACK_ID = ACTION_INDEX["SKIP_PACK"]
 _CASH_OUT_ID = ACTION_INDEX["CASH_OUT"]
 _ROLL_MAX = 80
 _GAME_MAX = 800
 _EG_ALPHA = 0.05
+
+# Actions in Shop / Pack / BlindSelect that reveal unseen RNG and MUST be averaged over re-randomized worlds.
+_STOCHASTIC_SHOP_ACTIONS: frozenset[int] = frozenset(
+    {
+        _REROLL_ID,
+        _REROLL_BOSS_ID,
+        _SKIP_BLIND_ID,
+        _SELECT_BLIND_ID,
+        *(ACTION_INDEX[f"OPEN_{i}"] for i in range(4)),
+        *(ACTION_INDEX[f"PICK_{i}"] for i in range(8)),
+        *(ACTION_INDEX[f"BUY_USE_{i}"] for i in range(8)),
+        *(ACTION_INDEX[f"USE_CONS_{i}"] for i in range(10)),
+    }
+)
+_SELL_JOKER_IDS: tuple[int, ...] = tuple(ACTION_INDEX[f"SELL_JOKER_{i}"] for i in range(20))
+_BUY_IDS: tuple[int, ...] = tuple(ACTION_INDEX[f"BUY_{i}"] for i in range(8))
+_PLAY_ID: int = ACTION_INDEX["PLAY"]
+_PLAY_HAND_IDS: tuple[int, ...] = tuple(ACTION_INDEX[n] for n in PLAY_HAND_ACTION_NAMES)
+_PLAY_ANY_IDS: frozenset[int] = frozenset(_PLAY_HAND_IDS)
+_PLAY_AID_TO_HT: dict[int, int] = {aid: ht for ht, aid in enumerate(_PLAY_HAND_IDS)}
+_DNA_CID: int = int(IDS["center"]["j_dna"]) + 1
+_SIXTH_CID: int = int(IDS["center"]["j_sixth_sense"]) + 1
+_SQUARE_CID: int = int(IDS["center"]["j_square"]) + 1
+_STONE_CID: int = int(IDS["center"]["m_stone"]) + 1
+_STRONG_SKIP_TAG_IDS: frozenset[int] = frozenset(
+    int(IDS["tag"][k]) + 1
+    for k in (
+        "tag_investment",
+        "tag_voucher",
+        "tag_negative",
+        "tag_coupon",
+        "tag_d_six",
+        "tag_orbital",
+        "tag_rare",
+        "tag_polychrome",
+        "tag_holo",
+        "tag_foil",
+        "tag_double",
+        "tag_economy",
+    )
+    if k in IDS.get("tag", {})
+)
 
 
 def detect_critic_is_pwin(weights_path: str | Any | None) -> bool:
@@ -216,6 +264,15 @@ class BatchedSearchEngine:
         reorder_mask: bool = True,
         search_rounds: bool = True,
         search_shops: bool = True,
+        shop_beam: bool = False,
+        shop_beam_width: int = 6,
+        shop_beam_depth: int = 2,
+        shop_beam_worlds: int = 4,
+        shop_beam_round_gate: bool = True,
+        shop_beam_verify_finalists: int = 3,
+        shop_beam_verify_worlds: int = 3,
+        shop_beam_verify_blinds: int = 1,
+        lethal_verb_guard: bool = True,
         gumbel_m: int = 10,
         round_sim_budget: int = 48,
         shop_sim_budget: int = 64,
@@ -245,6 +302,15 @@ class BatchedSearchEngine:
         self.reorder_mask = bool(reorder_mask)
         self.search_rounds = bool(search_rounds)
         self.search_shops = bool(search_shops)
+        self.shop_beam = bool(shop_beam)
+        self.shop_beam_width = max(2, int(shop_beam_width))
+        self.shop_beam_depth = max(1, min(3, int(shop_beam_depth)))
+        self.shop_beam_worlds = max(1, int(shop_beam_worlds))
+        self.shop_beam_round_gate = bool(shop_beam_round_gate)
+        self.shop_beam_verify_finalists = max(0, int(shop_beam_verify_finalists))
+        self.shop_beam_verify_worlds = max(1, int(shop_beam_verify_worlds))
+        self.shop_beam_verify_blinds = max(1, int(shop_beam_verify_blinds))
+        self.lethal_verb_guard = bool(lethal_verb_guard)
         self.gumbel_m = max(2, int(gumbel_m))
         self.round_sim_budget = max(4, int(round_sim_budget))
         self.shop_sim_budget = max(4, int(shop_sim_budget))
@@ -273,6 +339,10 @@ class BatchedSearchEngine:
         self.total_searches = 0
         self.round_searches = 0
         self.shop_searches = 0
+        self.shop_beam_searches = 0
+        self.shop_beam_nodes = 0
+        self.shop_beam_verifications = 0
+        self.lethal_guard_fixes = 0
         self.gate_skips = 0
         self.overrides = 0
         self.total_rollout_steps = 0
@@ -307,6 +377,127 @@ class BatchedSearchEngine:
         self._vecs.clear()
 
     @staticmethod
+    def _should_trigger_shop_beam(
+        st_name: str,
+        mask_np: np.ndarray,
+        conf: float,
+        obs_row: np.ndarray | None,
+        gmap: dict[str, tuple[int, int, int]] | None,
+    ) -> bool:
+        """Tight Stage D gating: trigger intra-shop beam search only on decision-critical states."""
+        if obs_row is None or gmap is None:
+            return st_name in ("Shop", "Pack") or (st_name == "BlindSelect" and bool(mask_np[_SKIP_BLIND_ID]))
+        sc_off = gmap["scalars"][0] if "scalars" in gmap else -1
+        dollars = float(obs_row[sc_off + 12]) if sc_off >= 0 else 0.0
+        p_clear_boss = 1.0
+        p_clear_next = 1.0
+        if "shop_cap_ctx" in gmap:
+            sp_off = gmap["shop_cap_ctx"][0]
+            if float(obs_row[sp_off]) > 0.5:
+                p_clear_boss = float(obs_row[sp_off + 3])
+                p_clear_next = float(obs_row[sp_off + 6])
+        if st_name == "Shop":
+            return (conf < 0.85) and ((p_clear_boss < 0.85) or (p_clear_next < 0.90) or (dollars >= 15.0))
+        if st_name == "Pack":
+            return conf < 0.85
+        if st_name == "BlindSelect":
+            if bool(mask_np[_REROLL_BOSS_ID]):
+                return True
+            if bool(mask_np[_SKIP_BLIND_ID]):
+                if "blind_tags" in gmap and sc_off >= 0:
+                    bt_off = gmap["blind_tags"][0]
+                    on_deck = int(round(float(obs_row[sc_off + 26])))
+                    tag_id = int(round(float(obs_row[bt_off]))) if on_deck == 1 else (
+                        int(round(float(obs_row[bt_off + 1]))) if on_deck == 2 else 0
+                    )
+                    if tag_id in _STRONG_SKIP_TAG_IDS or (p_clear_boss < 0.85) or (p_clear_next < 0.85):
+                        return True
+                elif conf < 0.85:
+                    return True
+            if bool(mask_np[_REORDER_ID]) and has_utility_reorder_opp(obs_row, gmap):
+                return True
+        return False
+
+    @staticmethod
+    def _reorder_justified(obs_row: np.ndarray, gmap: dict[str, tuple[int, int, int]]) -> bool:
+        """True only when structural joker order is suboptimal or copy/at-blind utility reorder applies."""
+        if "shop_cap_ctx" in gmap:
+            sp_off = gmap["shop_cap_ctx"][0]
+            if float(obs_row[sp_off]) > 0.5 and float(obs_row[sp_off + 15]) > 0.5:
+                return True
+        return bool(has_utility_reorder_opp(obs_row, gmap))
+
+    @staticmethod
+    def _has_hand1_dna_sixth_conflict(obs_row: np.ndarray, gmap: dict[str, tuple[int, int, int]]) -> bool:
+        """True on Hand 1 when DNA or Sixth Sense (with an un-debuffed 6 in hand) could want a 1-card play."""
+        if "scalars" not in gmap or "jokers" not in gmap:
+            return False
+        sc_off = gmap["scalars"][0]
+        if float(obs_row[sc_off + 34]) > 0.5:
+            return False
+        jk_off, jk_r, jk_c = gmap["jokers"]
+        jmat = obs_row[jk_off : jk_off + jk_r * jk_c].reshape(jk_r, jk_c)
+        active_cids = {int(round(float(r[1]))) for r in jmat if r[0] > 0.5 and r[6] < 0.5}
+        if _DNA_CID in active_cids:
+            return True
+        if _SIXTH_CID in active_cids and "hand" in gmap:
+            hd_off, hd_r, hd_c = gmap["hand"]
+            hmat = obs_row[hd_off : hd_off + hd_r * hd_c].reshape(hd_r, hd_c)
+            for r in hmat:
+                if r[0] > 0.5 and r[6] < 0.5 and r[7] < 0.5 and int(round(float(r[1]))) != _STONE_CID and int(round(float(r[2]))) == 6:
+                    return True
+        return False
+
+    def _extract_guaranteed_lethal_cand(
+        self,
+        obs_row: np.ndarray,
+        mask_1d: np.ndarray,
+        spec_row: np.ndarray,
+        hctx_row: np.ndarray,
+    ) -> MacroCandidate | None:
+        """Extracts Rust's guaranteed-lethal `(PLAY_*, rust_mask_picks)` candidate if available."""
+        gmap = self.gmap
+        if "tactical_ctx" not in gmap or "play_preview" not in gmap or "play_masks" not in gmap:
+            return None
+        tc_off = gmap["tactical_ctx"][0]
+        if float(obs_row[tc_off]) <= 0.5:
+            return None
+        pp_off, pp_r, pp_c = gmap["play_preview"]
+        pm_off, pm_r, pm_c = gmap["play_masks"]
+        pp = obs_row[pp_off : pp_off + pp_r * pp_c].reshape(pp_r, pp_c)
+        pm = obs_row[pm_off : pm_off + pm_r * pm_c].reshape(pm_r, pm_c)
+
+        best_ht = int(round(float(obs_row[tc_off + 6]) * 12.0)) - 1
+        cand_hts: list[int] = []
+        if 0 <= best_ht < 12:
+            cand_hts.append(best_ht)
+        for ht in range(12):
+            if ht != best_ht and pp[ht, 3] > 0.5:
+                cand_hts.append(ht)
+
+        sel_vmap = self.model.sel_vmap
+        for ht in cand_hts:
+            if pp[ht, 3] <= 0.5:
+                continue
+            aid = _PLAY_HAND_IDS[ht]
+            if not bool(mask_1d[aid]):
+                continue
+            row_m = pm[ht]
+            if not (row_m > 0.5).any():
+                continue
+            forced = {h for h in range(24) if ((int(hctx_row[h]) >> 9) & 1) != 0}
+            picks = tuple(h for h in range(24) if row_m[h] > 0.5 and h not in forced)
+            vi = int(sel_vmap[aid].item())
+            if vi >= 0:
+                lo, hi, elig = (int(spec_row[vi, 0]), int(spec_row[vi, 1]), int(spec_row[vi, 2]))
+                sp4 = (vi, lo, hi, elig)
+            else:
+                sp4 = (-1, 0, -1, 0)
+            pm5 = (int(HS.STOP_BIT | HS.RUST_MASK_BIT), int(HS.STOP_BIT), int(HS.STOP_BIT), int(HS.STOP_BIT), int(HS.STOP_BIT))
+            return MacroCandidate(action=aid, picks=picks, sel_spec=sp4, pick_masks=pm5)
+        return None
+
+    @staticmethod
     def _classify_state(
         st_name: str,
         mask_np: np.ndarray,
@@ -315,17 +506,34 @@ class BatchedSearchEngine:
         *,
         search_rounds: bool,
         search_shops: bool,
+        shop_beam: bool = False,
+        shop_beam_round_gate: bool = True,
+        conf: float = 0.0,
         obs_row: np.ndarray | None = None,
         gmap: dict[str, tuple[int, int, int]] | None = None,
     ) -> str | None:
-        """Returns `'round'`, `'shop'`, or `None` if state should run greedy directly."""
+        """Returns `'round'`, `'shop'`, `'shop_beam'`, or `None` if state should run greedy directly."""
         if is_term or run_won:
             return None
         legal_n = int(mask_np.sum())
         if legal_n <= 1:
             return None
         if st_name == "SelectingHand" and search_rounds:
+            if shop_beam and shop_beam_round_gate and obs_row is not None and gmap is not None:
+                # Targeted round lookahead ONLY when no guaranteed lethal is available AND hands_left <= 2
+                tc_off = gmap["tactical_ctx"][0] if "tactical_ctx" in gmap else -1
+                sc_off = gmap["scalars"][0] if "scalars" in gmap else -1
+                lethal_avail = bool(tc_off >= 0 and float(obs_row[tc_off]) > 0.5)
+                hands_left = float(obs_row[sc_off + 13]) if sc_off >= 0 else 4.0
+                if lethal_avail or hands_left > 2.5:
+                    return None
             return "round"
+        if shop_beam:
+            if st_name in ("Shop", "Pack", "BlindSelect") and BatchedSearchEngine._should_trigger_shop_beam(
+                st_name, mask_np, conf, obs_row, gmap
+            ):
+                return "shop_beam"
+            return None
         if search_shops:
             if st_name in ("Shop", "Pack"):
                 return "shop"
@@ -603,6 +811,7 @@ class BatchedSearchEngine:
             glob_h,
             hand_info,
             joker_h,
+            obs_t=x_t,
             amp=use_amp,
         )
 
@@ -614,13 +823,69 @@ class BatchedSearchEngine:
         lp_np = lp_a.float().cpu().numpy()
         pwin_np = pwin_t.float().cpu().numpy()
 
-        # Classify games: bypass vs round search vs shop search
+        # Classify games: bypass vs round search vs flat shop search vs Stage D intra-shop beam search
         results: list[SearchResult | None] = [None] * bsz
         search_gi: list[int] = []
         search_modes: list[str] = []
+        beam_gi: list[int] = []
 
         for i in range(bsz):
             st_name, _, _, _, _, run_won, is_term = envs[i].status()
+            ga = int(greedy_a_np[i])
+
+            # Tactical Lethal-Verb Guard: when guaranteed lethal exists and policy picks generic ACT_PLAY
+            # or a non-lethal PLAY_* (or non-play on last hand without Hand-1 DNA/Sixth Sense conflict),
+            # directly enforce Rust's guaranteed-lethal declared verb & mask and record for distillation.
+            if self.lethal_verb_guard and st_name == "SelectingHand" and not is_term and not run_won:
+                leth = self._extract_guaranteed_lethal_cand(raw_np[i], mask_np[i], spec_np[i], hctx_np[i])
+                if leth is not None:
+                    pp_off, pp_r, pp_c = self.gmap["play_preview"]
+                    ga_is_lethal_declared = (
+                        ga in _PLAY_AID_TO_HT
+                        and ga != _PLAY_ID
+                        and float(raw_np[i, pp_off + _PLAY_AID_TO_HT[ga] * pp_c + 3]) > 0.5
+                    )
+                    if not ga_is_lethal_declared:
+                        sc_off = self.gmap["scalars"][0]
+                        hands_left = float(raw_np[i, sc_off + 13])
+                        conflict = self._has_hand1_dna_sixth_conflict(raw_np[i], self.gmap)
+                        greedy_pks = [int(p) for p in g_pk_np[i] if int(p) >= 0]
+                        chose_nonlethal_play = ga in _PLAY_ANY_IDS
+                        if (hands_left <= 1.5 and not conflict) or (
+                            chose_nonlethal_play and not (conflict and len(greedy_pks) == 1)
+                        ):
+                            self.lethal_guard_fixes += 1
+                            self.overrides += 1
+                            p_vec = np.where(mask_np[i], probs_np[i], 0.0).astype(np.float32)
+                            s_p = float(p_vec.sum())
+                            if s_p > 0.0:
+                                p_vec /= s_p
+                            pi_imp = (0.05 * p_vec).astype(np.float32)
+                            pi_imp[leth.action] += 0.95
+                            pi_imp /= max(1e-8, float(pi_imp.sum()))
+                            results[i] = SearchResult(
+                                action=int(leth.action),
+                                picks=list(leth.picks),
+                                sel_spec=np.asarray(leth.sel_spec, dtype=np.int32),
+                                pick_masks=np.asarray(leth.pick_masks, dtype=np.int32),
+                                pi_improved=pi_imp,
+                                q_root=max(float(pwin_np[i]), 0.5),
+                                v_prior=float(pwin_np[i]),
+                                conf=float(probs_np[i, leth.action]),
+                                used_search=True,
+                                overrode_greedy=True,
+                                cand_count=1,
+                                worlds_evaluated=0,
+                                top3_str=_format_top3(probs_np[i], mask_np[i]),
+                                note=f"lethal_verb_guard({ACTIONS[ga]}->{ACTIONS[leth.action]})",
+                                kl_prior=0.0,
+                                distill_action=int(leth.action),
+                                distill_picks=list(leth.picks),
+                                distill_sel_spec=np.asarray(leth.sel_spec, dtype=np.int32),
+                                distill_pick_masks=np.asarray(leth.pick_masks, dtype=np.int32),
+                            )
+                            continue
+
             mode = self._classify_state(
                 st_name,
                 mask_np[i],
@@ -628,10 +893,12 @@ class BatchedSearchEngine:
                 run_won,
                 search_rounds=self.search_rounds,
                 search_shops=self.search_shops,
+                shop_beam=self.shop_beam,
+                shop_beam_round_gate=self.shop_beam_round_gate,
+                conf=float(probs_np[i, ga]),
                 obs_row=raw_np[i],
                 gmap=self.gmap,
             )
-            ga = int(greedy_a_np[i])
 
             if mode is None:
                 p_vec = np.where(mask_np[i], probs_np[i], 0.0).astype(np.float32)
@@ -657,9 +924,41 @@ class BatchedSearchEngine:
                     distill_sel_spec=g_sp_np[i].copy(),
                     distill_pick_masks=g_pm_np[i].copy(),
                 )
+            elif mode == "shop_beam":
+                beam_gi.append(i)
             else:
                 search_gi.append(i)
                 search_modes.append(mode)
+
+        if beam_gi:
+            beam_results = self._run_shop_beam_batch(
+                envs,
+                infos,
+                game_ids,
+                decision_ids,
+                beam_gi,
+                raw_np,
+                mask_np,
+                spec_np,
+                hctx_np,
+                probs_np,
+                lp_np,
+                pwin_np,
+                greedy_a_np,
+                g_pk_np,
+                g_sp_np,
+                g_pm_np,
+                x_t,
+                spec_t,
+                hctx_t,
+                hand_h,
+                glob_h,
+                hand_info,
+                joker_h,
+                use_amp=use_amp,
+            )
+            for gi, bres in zip(beam_gi, beam_results):
+                results[gi] = bres
 
         if not search_gi:
             if was_training:
@@ -688,6 +987,7 @@ class BatchedSearchEngine:
             gmap=self.gmap,
             amp=use_amp,
             pick_fn=self.net.pick_roll,
+            use_gumbel_noise=self.use_gumbel_noise,
         )
 
         # Zero out Gumbel noise if pure deterministic test-time inference is requested
@@ -925,6 +1225,607 @@ class BatchedSearchEngine:
             self.model.train()
         return [r for r in results if r is not None]
 
+    @staticmethod
+    def _select_shop_beam_actions(
+        mask_1d: np.ndarray,
+        lp_1d: np.ndarray,
+        obs_row: np.ndarray,
+        gmap: dict[str, tuple[int, int, int]],
+        *,
+        beam_width: int,
+        greedy_a: int | None = None,
+        is_root: bool = True,
+    ) -> list[int]:
+        """Selects macro-actions for intra-shop beam expansion, guaranteeing Sell->Buy & EndShop coverage."""
+        legal = np.flatnonzero(mask_1d)
+        if len(legal) == 0:
+            return []
+        selected: list[int] = []
+        seen: set[int] = set()
+
+        def add(aid: int) -> None:
+            if aid >= 0 and aid not in seen and bool(mask_1d[aid]):
+                seen.add(aid)
+                selected.append(int(aid))
+
+        allow_reorder = BatchedSearchEngine._reorder_justified(obs_row, gmap)
+        if greedy_a is not None and (int(greedy_a) != _REORDER_ID or allow_reorder):
+            add(int(greedy_a))
+
+        order = legal[np.argsort(-lp_1d[legal])]
+        cap = beam_width if is_root else max(3, min(4, beam_width))
+        for aid_np in order:
+            aid = int(aid_np)
+            if aid == _REORDER_ID and not allow_reorder:
+                continue
+            add(aid)
+            if len(selected) >= cap:
+                break
+
+        # Always compare against baseline shop exit (`END_SHOP`), Reroll (when affordable), and BlindSelect (`SELECT`/`SKIP`).
+        if bool(mask_1d[_END_SHOP_ID]):
+            add(_END_SHOP_ID)
+            if is_root and bool(mask_1d[_REROLL_ID]):
+                sc_off = gmap["scalars"][0] if "scalars" in gmap else -1
+                if sc_off < 0 or float(obs_row[sc_off + 12]) >= 8.0:
+                    add(_REROLL_ID)
+            if not is_root:
+                # At depth >= 1 (e.g. right after Sell), explicitly include top legal BUY_0..7 by shop_preview gain
+                legal_buys = [aid for aid in _BUY_IDS if bool(mask_1d[aid])]
+                if legal_buys:
+                    sp_pv_off = gmap["shop_preview"][0] if "shop_preview" in gmap else -1
+                    legal_buys.sort(
+                        key=lambda aid: (
+                            float(obs_row[sp_pv_off + (aid - _BUY_IDS[0]) * 4]) if sp_pv_off >= 0 else 0.0,
+                            float(lp_1d[aid]),
+                        ),
+                        reverse=True,
+                    )
+                    for aid in legal_buys[:2]:
+                        add(aid)
+        if bool(mask_1d[_SELECT_BLIND_ID]):
+            add(_SELECT_BLIND_ID)
+        if bool(mask_1d[_SKIP_BLIND_ID]):
+            add(_SKIP_BLIND_ID)
+
+        # Explicitly include 1-2 SELL_JOKER candidates at root when slots are tight or cash is short so Sell->Buy is discovered.
+        if is_root and bool(mask_1d[_END_SHOP_ID]):
+            legal_sells = [aid for aid in _SELL_JOKER_IDS if bool(mask_1d[aid])]
+            if legal_sells:
+                sc_off = gmap["scalars"][0] if "scalars" in gmap else -1
+                dollars = float(obs_row[sc_off + 12]) if sc_off >= 0 else 0.0
+                jokers_free = 1.0
+                if "shop_cap_ctx" in gmap:
+                    jokers_free = float(obs_row[gmap["shop_cap_ctx"][0] + 14])
+                need_slot_or_cash = (jokers_free <= 0.05) or (dollars < 10.0)
+                if need_slot_or_cash:
+                    # Prefer jokers with smallest negative sell impact (highest gain in joker_preview), tie-breaking by lp
+                    jp_off = gmap["joker_preview"][0] if "joker_preview" in gmap else -1
+                    def _sell_key(aid: int) -> tuple[float, float]:
+                        slot = aid - _SELL_JOKER_IDS[0]
+                        g_val = float(obs_row[jp_off + slot * 4]) if jp_off >= 0 else 0.0
+                        return (g_val, float(lp_1d[aid]))
+                    legal_sells.sort(key=_sell_key, reverse=True)
+                    for aid in legal_sells[:2]:
+                        add(aid)
+
+        return selected
+
+    @torch.no_grad()
+    def _run_shop_beam_batch(
+        self,
+        envs: Sequence[BalatroEnv],
+        infos: Sequence[dict[str, Any]],
+        game_ids: Sequence[int],
+        decision_ids: Sequence[int],
+        beam_gi: list[int],
+        raw_np: np.ndarray,
+        mask_np: np.ndarray,
+        spec_np: np.ndarray,
+        hctx_np: np.ndarray,
+        probs_np: np.ndarray,
+        lp_np: np.ndarray,
+        pwin_np: np.ndarray,
+        greedy_a_np: np.ndarray,
+        g_pk_np: np.ndarray,
+        g_sp_np: np.ndarray,
+        g_pm_np: np.ndarray,
+        x_t: torch.Tensor,
+        spec_t: torch.Tensor,
+        hctx_t: torch.Tensor,
+        hand_h: torch.Tensor,
+        glob_h: torch.Tensor,
+        hand_info: tuple[torch.Tensor, ...],
+        joker_h: torch.Tensor,
+        *,
+        use_amp: bool,
+    ) -> list[SearchResult]:
+        """Selective depth 2-3 intra-shop beam search with strict W-world zero-peeking on stochastic actions."""
+        n_b = len(beam_gi)
+        owned_envs: list[BalatroEnv] = []
+        prev_buckets = getattr(self.model, "len_buckets", 1)
+
+        try:
+            # 1. Build root macro candidates for every beam-searching game in one batched pick-decode pass
+            root_cands: list[list[MacroCandidate]] = [[] for _ in range(n_b)]
+            dec_rows: list[int] = []
+            dec_aids: list[int] = []
+            dec_meta: list[tuple[int, int]] = []  # (k, aid)
+
+            for k, gi in enumerate(beam_gi):
+                self.total_searches += 1
+                self.shop_searches += 1
+                self.shop_beam_searches += 1
+                ga = int(greedy_a_np[gi])
+                aids = self._select_shop_beam_actions(
+                    mask_np[gi],
+                    lp_np[gi],
+                    raw_np[gi],
+                    self.gmap,
+                    beam_width=self.shop_beam_width,
+                    greedy_a=ga,
+                    is_root=True,
+                )
+                for aid in aids:
+                    dec_rows.append(gi)
+                    dec_aids.append(aid)
+                    dec_meta.append((k, aid))
+
+            if dec_rows:
+                r_idx = torch.tensor(dec_rows, device=self.device, dtype=torch.long)
+                a_dec = torch.tensor(dec_aids, device=self.device, dtype=torch.long)
+                pk_d, sp_d, pm_d = decode_greedy_picks_batch(
+                    self.model,
+                    a_dec,
+                    spec_t.index_select(0, r_idx),
+                    hctx_t.index_select(0, r_idx),
+                    hctx_np[np.asarray(dec_rows, dtype=np.int64)],
+                    hand_h.index_select(0, r_idx),
+                    glob_h.index_select(0, r_idx),
+                    tuple(t.index_select(0, r_idx) for t in hand_info),
+                    joker_h.index_select(0, r_idx),
+                    obs_t=x_t.index_select(0, r_idx),
+                    amp=use_amp,
+                )
+                pk_d_np = pk_d.cpu().numpy()
+                sp_d_np = sp_d.cpu().numpy()
+                pm_d_np = pm_d.cpu().numpy()
+                for row_i, (k, aid) in enumerate(dec_meta):
+                    gi = beam_gi[k]
+                    pks = tuple(int(p) for p in pk_d_np[row_i] if int(p) >= 0)
+                    root_cands[k].append(
+                        MacroCandidate(
+                            action=aid,
+                            picks=pks,
+                            sel_spec=tuple(int(x) for x in sp_d_np[row_i]),
+                            pick_masks=tuple(int(x) for x in pm_d_np[row_i]),
+                        )
+                    )
+
+            best_q: list[list[float]] = [[-1e9] * len(root_cands[k]) for k in range(n_b)]
+            eval_counts: list[list[int]] = [[0] * len(root_cands[k]) for k in range(n_b)]
+
+            # Beam frontier entries: (k, root_ci, env, obs_row, mask_row, lp_row, reorder_pen, action_tuple_list)
+            # At depth 0, frontier expands root_cands directly.
+            frontier: list[tuple[int, int, BalatroEnv, float, list[tuple[int, tuple[int, ...]]]]] = []
+            for k, gi in enumerate(beam_gi):
+                for ci, cand in enumerate(root_cands[k]):
+                    frontier.append((k, ci, envs[gi], 0.0, [(cand.action, cand.picks)]))
+
+            for depth in range(self.shop_beam_depth):
+                if not frontier:
+                    break
+
+                # Expand every (parent_env, action, picks) in frontier
+                # Stochastic actions expand across `W = shop_beam_worlds` re-randomized unseen-RNG worlds!
+                group_vals: list[list[float]] = []
+                group_meta: list[tuple[int, int, float, bool]] = []  # (k, root_ci, reorder_pen, is_stoch)
+                eval_envs: list[BalatroEnv] = []
+                eval_gids: list[int] = []  # index into group_vals
+                eval_settle_mode: list[str] = []  # "", "pack", "reroll"
+                eval_is_det_expandable: list[bool] = []
+                eval_det_meta: list[tuple[int, int, float]] = []
+
+                for k, root_ci, p_env, r_pen, acts_to_try in frontier:
+                    gi = beam_gi[k]
+                    for aid, picks in acts_to_try:
+                        is_stoch = aid in _STOCHASTIC_SHOP_ACTIONS
+                        n_w = self.shop_beam_worlds if is_stoch else 1
+                        new_pen = r_pen + (1e-4 if aid == _REORDER_ID else 0.0)
+                        g_id = len(group_vals)
+                        group_vals.append([])
+                        group_meta.append((k, root_ci, new_pen, is_stoch))
+                        for w in range(n_w):
+                            ws = (
+                                _world_seed(game_ids[gi], decision_ids[gi], w, depth * 31 + aid * 7 + root_ci)
+                                if is_stoch
+                                else None
+                            )
+                            c_env = p_env.clone_env(resample_seed=ws)
+                            owned_envs.append(c_env)
+                            _, _, term, trunc, c_inf = c_env.step((aid, list(picks)))
+                            self.shop_beam_nodes += 1
+                            if term or trunc:
+                                group_vals[g_id].append(1.0 if bool(c_inf.get("won", False)) else 0.0)
+                                continue
+                            st_c, _, _, _, _, rwon_c, is_term_c = c_env.status()
+                            if rwon_c:
+                                group_vals[g_id].append(1.0)
+                                continue
+                            if is_term_c:
+                                group_vals[g_id].append(0.0)
+                                continue
+                            settle_m = ""
+                            if is_stoch:
+                                if st_c == "Pack":
+                                    settle_m = "pack"
+                                elif aid == _REROLL_ID and st_c == "Shop":
+                                    settle_m = "reroll"
+                            det_exp = (
+                                (not is_stoch)
+                                and (depth + 1 < self.shop_beam_depth)
+                                and (st_c in ("Shop", "Pack"))
+                                and (aid not in (_END_SHOP_ID, _SKIP_PACK_ID))
+                                and (int(c_env.action_masks().sum()) > 1)
+                            )
+                            eval_envs.append(c_env)
+                            eval_gids.append(g_id)
+                            eval_settle_mode.append(settle_m)
+                            eval_is_det_expandable.append(det_exp)
+                            eval_det_meta.append((k, root_ci, new_pen))
+
+                # Fast batched greedy settle for stochastic Pack / Reroll children (max 2 steps)
+                for settle_step in range(2):
+                    s_idxs = [
+                        idx
+                        for idx, sm in enumerate(eval_settle_mode)
+                        if (sm == "pack" and eval_envs[idx].status()[0] == "Pack")
+                        or (sm == "reroll" and settle_step == 0 and eval_envs[idx].status()[0] == "Shop")
+                    ]
+                    if not s_idxs:
+                        break
+                    if hasattr(self.model, "len_buckets"):
+                        self.model.len_buckets = 1 if len(s_idxs) <= 64 else prev_buckets
+                    s_raw = np.stack([eval_envs[i].obs_buffer for i in s_idxs], axis=0)
+                    s_sel = np.stack([eval_envs[i]._selbuf for i in s_idxs], axis=0)
+                    s_mask = np.stack([eval_envs[i].action_masks() for i in s_idxs], axis=0)
+                    s_spec = np.stack([eval_envs[i].sel_specs() for i in s_idxs], axis=0)
+                    s_hctx = np.stack([eval_envs[i].hand_ctx() for i in s_idxs], axis=0)
+                    sx_t = torch.cat([torch.from_numpy(s_raw).to(self.device), torch.from_numpy(s_sel).to(self.device)], dim=1)
+                    sa_t, _, _, spk_t, _, _ = self.model.act(
+                        sx_t,
+                        torch.from_numpy(s_mask).to(self.device),
+                        torch.from_numpy(s_spec).to(self.device).long(),
+                        torch.from_numpy(s_hctx).to(self.device),
+                        s_hctx,
+                        amp=use_amp,
+                        pick_fn=self.net.pick_roll,
+                        greedy=True,
+                    )
+                    s_apk = torch.cat([sa_t[:, None], spk_t], dim=1).cpu().numpy()
+                    for loc_i, idx in enumerate(s_idxs):
+                        aid_s = int(s_apk[loc_i, 0])
+                        pks_s = [int(p) for p in s_apk[loc_i, 1:] if int(p) >= 0]
+                        _, _, term_s, trunc_s, inf_s = eval_envs[idx].step((aid_s, pks_s))
+                        if term_s or trunc_s:
+                            group_vals[eval_gids[idx]].append(1.0 if bool(inf_s.get("won", False)) else 0.0)
+                            eval_settle_mode[idx] = "done"
+
+                # Single batched GPU forward pass over all surviving non-terminal children
+                alive_idxs = [i for i, sm in enumerate(eval_settle_mode) if sm != "done"]
+                need_next_expand = (depth + 1 < self.shop_beam_depth) and any(
+                    eval_is_det_expandable[i] for i in alive_idxs
+                )
+                child_scores: dict[int, float] = {}
+                next_candidates_by_game: list[list[tuple[float, int, int, float, BalatroEnv, np.ndarray, np.ndarray]]] = [
+                    [] for _ in range(n_b)
+                ]
+
+                if alive_idxs:
+                    self.total_leaf_evals += len(alive_idxs)
+                    if hasattr(self.model, "len_buckets"):
+                        self.model.len_buckets = 1 if len(alive_idxs) <= 64 else prev_buckets
+                    c_raw = np.stack([eval_envs[i].obs_buffer for i in alive_idxs], axis=0)
+                    c_sel = np.stack([eval_envs[i]._selbuf for i in alive_idxs], axis=0)
+                    cx_t = torch.cat(
+                        [torch.from_numpy(c_raw).to(self.device), torch.from_numpy(c_sel).to(self.device)],
+                        dim=1,
+                    )
+                    if need_next_expand:
+                        c_mask = np.stack([eval_envs[i].action_masks() for i in alive_idxs], axis=0)
+                        cmask_t = torch.from_numpy(c_mask).to(self.device)
+                        with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+                            c_logits, c_val_t, c_hand_h, c_glob_h, c_hand_info, c_joker_h = self.model(cx_t, extra=True)
+                            c_lp_a, _ = self.model.action_dist(c_logits, c_glob_h, cmask_t)
+                            c_pwin_t = extract_pwin(
+                                self.model,
+                                c_glob_h[:, 0],
+                                c_val_t,
+                                value_source=self.value_source,
+                                critic_is_pwin=self.critic_is_pwin,
+                            )
+                        c_pwin_np = c_pwin_t.float().cpu().numpy()
+                        c_lp_np = c_lp_a.float().cpu().numpy()
+                    else:
+                        c_pwin_np = predict_pwin_from_obs(
+                            self.model,
+                            cx_t,
+                            amp=use_amp,
+                            value_source=self.value_source,
+                            critic_is_pwin=self.critic_is_pwin,
+                        ).float().cpu().numpy()
+                        c_mask = None
+                        c_lp_np = None
+
+                    sp_cap_off = self.gmap["shop_cap_ctx"][0] if "shop_cap_ctx" in self.gmap else -1
+                    for loc_i, idx in enumerate(alive_idxs):
+                        pv = float(c_pwin_np[loc_i])
+                        # Gentle Rust BuildPreview tie-breaker (`cap_next` + `cap_boss` clear prob)
+                        if sp_cap_off >= 0 and float(c_raw[loc_i, sp_cap_off]) > 0.5:
+                            p_clr = 0.5 * (float(c_raw[loc_i, sp_cap_off + 3]) + float(c_raw[loc_i, sp_cap_off + 6]))
+                            pv = min(1.0, pv + 0.02 * p_clr)
+                        group_vals[eval_gids[idx]].append(pv)
+                        child_scores[idx] = pv
+                        if need_next_expand and eval_is_det_expandable[idx]:
+                            k_c, rci_c, rpen_c = eval_det_meta[idx]
+                            assert c_mask is not None and c_lp_np is not None
+                            next_candidates_by_game[k_c].append(
+                                (pv - rpen_c, loc_i, rci_c, rpen_c, eval_envs[idx], c_mask[loc_i], c_lp_np[loc_i])
+                            )
+
+                # Aggregate each group (mean across W worlds for stochastic, exact single val for deterministic)
+                for g_id, vals in enumerate(group_vals):
+                    if not vals:
+                        continue
+                    k_g, rci_g, rpen_g, _ = group_meta[g_id]
+                    g_mean = float(sum(vals) / len(vals)) - rpen_g
+                    eval_counts[k_g][rci_g] += len(vals)
+                    if g_mean > best_q[k_g][rci_g]:
+                        best_q[k_g][rci_g] = g_mean
+
+                # Prune to top `shop_beam_width` deterministic nodes per game and decode their depth+1 picks
+                next_frontier: list[tuple[int, int, BalatroEnv, float, list[tuple[int, tuple[int, ...]]]]] = []
+                if need_next_expand and alive_idxs:
+                    sub_dec_loc: list[int] = []
+                    sub_dec_aids: list[int] = []
+                    sub_node_specs: list[tuple[int, int, BalatroEnv, float, int, int]] = []
+                    # (k, root_ci, env, rpen, start_idx_in_dec, count)
+                    for k_c in range(n_b):
+                        cands_k = next_candidates_by_game[k_c]
+                        if not cands_k:
+                            continue
+                        cands_k.sort(key=lambda t: t[0], reverse=True)
+                        # Keep top beam_width nodes
+                        kept = cands_k[: self.shop_beam_width]
+                        for _, loc_i, rci_c, rpen_c, env_c, m_row, lp_row in kept:
+                            aids_next = self._select_shop_beam_actions(
+                                m_row,
+                                lp_row,
+                                env_c.obs_buffer,
+                                self.gmap,
+                                beam_width=self.shop_beam_width,
+                                greedy_a=None,
+                                is_root=False,
+                            )
+                            if not aids_next:
+                                continue
+                            s0 = len(sub_dec_loc)
+                            for aid_n in aids_next:
+                                sub_dec_loc.append(loc_i)
+                                sub_dec_aids.append(aid_n)
+                            sub_node_specs.append((k_c, rci_c, env_c, rpen_c, s0, len(aids_next)))
+
+                    if sub_dec_loc:
+                        c_spec = np.stack([eval_envs[i].sel_specs() for i in alive_idxs], axis=0)
+                        c_hctx = np.stack([eval_envs[i].hand_ctx() for i in alive_idxs], axis=0)
+                        loc_t = torch.tensor(sub_dec_loc, device=self.device, dtype=torch.long)
+                        aid_t = torch.tensor(sub_dec_aids, device=self.device, dtype=torch.long)
+                        c_spec_t = torch.from_numpy(c_spec).to(self.device).long()
+                        c_hctx_t = torch.from_numpy(c_hctx).to(self.device)
+                        spk2, _, _ = decode_greedy_picks_batch(
+                            self.model,
+                            aid_t,
+                            c_spec_t.index_select(0, loc_t),
+                            c_hctx_t.index_select(0, loc_t),
+                            c_hctx[np.asarray(sub_dec_loc, dtype=np.int64)],
+                            c_hand_h.index_select(0, loc_t),
+                            c_glob_h.index_select(0, loc_t),
+                            tuple(t.index_select(0, loc_t) for t in c_hand_info),
+                            c_joker_h.index_select(0, loc_t),
+                            obs_t=cx_t.index_select(0, loc_t),
+                            amp=use_amp,
+                        )
+                        spk2_np = spk2.cpu().numpy()
+                        for k_c, rci_c, env_c, rpen_c, s0, cnt in sub_node_specs:
+                            acts_p = [
+                                (
+                                    sub_dec_aids[s0 + j],
+                                    tuple(int(p) for p in spk2_np[s0 + j] if int(p) >= 0),
+                                )
+                                for j in range(cnt)
+                            ]
+                            next_frontier.append((k_c, rci_c, env_c, rpen_c, acts_p))
+                frontier = next_frontier
+
+            # 2. Stage 2 — Selective Finalist Rollout Verification (1-2 blind determinized rollouts
+            #    grounding top 2-4 finalists against on-policy V(s) Goodharting & BlindSelect SKIP_BLIND).
+            verified_q: list[dict[int, float]] = [{} for _ in range(n_b)]
+            if self.shop_beam_verify_finalists > 0:
+                verify_tasks: list[_RolloutTask] = []
+                beam_src_envs = [envs[gi] for gi in beam_gi]
+                sp_cap_off = self.gmap["shop_cap_ctx"][0] if "shop_cap_ctx" in self.gmap else -1
+                for k, gi in enumerate(beam_gi):
+                    cands = root_cands[k]
+                    if len(cands) < 2:
+                        continue
+                    s1_q = [best_q[k][ci] if best_q[k][ci] > -1e8 else float(pwin_np[gi]) for ci in range(len(cands))]
+                    greedy_a = int(greedy_a_np[gi])
+                    greedy_ci = next((ci for ci, c in enumerate(cands) if c.action == greedy_a), 0)
+                    is_bs_skip = bool(mask_np[gi, _SELECT_BLIND_ID] and mask_np[gi, _SKIP_BLIND_ID])
+                    ranked = sorted(
+                        range(len(cands)),
+                        key=lambda ci: s1_q[ci] + (0.0 if is_bs_skip else 0.025 * float(lp_np[gi, cands[ci].action])),
+                        reverse=True,
+                    )
+                    best_s1_ci = ranked[0]
+                    close_gap = (s1_q[ranked[0]] - s1_q[ranked[1]]) < 0.04
+                    low_cap = False
+                    if sp_cap_off >= 0 and float(raw_np[gi, sp_cap_off]) > 0.5:
+                        low_cap = (float(raw_np[gi, sp_cap_off + 3]) < 0.85) or (float(raw_np[gi, sp_cap_off + 6]) < 0.90)
+                    should_verify = is_bs_skip or (best_s1_ci != greedy_ci) or (close_gap and low_cap)
+                    if not should_verify:
+                        continue
+                    finalists: list[int] = []
+                    for ci in ranked:
+                        if ci not in finalists:
+                            finalists.append(ci)
+                        if len(finalists) >= self.shop_beam_verify_finalists:
+                            break
+                    if greedy_ci not in finalists:
+                        finalists.append(greedy_ci)
+                    if is_bs_skip:
+                        skip_ci = next((ci for ci, c in enumerate(cands) if c.action == _SKIP_BLIND_ID), None)
+                        if skip_ci is not None and skip_ci not in finalists:
+                            finalists.append(skip_ci)
+                    self.shop_beam_verifications += 1
+                    horizon_b = 2 if is_bs_skip else self.shop_beam_verify_blinds
+                    for ci in finalists:
+                        cand = cands[ci]
+                        for w in range(self.shop_beam_verify_worlds):
+                            ws = _world_seed(game_ids[gi], decision_ids[gi], w, 991 + ci)
+                            verify_tasks.append(
+                                _RolloutTask(
+                                    game_slot=k,
+                                    cand_idx=ci,
+                                    action=cand.action,
+                                    picks=cand.picks,
+                                    world_idx=w,
+                                    world_seed=ws,
+                                    mode="shop",
+                                    max_steps=48,
+                                    shop_horizon_blinds=horizon_b,
+                                )
+                            )
+                if verify_tasks:
+                    vres = self._run_rollout_tasks(verify_tasks, beam_src_envs)
+                    for (k_v, ci_v), vals in vres.items():
+                        if vals:
+                            verified_q[k_v][ci_v] = float(sum(qv for qv, _, _ in vals) / len(vals))
+                            eval_counts[k_v][ci_v] += len(vals)
+
+            # 3. Build SearchResults for all beam-searched games
+            out_results: list[SearchResult] = []
+            for k, gi in enumerate(beam_gi):
+                cands = root_cands[k]
+                greedy_a = int(greedy_a_np[gi])
+                greedy_pks = [int(p) for p in g_pk_np[gi] if int(p) >= 0]
+                if not cands:
+                    p_vec = np.where(mask_np[gi], probs_np[gi], 0.0).astype(np.float32)
+                    s_p = float(p_vec.sum())
+                    if s_p > 0.0:
+                        p_vec /= s_p
+                    out_results.append(
+                        SearchResult(
+                            action=greedy_a,
+                            picks=greedy_pks,
+                            sel_spec=g_sp_np[gi].copy(),
+                            pick_masks=g_pm_np[gi].copy(),
+                            pi_improved=p_vec,
+                            q_root=float(pwin_np[gi]),
+                            v_prior=float(pwin_np[gi]),
+                            conf=float(probs_np[gi, greedy_a]),
+                            used_search=False,
+                            overrode_greedy=False,
+                            top3_str=_format_top3(probs_np[gi], mask_np[gi]),
+                            distill_action=greedy_a,
+                            distill_picks=list(greedy_pks),
+                            distill_sel_spec=g_sp_np[gi].copy(),
+                            distill_pick_masks=g_pm_np[gi].copy(),
+                        )
+                    )
+                    continue
+
+                is_bs_skip = bool(mask_np[gi, _SELECT_BLIND_ID] and mask_np[gi, _SKIP_BLIND_ID])
+                cand_q = []
+                for ci in range(len(cands)):
+                    q1 = best_q[k][ci] if best_q[k][ci] > -1e8 else float(pwin_np[gi])
+                    if ci in verified_q[k]:
+                        q_blend = 0.65 * verified_q[k][ci] + 0.35 * q1
+                    else:
+                        q_blend = q1
+                    cand_q.append(q_blend)
+                cand_n = [max(1, eval_counts[k][ci]) for ci in range(len(cands))]
+                visited_acts = [c.action for c in cands]
+
+                pi_imp = improved_policy_from_q(
+                    lp_np[gi],
+                    mask_np[gi],
+                    float(pwin_np[gi]),
+                    visited_acts,
+                    cand_q,
+                    cand_n,
+                    c_visit=self.c_visit,
+                    c_scale=self.c_scale,
+                    prior_mix=0.05 if is_bs_skip else self.lp_prior_mix,
+                    q_span_floor=self.q_span_floor,
+                )
+
+                # Prior-regularized selection prevents winner's curse while letting verified BlindSelect skips win cleanly.
+                if is_bs_skip and verified_q[k]:
+                    eff_lp = smooth_log_prior(lp_np[gi], mask_np[gi], prior_mix=0.05)
+                    best_ci = max(
+                        range(len(cands)),
+                        key=lambda ci: cand_q[ci] + 0.008 * float(eff_lp[cands[ci].action]),
+                    )
+                else:
+                    best_ci = max(
+                        range(len(cands)),
+                        key=lambda ci: cand_q[ci] + 0.025 * float(lp_np[gi, cands[ci].action]),
+                    )
+                chosen = cands[best_ci]
+                overrode = (chosen.action != greedy_a) or (list(chosen.picks) != greedy_pks)
+                if chosen.action != greedy_a:
+                    self.overrides += 1
+
+                pos_kl = mask_np[gi] & (pi_imp > 1e-12)
+                if pos_kl.any():
+                    lp_pos = np.maximum(-30.0, lp_np[gi][pos_kl].astype(np.float64))
+                    pi_pos = pi_imp[pos_kl].astype(np.float64)
+                    kl_val = float(np.clip(np.sum(pi_pos * (np.log(pi_pos) - lp_pos)), 0.0, 20.0))
+                else:
+                    kl_val = 0.0
+
+                total_evals = sum(eval_counts[k])
+                out_results.append(
+                    SearchResult(
+                        action=int(chosen.action),
+                        picks=list(chosen.picks),
+                        sel_spec=np.asarray(chosen.sel_spec, dtype=np.int32),
+                        pick_masks=np.asarray(chosen.pick_masks, dtype=np.int32),
+                        pi_improved=pi_imp,
+                        q_root=float(cand_q[best_ci]),
+                        v_prior=float(pwin_np[gi]),
+                        conf=float(probs_np[gi, chosen.action]),
+                        used_search=True,
+                        overrode_greedy=overrode,
+                        cand_count=len(cands),
+                        worlds_evaluated=total_evals,
+                        top3_str=_format_top3(probs_np[gi], mask_np[gi]),
+                        note=f"shop_beam(d={self.shop_beam_depth},B={self.shop_beam_width}) q={cand_q[best_ci]:.3f} (v={pwin_np[gi]:.3f}, evals={total_evals})",
+                        kl_prior=kl_val,
+                        distill_action=int(chosen.action),
+                        distill_picks=list(chosen.picks),
+                        distill_sel_spec=np.asarray(chosen.sel_spec, dtype=np.int32),
+                        distill_pick_masks=np.asarray(chosen.pick_masks, dtype=np.int32),
+                    )
+                )
+            return out_results
+        finally:
+            if hasattr(self.model, "len_buckets"):
+                self.model.len_buckets = prev_buckets
+            for ev in owned_envs:
+                ev.close()
+
 
 def _format_top3(probs_1d: np.ndarray, mask_1d: np.ndarray) -> str:
     legal = np.flatnonzero(mask_1d)
@@ -1123,6 +2024,8 @@ class Run95RoundSearch:
                 glob_h.expand(len(cand_acts), *glob_h.shape[1:]),
                 tuple(t.expand(len(cand_acts), *t.shape[1:]) for t in hand_info),
                 joker_h.expand(len(cand_acts), *joker_h.shape[1:]),
+                obs_t=x.expand(len(cand_acts), -1),
+                pick_fn=self.net.pick_roll,
                 amp=self.amp,
             )
             for aid, row in zip(cand_acts, pk_b.tolist()):
@@ -1453,6 +2356,15 @@ def evaluate_batched_search(
     max_workers: int = 1024,
     search_rounds: bool = True,
     search_shops: bool = True,
+    shop_beam: bool = False,
+    shop_beam_width: int = 6,
+    shop_beam_depth: int = 2,
+    shop_beam_worlds: int = 4,
+    shop_beam_round_gate: bool = True,
+    shop_beam_verify_finalists: int = 3,
+    shop_beam_verify_worlds: int = 3,
+    shop_beam_verify_blinds: int = 1,
+    lethal_verb_guard: bool = True,
     gumbel_m: int = 10,
     round_sim_budget: int = 48,
     shop_sim_budget: int = 64,
@@ -1481,6 +2393,15 @@ def evaluate_batched_search(
         reorder_mask=reorder_mask,
         search_rounds=search_rounds,
         search_shops=search_shops,
+        shop_beam=shop_beam,
+        shop_beam_width=shop_beam_width,
+        shop_beam_depth=shop_beam_depth,
+        shop_beam_worlds=shop_beam_worlds,
+        shop_beam_round_gate=shop_beam_round_gate,
+        shop_beam_verify_finalists=shop_beam_verify_finalists,
+        shop_beam_verify_worlds=shop_beam_verify_worlds,
+        shop_beam_verify_blinds=shop_beam_verify_blinds,
+        lethal_verb_guard=lethal_verb_guard,
         gumbel_m=gumbel_m,
         round_sim_budget=round_sim_budget,
         shop_sim_budget=shop_sim_budget,
@@ -1531,6 +2452,12 @@ def evaluate_batched_search(
             next_gi += 1
 
         active_slots = list(range(n_conc))
+        skip_opps = 0
+        skip_blinds = 0
+        rerolls_tot = 0
+        reorders_tot = 0
+        generic_play_lethal_misses = 0
+        tc_off = eng.gmap["tactical_ctx"][0] if "tactical_ctx" in eng.gmap else -1
         while active_slots:
             sub_envs = [envs[s] for s in active_slots]
             sub_infs = [infos[s] for s in active_slots]
@@ -1541,7 +2468,19 @@ def evaluate_batched_search(
             next_active: list[int] = []
             for s, sres in zip(active_slots, sres_list):
                 dec_ids[s] += 1
+                pre_mask = infos[s]["action_mask"]
+                pre_lethal = bool(tc_off >= 0 and float(envs[s].obs_buffer[tc_off]) > 0.5)
+                if bool(pre_mask[_SKIP_BLIND_ID]) and bool(pre_mask[_SELECT_BLIND_ID]):
+                    skip_opps += 1
+                    if sres.action == _SKIP_BLIND_ID:
+                        skip_blinds += 1
+                if sres.action == _REROLL_ID:
+                    rerolls_tot += 1
+                elif sres.action == _REORDER_ID:
+                    reorders_tot += 1
                 _, _, term, trunc, inf = envs[s].step((sres.action, sres.picks))
+                if pre_lethal and sres.action == _PLAY_ID and int(inf.get("blinds", 0)) == 0:
+                    generic_play_lethal_misses += 1
                 rnd = int(inf.get("round", prev_rounds[s]))
                 if rnd > prev_rounds[s]:
                     ep_blinds[s] += rnd - prev_rounds[s]
@@ -1601,11 +2540,22 @@ def evaluate_batched_search(
         "search_per_deck": per_deck,
         "searches_round": eng.round_searches,
         "searches_shop": eng.shop_searches,
+        "searches_shop_beam": eng.shop_beam_searches,
+        "shop_beam_nodes": eng.shop_beam_nodes,
+        "shop_beam_verifications": eng.shop_beam_verifications,
+        "lethal_guard_fixes": eng.lethal_guard_fixes,
+        "skip_blinds": skip_blinds,
+        "skip_opps": skip_opps,
+        "skip_rate": skip_blinds / max(1, skip_opps),
+        "rerolls_per_game": rerolls_tot / max(1, games),
+        "reorders_per_game": reorders_tot / max(1, games),
+        "generic_play_lethal_misses": generic_play_lethal_misses,
         "gate_passes": eng.gate_skips,
         "overrides_round": eng.overrides,
         "searches_endgame": eng.shop_searches,
         "overrides_endgame": 0,
         "elapsed_sec": time.perf_counter() - t0,
+        "sec_per_game": (time.perf_counter() - t0) / max(1, games),
     }
 
 
@@ -1622,6 +2572,15 @@ def evaluate_with_search(
     samples: int = 12,
     endgame: bool = False,
     shop_search: bool = False,
+    shop_beam: bool = False,
+    shop_beam_width: int = 6,
+    shop_beam_depth: int = 2,
+    shop_beam_worlds: int = 4,
+    shop_beam_rounds: bool = True,
+    shop_beam_verify_finalists: int = 3,
+    shop_beam_verify_worlds: int = 3,
+    shop_beam_verify_blinds: int = 1,
+    lethal_verb_guard: bool = True,
     shop_horizon_blinds: int = 2,
     gumbel_m: int = 10,
     batched: bool = False,
@@ -1631,8 +2590,8 @@ def evaluate_with_search(
     amp: bool = True,
     critic_is_pwin: bool = False,
 ) -> dict[str, Any]:
-    """Benchmarks lookahead search across `episodes` full games (dispatches batched Gumbel/Shop when requested)."""
-    if shop_search or batched:
+    """Benchmarks lookahead search across `episodes` full games (dispatches batched Gumbel/Shop/Beam when requested)."""
+    if shop_beam or shop_search or batched:
         return evaluate_batched_search(
             net,
             device,
@@ -1641,8 +2600,17 @@ def evaluate_with_search(
             decks=decks,
             seed=seed,
             batch_games=batch_games,
-            search_rounds=True,
+            search_rounds=bool(shop_beam_rounds) if shop_beam else True,
             search_shops=bool(shop_search),
+            shop_beam=bool(shop_beam),
+            shop_beam_width=shop_beam_width,
+            shop_beam_depth=shop_beam_depth,
+            shop_beam_worlds=shop_beam_worlds,
+            shop_beam_round_gate=True,
+            shop_beam_verify_finalists=shop_beam_verify_finalists,
+            shop_beam_verify_worlds=shop_beam_verify_worlds,
+            shop_beam_verify_blinds=shop_beam_verify_blinds,
+            lethal_verb_guard=lethal_verb_guard,
             gumbel_m=gumbel_m,
             round_sim_budget=max(32, gate * 3),
             shop_sim_budget=max(48, final * 2),

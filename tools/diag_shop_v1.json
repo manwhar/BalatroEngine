@@ -1,0 +1,332 @@
+{
+  "weights": "training/weights/rl_phase3_pwin_shop_v1/best.pt",
+  "stake": 8,
+  "games": 600,
+  "wins": 332,
+  "win_rate": 0.5533333333333333,
+  "deck_stats": {
+    "b_red": {
+      "games": 40,
+      "wins": 23,
+      "win_rate": 0.575,
+      "mean_loss_ante": 4.352941176470588,
+      "mean_loss_dollars": 17.058823529411764
+    },
+    "b_blue": {
+      "games": 40,
+      "wins": 31,
+      "win_rate": 0.775,
+      "mean_loss_ante": 4.333333333333333,
+      "mean_loss_dollars": 34.888888888888886
+    },
+    "b_yellow": {
+      "games": 40,
+      "wins": 29,
+      "win_rate": 0.725,
+      "mean_loss_ante": 4.0,
+      "mean_loss_dollars": 18.0
+    },
+    "b_green": {
+      "games": 40,
+      "wins": 23,
+      "win_rate": 0.575,
+      "mean_loss_ante": 4.705882352941177,
+      "mean_loss_dollars": 7.705882352941177
+    },
+    "b_black": {
+      "games": 40,
+      "wins": 9,
+      "win_rate": 0.225,
+      "mean_loss_ante": 3.064516129032258,
+      "mean_loss_dollars": 8.225806451612904
+    },
+    "b_magic": {
+      "games": 40,
+      "wins": 22,
+      "win_rate": 0.55,
+      "mean_loss_ante": 4.055555555555555,
+      "mean_loss_dollars": 14.222222222222221
+    },
+    "b_nebula": {
+      "games": 40,
+      "wins": 15,
+      "win_rate": 0.375,
+      "mean_loss_ante": 4.76,
+      "mean_loss_dollars": 9.96
+    },
+    "b_ghost": {
+      "games": 40,
+      "wins": 25,
+      "win_rate": 0.625,
+      "mean_loss_ante": 4.533333333333333,
+      "mean_loss_dollars": 12.6
+    },
+    "b_abandoned": {
+      "games": 40,
+      "wins": 24,
+      "win_rate": 0.6,
+      "mean_loss_ante": 5.125,
+      "mean_loss_dollars": 20.0625
+    },
+    "b_checkered": {
+      "games": 40,
+      "wins": 26,
+      "win_rate": 0.65,
+      "mean_loss_ante": 3.857142857142857,
+      "mean_loss_dollars": 17.714285714285715
+    },
+    "b_zodiac": {
+      "games": 40,
+      "wins": 29,
+      "win_rate": 0.725,
+      "mean_loss_ante": 3.8181818181818183,
+      "mean_loss_dollars": 15.272727272727273
+    },
+    "b_painted": {
+      "games": 40,
+      "wins": 21,
+      "win_rate": 0.525,
+      "mean_loss_ante": 3.8421052631578947,
+      "mean_loss_dollars": 17.157894736842106
+    },
+    "b_anaglyph": {
+      "games": 40,
+      "wins": 16,
+      "win_rate": 0.4,
+      "mean_loss_ante": 3.2916666666666665,
+      "mean_loss_dollars": 14.208333333333334
+    },
+    "b_plasma": {
+      "games": 40,
+      "wins": 18,
+      "win_rate": 0.45,
+      "mean_loss_ante": 4.090909090909091,
+      "mean_loss_dollars": 10.545454545454545
+    },
+    "b_erratic": {
+      "games": 40,
+      "wins": 21,
+      "win_rate": 0.525,
+      "mean_loss_ante": 4.052631578947368,
+      "mean_loss_dollars": 9.421052631578947
+    }
+  },
+  "fail_ante_hist": {
+    "1": 29,
+    "2": 48,
+    "3": 43,
+    "4": 36,
+    "5": 35,
+    "6": 43,
+    "7": 14,
+    "8": 20
+  },
+  "action_counts": {
+    "SELECT_BLIND": 11551,
+    "DISCARD": 19604,
+    "PLAY*": 29457,
+    "OTHER": 104924,
+    "REROLL": 12888,
+    "SELL_JOKER": 8790,
+    "REORDER_JOKERS": 55471
+  },
+  "tag_skips": {
+    "tag_boss": {
+      "offered": 326,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_buffoon": {
+      "offered": 294,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_charm": {
+      "offered": 353,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_coupon": {
+      "offered": 371,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_d_six": {
+      "offered": 396,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_double": {
+      "offered": 378,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_economy": {
+      "offered": 329,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_ethereal": {
+      "offered": 255,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_foil": {
+      "offered": 364,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_garbage": {
+      "offered": 275,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_handy": {
+      "offered": 265,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_holo": {
+      "offered": 333,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_investment": {
+      "offered": 383,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_juggle": {
+      "offered": 325,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_meteor": {
+      "offered": 274,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_negative": {
+      "offered": 263,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_orbital": {
+      "offered": 279,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_polychrome": {
+      "offered": 338,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_rare": {
+      "offered": 379,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_skip": {
+      "offered": 331,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_standard": {
+      "offered": 276,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_top_up": {
+      "offered": 311,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_uncommon": {
+      "offered": 386,
+      "skipped": 0,
+      "rate": 0.0
+    },
+    "tag_voucher": {
+      "offered": 333,
+      "skipped": 0,
+      "rate": 0.0
+    }
+  },
+  "mechanics": {
+    "illegal": 0,
+    "dead_ends": 0,
+    "softlocks_avoided": 0,
+    "reorder_unneeded": 47261,
+    "rust_mask_eligible_plays": 29276,
+    "rust_mask_used_plays": 5686,
+    "rust_mask_lethal_opp": 10647,
+    "rust_mask_lethal_used": 5556,
+    "lethal_avail_play_steps": 13235,
+    "lethal_avail_but_not_play": 29968,
+    "lethal_play_cleared": 10740,
+    "rust_mask_sub5_nonlethal_opp": 16559,
+    "rust_mask_sub5_nonlethal_used": 39,
+    "lethal_play_failed_to_clear": 2495,
+    "lethal_fail_chose_other_nonlethal_ht": 566,
+    "shop_exits": 10951,
+    "green_joker_combat_steps": 13081,
+    "mail_disc_opp": 1443,
+    "mail_disc_hit": 1321,
+    "total_reorders": 55471,
+    "total_rerolls": 12888,
+    "total_sells": 8790,
+    "total_shops": 27867,
+    "vagabond_shop_exits": 86,
+    "vagabond_shop_le4": 48,
+    "green_joker_discards": 1417,
+    "blue_seal_hand_steps": 44225,
+    "blue_seal_on_play_opp": 11614,
+    "blue_seal_held_on_play": 10743,
+    "bus_plays": 603,
+    "bus_face_plays": 62,
+    "vagabond_play_opp": 241,
+    "vagabond_play_le4": 106,
+    "square_plays": 121,
+    "card_sharp_declared_plays": 1841,
+    "baron_kings_avail": 132,
+    "baron_kings_held": 79,
+    "lethal_fail_chose_generic_play": 1525,
+    "card_sharp_repeat_hits": 965,
+    "steel_card_lethal_opp": 6266,
+    "steel_card_lethal_held": 5498,
+    "gold_card_lethal_opp": 10456,
+    "gold_card_lethal_held": 9297,
+    "lethal_fail_chosen_ht_lethal": 404,
+    "purple_seal_disc_opp": 10114,
+    "purple_seal_discarded": 3575,
+    "red_seal_play_opp": 3667,
+    "shop_exit_ge25": 5063,
+    "red_seal_played": 930,
+    "blue_seal_lethal_opp": 7231,
+    "blue_seal_lethal_held": 6774,
+    "square_4card_hits": 19,
+    "dna_opp": 23,
+    "dna_not_play": 19,
+    "dna_play_gt1card": 4,
+    "blackboard_plays": 1733,
+    "blackboard_clear_hits": 1401,
+    "sixth_sense_opp": 7,
+    "trading_card_opp": 6,
+    "trading_card_disc_gt1": 4,
+    "lethal_throw_round_losses": 25,
+    "bp_j_mail_opp": 58,
+    "bp_j_mail_hit": 17,
+    "bp_j_cartomancer_opp": 28,
+    "bp_j_burglar_opp": 107,
+    "bp_j_burglar_hit": 59,
+    "trading_card_not_disc": 2,
+    "bp_j_mime_opp": 16,
+    "bp_j_marble_opp": 1,
+    "wee_2s_avail": 8,
+    "wee_2s_played": 5,
+    "bp_j_mime_hit": 4,
+    "obelisk_declared_plays": 28,
+    "obelisk_reset_hits": 25,
+    "bp_j_cartomancer_hit": 1
+  }
+}

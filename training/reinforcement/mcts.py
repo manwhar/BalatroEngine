@@ -81,6 +81,7 @@ PLAY_HAND_BY_TYPE: tuple[int, ...] = tuple(
         "PLAY",
     )
 )
+_PLAY_ID_TO_HT: dict[int, int] = {aid: ht for ht, aid in enumerate(PLAY_HAND_BY_TYPE)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,9 +106,28 @@ def decode_greedy_picks_batch(
     hand_info: tuple[torch.Tensor, ...],
     joker_h: torch.Tensor,
     *,
+    obs_t: torch.Tensor | None = None,
+    pick_fn=None,
     amp: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Decodes greedy `(picks, sel_spec, pick_masks)` for a batch of `(action_id, state)`."""
+    if obs_t is not None and hasattr(model, "decode_action_picks"):
+        pk_t, _, sp_t, pm_t = model.decode_action_picks(
+            obs_t,
+            a_t,
+            spec_t,
+            hctx_t,
+            hctx_np,
+            hand_h,
+            glob_h,
+            hand_info,
+            joker_h,
+            amp=amp,
+            pick_fn=pick_fn,
+            greedy=True,
+            record=True,
+        )
+        return pk_t, sp_t, pm_t
     dev = a_t.device
     vi_t = model.sel_vmap[a_t]
     sp_raw = spec_t.gather(1, vi_t.clamp(min=0)[:, None, None].expand(-1, 1, 3)).squeeze(1)
@@ -117,7 +137,7 @@ def decode_greedy_picks_batch(
     tgt_t = torch.where((vi_t >= 0) & (hi_t >= 0), model.sel_ht[vi_t.clamp(min=0)], -1)
     msk = HS.HandMasker(hctx_t, tgt_t, boss=True, ctx_host=hctx_np) if bool((tgt_t >= 0).any().item()) else None
     with torch.autocast("cuda", torch.bfloat16, enabled=bool(amp and dev.type == "cuda")):
-        pk_t, _, _, pm_t = model.pick_cards(
+        pk_t, _, _, pm_t = (pick_fn or model.pick_cards)(
             hand_h.float(),
             glob_h.float(),
             vi_t,
@@ -577,6 +597,7 @@ def _combat_symbolic_proposals(
     sel_vmap_np: np.ndarray,
     gmap: dict[str, tuple[int, int, int]],
     tc_row: np.ndarray | None,
+    pm_rows: np.ndarray | None = None,
 ) -> list[tuple[int, tuple[int, ...]]]:
     """Generates clean, game-state-aware combat `(action, picks)` covering pointer blind spots."""
     if "scalars" not in gmap or "hand" not in gmap or "jokers" not in gmap:
@@ -613,7 +634,7 @@ def _combat_symbolic_proposals(
             return (0, -1)
         return (int(spec_row[vi, 0]), min(5, int(spec_row[vi, 1])))
 
-    # 1. Exact Rust tactical oracle `best.mask` play (eliminates lethal pointer misses)
+    # 1. Exact Rust tactical oracle `best.mask` + per-HandType `play_masks`
     tc_picks: tuple[int, ...] = ()
     best_ht = -1
     if tc_row is not None:
@@ -625,6 +646,10 @@ def _combat_symbolic_proposals(
                 proposals.append((aid_best, tc_picks))
             elif m_orig[_PLAY_ID]:
                 proposals.append((_PLAY_ID, tc_picks))
+    if pm_rows is not None:
+        for ht_idx, aid_ht in enumerate(PLAY_HAND_BY_TYPE):
+            if aid_ht < len(m_orig) and m_orig[aid_ht] and pm_rows[ht_idx].any():
+                proposals.append((aid_ht, tuple(h for h in unforced if h < 24 and pm_rows[ht_idx, h] > 0.5)))
 
     # Helpers for PLAY & DISCARD bounds
     lo_play, hi_play = spec_bounds(_PLAY_ID) if m_orig[_PLAY_ID] else (0, -1)
@@ -878,6 +903,7 @@ def build_macro_candidates_batch(
     gmap: dict[str, tuple[int, int, int]] | None = None,
     amp: bool = False,
     pick_fn=None,
+    use_gumbel_noise: bool = True,
 ) -> tuple[list[list[MacroCandidate]], list[np.ndarray]]:
     """Builds deduplicated macro-action candidates `(action, picks)` for a batch of games.
 
@@ -896,11 +922,15 @@ def build_macro_candidates_batch(
 
     tc_arr: np.ndarray | None = None
     pp_arr: np.ndarray | None = None
+    pm_arr: np.ndarray | None = None
     if gmap is not None and "tactical_ctx" in gmap and "play_preview" in gmap:
         p_off, p_r, p_c = gmap["play_preview"]
         t_off, t_r, t_c = gmap["tactical_ctx"]
         pp_arr = obs_np[:, p_off : p_off + p_r * p_c].reshape(bsz, p_r, p_c)
         tc_arr = obs_np[:, t_off : t_off + t_r * t_c].reshape(bsz, t_c)
+    if gmap is not None and "play_masks" in gmap:
+        m_off, m_r, m_c = gmap["play_masks"]
+        pm_arr = obs_np[:, m_off : m_off + m_r * m_c].reshape(bsz, m_r, m_c)
 
     selected_acts_batch: list[list[int]] = []
     gumbels_batch: list[np.ndarray] = []
@@ -951,8 +981,9 @@ def build_macro_candidates_batch(
                             forced_acts.append(best_non_reset[1])
             if gmap is not None:
                 tc_row = tc_arr[i] if tc_arr is not None else None
+                pm_rows_i = pm_arr[i] if pm_arr is not None else None
                 for aid_s, pks_s in _combat_symbolic_proposals(
-                    obs_np[i], m_orig, spec_np[i], sel_vmap_np, gmap, tc_row
+                    obs_np[i], m_orig, spec_np[i], sel_vmap_np, gmap, tc_row, pm_rows_i
                 ):
                     sym_raw.append((i, aid_s, pks_s))
         else:
@@ -972,6 +1003,7 @@ def build_macro_candidates_batch(
             m_i,
             k=max(1, int(top_m)),
             rng=rng,
+            gumbels=None if use_gumbel_noise else np.zeros(lp_np.shape[1], dtype=np.float64),
             pinned_action=greedy_a,
         )
         merged: list[int] = []
@@ -999,13 +1031,38 @@ def build_macro_candidates_batch(
     cands_out: list[list[MacroCandidate]] = [[] for _ in range(bsz)]
     seen_out: list[set[tuple[int, tuple[int, ...]]]] = [set() for _ in range(bsz)]
 
+    has_rust_gate = getattr(model, "rust_mask", None) is not None and pm_arr is not None
+    forced_masks = [
+        {h for h in range(24) if ((int(hctx_np[gi, h]) >> 9) & 1) != 0}
+        for gi in range(bsz)
+    ]
+
+    def _tag_rust_mask(gi: int, cand: MacroCandidate) -> MacroCandidate:
+        if not has_rust_gate or pm_arr is None or not is_combat[gi]:
+            return cand
+        ht_idx = _PLAY_ID_TO_HT.get(cand.action, -1)
+        if ht_idx < 0:
+            return cand
+        row = pm_arr[gi, ht_idx]
+        if not row.any():
+            return cand
+        rust_pks = tuple(h for h in range(24) if row[h] > 0.5 and h not in forced_masks[gi])
+        if tuple(sorted(cand.picks)) == rust_pks and (int(cand.pick_masks[0]) & HS.RUST_MASK_BIT) == 0:
+            return MacroCandidate(
+                action=cand.action,
+                picks=cand.picks,
+                sel_spec=cand.sel_spec,
+                pick_masks=(int(cand.pick_masks[0]) | HS.RUST_MASK_BIT, *cand.pick_masks[1:]),
+            )
+        return cand
+
     def add_macro(gi: int, cand: MacroCandidate) -> None:
         if len(cands_out[gi]) >= int(top_m):
             return
         key = _canonical_cand_key(cand.action, cand.picks)
         if key not in seen_out[gi]:
             seen_out[gi].add(key)
-            cands_out[gi].append(cand)
+            cands_out[gi].append(_tag_rust_mask(gi, cand))
 
     decoded_by_game: list[list[MacroCandidate]] = [[] for _ in range(bsz)]
     if all_gi:
@@ -1021,6 +1078,8 @@ def build_macro_candidates_batch(
             glob_h.index_select(0, gi_t),
             tuple(t.index_select(0, gi_t) for t in hand_info),
             joker_h.index_select(0, gi_t),
+            obs_t=obs_t.index_select(0, gi_t),
+            pick_fn=pick_fn,
             amp=amp,
         )
         pk_l, sp_l, pm_l = pk_t.tolist(), sp_t.tolist(), pm_t.tolist()

@@ -41,7 +41,7 @@ def muon_params(model: nn.Module, *, embed_adam: bool = True, emb_params=()):
     """Selects 2D hidden transformer weight matrices suitable for Muon orthogonalized updates."""
     emb_ids = {id(q) for q in emb_params}
     table_ids = {id(m.weight) for m in model.modules() if isinstance(m, nn.Embedding)}
-    heads = ("verb_head.", "glob_head.", "v.", "v_dist.", "aux.")
+    heads = ("verb_head.", "glob_head.", "v.", "v_dist.", "aux.", "rust_mask.", "shop_preview.")
     return [
         p
         for n, p in model.named_parameters()
@@ -65,6 +65,7 @@ def build_optimizer(
     fast_opt: bool = True,
     dev: torch.device | str = "cuda",
     emb_params=(),
+    shop_preview_lr_mult: float = 1.0,
 ) -> tuple[Optimizers, set[int]]:
     """Builds `BatchedMuon + fused Adam` (default for `az_run95`) or `Adam`/`AdamW`."""
     device = torch.device(dev)
@@ -75,13 +76,22 @@ def build_optimizer(
     hidden = muon_params(model, embed_adam=embed_adam, emb_params=emb_params) if optimizer == "muon" else []
     h_ids = {id(p) for p in hidden}
 
-    rest = [p for p in trainable if id(p) not in emb_ids and id(p) not in h_ids]
+    shop_pv_list = [
+        p
+        for n, p in model.named_parameters()
+        if p.requires_grad and n.startswith("shop_preview.") and id(p) not in emb_ids and id(p) not in h_ids
+    ]
+    sp_ids = {id(p) for p in shop_pv_list}
+
+    rest = [p for p in trainable if id(p) not in emb_ids and id(p) not in h_ids and id(p) not in sp_ids]
     groups: list[dict] = []
     if rest:
-        groups.append({"params": rest})
+        groups.append({"params": rest, "lr": lr})
+    if shop_pv_list:
+        groups.append({"params": shop_pv_list, "lr": lr * float(shop_preview_lr_mult), "lr_mult": float(shop_preview_lr_mult)})
     emb_list = [q for q in emb_params if q.requires_grad]
     if emb_list:
-        groups.append({"params": emb_list})
+        groups.append({"params": emb_list, "lr": lr})
 
     if optimizer == "adamw":
         adam = torch.optim.AdamW(groups, lr=lr, weight_decay=weight_decay, eps=1e-5, **fast)

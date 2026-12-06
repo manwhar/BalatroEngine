@@ -220,28 +220,22 @@ def choose_action_with_diagnostics(
     ]
     top3_str = "  ".join(top3_parts)
 
-    # Decode card/joker picks if selected action is a selection verb
-    vi = net.model.sel_vmap[a_t]
-    lo_, hi_, el_ = spec_t.gather(1, vi.clamp(min=0)[:, None, None].expand(-1, 1, 3)).squeeze(1).unbind(1)
-    hi_ = torch.where(vi >= 0, hi_, torch.full_like(hi_, -1))
-    tgt = torch.where((vi >= 0) & (hi_ >= 0), net.model.sel_ht[vi.clamp(min=0)], -1)
-    from .models import hand_select as HS
-
-    msk = HS.HandMasker(hctx_t, tgt, boss=True, ctx_host=info["hand_ctx"][None])
-    with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
-        pk_t, _, _ = net.model.pick_cards(
-            out[2].float(),
-            out[3].float(),
-            vi,
-            lo_,
-            hi_,
-            el_,
-            hand_info=out[4],
-            masker=msk,
-            record=False,
-            joker_h=out[5].float(),
-            greedy=greedy,
-        )
+    # Decode card/joker picks (via RustMaskGate when selected, else pointer decoder)
+    pk_t, _, _, _ = net.model.decode_action_picks(
+        x,
+        a_t,
+        spec_t,
+        hctx_t,
+        info["hand_ctx"][None],
+        out[2],
+        out[3],
+        out[4],
+        out[5],
+        amp=use_amp,
+        pick_fn=net.pick_roll,
+        greedy=bool(greedy or temperature <= 0.0),
+        record=False,
+    )
     picks = [int(v) for v in pk_t[0].tolist() if int(v) >= 0]
     return a_id, picks, conf, val, top3_str
 

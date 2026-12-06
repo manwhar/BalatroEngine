@@ -14,6 +14,7 @@ from ..sim.env import PLAY_HAND_ACTIONS
 MAX_HAND = 24
 HS_ANY = 12
 STOP_BIT = 1 << MAX_HAND
+RUST_MASK_BIT = 1 << (MAX_HAND + 1)
 INF = 64.0
 
 _CONST: dict[torch.device, dict[str, torch.Tensor]] = {}

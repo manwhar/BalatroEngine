@@ -795,11 +795,395 @@ def test_distill_target_anchor_baseline_and_fast_masker() -> None:
     print("PASS: test_distill_target_anchor_baseline_and_fast_masker")
 
 
+def test_distill_rust_mask_gate_and_search_bit() -> None:
+    """Verifies distill_batch_loss joint gate+pointer optimization and Search RUST_MASK_BIT tagging."""
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, obs_size = obs_layout()
+    if "play_masks" not in {g[0] for g in groups}:
+        print("SKIP: test_distill_rust_mask_gate_and_search_bit (wheel lacks play_masks)")
+        return
+
+    net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss", aux_heads=True, embed_from="", len_buckets=1)
+    gmap = {name: (off, r, c) for name, off, r, c in groups}
+    env = BalatroVecEnv(2, stake=1, max_steps=200, threads=2, seed_start=606, reorder_mask=True)
+    try:
+        o, inf = env.reset()
+        for _ in range(5):
+            acts = np.array(
+                [0 if inf["action_mask"][i, 0] else int(np.flatnonzero(inf["action_mask"][i])[0]) for i in range(2)],
+                dtype=np.int32,
+            )
+            if ((inf["action_mask"][:, 0] > 0) | (inf["action_mask"][:, 1] > 0)).all():
+                break
+            o, _, _, _, inf = env.step(acts, np.full((2, 5), -1, dtype=np.int32))
+
+        x = torch.cat([torch.from_numpy(env.obs_buffer).to(dev), torch.from_numpy(o["selection"]).to(dev)], dim=1)
+        mask = torch.from_numpy(inf["action_mask"]).to(dev)
+        spec_t = torch.from_numpy(inf["sel_spec"]).to(dev).long()
+        hctx_np = inf["hand_ctx"]
+        hctx_t = torch.from_numpy(hctx_np).to(dev)
+        net.model.eval()
+        with torch.no_grad():
+            logits, _, hand_h, glob_h, hi, j_h = net.model(x, extra=True)
+            lp_a, _ = net.model.action_dist(logits, glob_h[:, 0], mask)
+        cands, _ = build_macro_candidates_batch(
+            net.model, x, mask, spec_t, hctx_t, hctx_np, lp_a, hand_h, glob_h, hi, j_h,
+            top_m=6, samples_per_state=1, is_combat=np.array([True, True]), rng=np.random.default_rng(0), gmap=gmap,
+        )
+        pm_arr = env.obs_buffer[:, gmap["play_masks"][0] : gmap["play_masks"][0] + 12 * 24].reshape(2, 12, 24)
+        for gi in range(2):
+            for c in cands[gi]:
+                if c.action == 0 and pm_arr[gi, 11].any():
+                    rust_pks = tuple(h for h in range(24) if pm_arr[gi, 11, h] > 0.5 and ((int(hctx_np[gi, h]) >> 9) & 1) == 0)
+                    has_bit = (int(c.pick_masks[0]) & HS.RUST_MASK_BIT) != 0
+                    assert has_bit == (tuple(sorted(c.picks)) == rust_pks), (
+                        f"Search RUST_MASK_BIT mismatch: picks={c.picks} rust={rust_pks} has_bit={has_bit}"
+                    )
+
+        # Build a 4-item synthetic+env distill batch: rows 0..1 use_rust=True, rows 2..3 custom fallback picks (use_rust=False)
+        obs_b = np.repeat(np.concatenate([env.obs_buffer, o["selection"]], axis=1), 2, axis=0)
+        obs_b[:, gmap["play_masks"][0] + 11 * 24 + 0] = 1.0
+        msk_b = np.repeat(inf["action_mask"], 2, axis=0).astype(bool)
+        sp_b = np.zeros((4, 4), dtype=np.int32)
+        sp_b[:, 0] = 0  # PLAY
+        sp_b[:, 1] = 1
+        sp_b[:, 2] = 5
+        sp_b[:, 3] = 0b11111111
+        pk_b = np.full((4, 5), -1, dtype=np.int8)
+        pk_b[:2, 0] = 0
+        pk_b[2:, 0] = 2
+        pm_b = np.zeros((4, 5), dtype=np.int32)
+        pm_b[:, 0] = 0b11111111 | HS.STOP_BIT
+        pm_b[:2, 0] |= HS.RUST_MASK_BIT
+        pm_b[2:, 1] = HS.STOP_BIT
+        pi_b = np.zeros((4, len(ACTIONS)), dtype=np.float32)
+        pi_b[:, 0] = 1.0
+
+        ds = SearchReplayDataset(capacity=16, obs_dim=obs_size + len(SEL_FEATURES), n_actions=len(ACTIONS))
+        ds.add_batch(
+            obs=obs_b, mask=msk_b, pi_search=pi_b, action=np.zeros(4, dtype=np.int32),
+            sel_spec=sp_b, picks=pk_b, pick_masks=pm_b,
+            z_win=np.ones(4, dtype=np.float32), z_ante=np.ones(4, dtype=np.float32),
+            z_dlr=np.ones(4, dtype=np.float32), dlr_mask=np.ones(4, dtype=np.float32),
+            q_search=np.ones(4, dtype=np.float32), v_prior=np.zeros(4, dtype=np.float32),
+            overrode=np.zeros(4, dtype=bool),
+        )
+        mb = ds.sample(4, np.random.default_rng(0), dev)
+        anch = AnchorPolicy.from_model(net.model)
+        net.model.train()
+        _, m_init = distill_batch_loss(net.model, mb, anchor=anch, anchor_kl_coef=0.05)
+        assert m_init["anchor_kl"] < 1e-4
+
+        opt = torch.optim.Adam(net.model.parameters(), lr=1e-3)
+        for _ in range(25):
+            opt.zero_grad()
+            loss, m_end = distill_batch_loss(net.model, mb, anchor=anch, anchor_kl_coef=0.05)
+            loss.backward()
+            opt.step()
+        assert m_end["anchor_kl"] > 0.0
+        assert m_end["pick_ce"] < m_init["pick_ce"], f"Expected pick_ce to drop: {m_init['pick_ce']} -> {m_end['pick_ce']}"
+        with torch.no_grad():
+            xb_ord = torch.from_numpy(obs_b).to(dev)
+            _, _, h_ord, g_ord, _, _ = net.model(xb_ord, extra=True)
+            sp_ord = torch.from_numpy(sp_b).to(dev).long()
+            _, gz_ord, _ = net.model._eval_rust_mask_gate(xb_ord, sp_ord[:, 0], sp_ord[:, 2], h_ord, g_ord)
+            assert bool((gz_ord[:2] > 0.0).all().item()) and bool((gz_ord[2:] < 0.0).all().item()), f"Bad gate separation: {gz_ord}"
+        print(f"PASS: test_distill_rust_mask_gate_and_search_bit (pick_ce={m_init['pick_ce']:.3f}->{m_end['pick_ce']:.3f}, anchor_kl={m_end['anchor_kl']:.4f})")
+    finally:
+        env.close()
+
+
+def test_stage_d_shop_beam_sell_buy_combo_and_zero_peeking() -> None:
+    """Verifies Stage D intra-shop beam search:
+    1. Depth-2 beam discovers a 2-step Sell->Buy combo when joker slots are full (depth-1 misses it).
+    2. Zero-peeking invariance across re-randomized hidden RNG / deck order for stochastic actions.
+    3. End-to-end batched eval completes cleanly with shop_beam telemetry.
+    """
+    import json
+    from training.reinforcement.search import evaluate_batched_search
+    from training.sim.env import IDS
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, _ = obs_layout()
+    gmap = {n: (o, r, c) for n, o, r, c in groups}
+    jk_off, jk_r, jk_c = gmap["jokers"]
+    cav_cid = int(IDS["center"]["j_cavendish"]) + 1
+
+    net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss", aux_heads=True, embed_from="", len_buckets=1)
+    net.model.eval()
+
+    # Build a genuine Shop state with 5/5 full weak jokers, $10, and Cavendish in shop slot 0 (BUY_0 illegal until Sell!)
+    env = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True)
+    env.reset(seed=777)
+    # Beat Small Blind into Shop cleanly
+    env.step((ACTION_INDEX["SELECT_BLIND"], []))
+    st = json.loads(env.state_json())
+    st["blind"]["chips"] = 10.0
+    env.load_state_json(json.dumps(st), auto_advance=False)
+    env.step((ACTION_INDEX["PLAY"], [0]))
+    if env.status()[0] == "RoundEval":
+        env.step((ACTION_INDEX["CASH_OUT"], []))
+    assert env.status()[0] == "Shop", f"Expected Shop, got {env.status()}"
+
+    st_shop = json.loads(env.state_json())
+    st_shop["dollars"] = 12
+    st_shop["jokers"] = [_make_joker_json("j_joker", 9001 + i) for i in range(5)]
+    cav_j = _make_joker_json("j_cavendish", 9100)
+    cav_j["cost"] = 4
+    st_shop["shop_jokers"] = [cav_j]
+    _, inf_shop = env.load_state_json(json.dumps(st_shop), auto_advance=False)
+    assert not bool(inf_shop["action_mask"][ACTION_INDEX["BUY_0"]]), "BUY_0 must be illegal when 5/5 joker slots are full"
+    assert bool(inf_shop["action_mask"][ACTION_INDEX["SELL_JOKER_0"]]), "SELL_JOKER_0 must be legal"
+
+    # Synthetic critic that rewards owning Cavendish (0.95), penalizes bare Sell (0.30), baseline 5 jokers (0.50)
+    def _synth_value(obs_t: torch.Tensor) -> torch.Tensor:
+        jk = obs_t[:, jk_off : jk_off + jk_r * jk_c].reshape(obs_t.shape[0], jk_r, jk_c)
+        present = jk[..., 0] > 0.5
+        n_j = present.sum(dim=1)
+        has_cav = ((jk[..., 1].round().long() == cav_cid) & present).any(dim=1)
+        return torch.where(has_cav, torch.full_like(n_j, 0.95, dtype=torch.float32), torch.where(n_j < 5, 0.30, 0.50))
+
+    orig_extract = search_mod.extract_pwin
+    orig_pred = search_mod.predict_pwin_from_obs
+
+    def fake_pred(model, obs_t, **kwargs):
+        return _synth_value(obs_t)
+
+    # Also patch extract_pwin by reading the last seen obs_t via wrapper around model.forward
+    last_x_holder: list[torch.Tensor] = []
+    orig_fwd = net.model.forward
+
+    def wrap_fwd(x, extra=False):
+        last_x_holder.clear()
+        last_x_holder.append(x)
+        return orig_fwd(x, extra=extra)
+
+    def fake_extract(model, ro, val_t, **kwargs):
+        return _synth_value(last_x_holder[0])
+
+    try:
+        search_mod.predict_pwin_from_obs = fake_pred
+        search_mod.extract_pwin = fake_extract
+        net.model.forward = wrap_fwd
+
+        eng_d1 = BatchedSearchEngine(
+            net, dev, max_workers=64, threads=4, amp=False, search_rounds=False, search_shops=False,
+            shop_beam=True, shop_beam_width=6, shop_beam_depth=1, shop_beam_worlds=2,
+            shop_beam_verify_finalists=0, use_gumbel_noise=False, seed=1,
+        )
+        eng_d2 = BatchedSearchEngine(
+            net, dev, max_workers=64, threads=4, amp=False, search_rounds=False, search_shops=False,
+            shop_beam=True, shop_beam_width=6, shop_beam_depth=2, shop_beam_worlds=2,
+            shop_beam_verify_finalists=0, use_gumbel_noise=False, seed=1,
+        )
+        try:
+            r1 = eng_d1.search_batch([env], [inf_shop], [1], [1])[0]
+            r2 = eng_d2.search_batch([env], [inf_shop], [1], [1])[0]
+            sell_ids = {ACTION_INDEX[f"SELL_JOKER_{i}"] for i in range(5)}
+            assert r1.action not in sell_ids and r1.q_root < 0.80, f"Depth-1 should not see Sell->Buy: {r1}"
+            assert r2.action in sell_ids and r2.q_root > 0.90, f"Depth-2 beam MUST find Sell->Buy (q~0.95), got {ACTIONS[r2.action]} q={r2.q_root}"
+        finally:
+            eng_d1.close()
+            eng_d2.close()
+    finally:
+        search_mod.predict_pwin_from_obs = orig_pred
+        search_mod.extract_pwin = orig_extract
+        net.model.forward = orig_fwd
+
+    # 2. Zero-peeking invariance across re-randomized hidden RNG / unseen shop queue
+    env_a = env.clone_env(resample_seed=111)
+    env_b = env.clone_env(resample_seed=999)
+    try:
+        _, inf_a = env_a.write_obs()
+        _, inf_b = env_b.write_obs()
+        eng_zp = BatchedSearchEngine(
+            net, dev, max_workers=64, threads=4, amp=False, search_rounds=False, search_shops=False,
+            shop_beam=True, shop_beam_width=6, shop_beam_depth=2, shop_beam_worlds=4, use_gumbel_noise=False, seed=42,
+        )
+        try:
+            ra = eng_zp.search_batch([env_a], [inf_a], [7], [3])[0]
+            rb = eng_zp.search_batch([env_b], [inf_b], [7], [3])[0]
+            assert ra.action == rb.action, f"Zero-peeking action mismatch: {ra.action} vs {rb.action}"
+            assert abs(ra.q_root - rb.q_root) < 1e-5, f"Zero-peeking q_root drift: {ra.q_root} vs {rb.q_root}"
+            assert np.allclose(ra.pi_improved, rb.pi_improved, atol=1e-5), "Zero-peeking pi_improved drift!"
+        finally:
+            eng_zp.close()
+    finally:
+        env_a.close()
+        env_b.close()
+        env.close()
+
+    # 3. End-to-end batched eval sanity with shop_beam=True
+    bres = evaluate_batched_search(
+        net,
+        dev,
+        episodes=4,
+        stake=8,
+        seed=505,
+        batch_games=4,
+        max_workers=64,
+        search_rounds=True,
+        search_shops=False,
+        shop_beam=True,
+        shop_beam_width=6,
+        shop_beam_depth=2,
+        shop_beam_worlds=4,
+        threads=4,
+        amp=(dev.type == "cuda"),
+    )
+    assert bres["search_games"] == 4 and bres["searches_shop_beam"] >= 1
+    print(
+        f"PASS: test_stage_d_shop_beam_sell_buy_combo_and_zero_peeking "
+        f"(d1={ACTIONS[r1.action]} q={r1.q_root:.2f} -> d2={ACTIONS[r2.action]} q={r2.q_root:.2f}, "
+        f"4-ep beam={bres['sec_per_game']:.2f}s/game)"
+    )
+
+
+def test_stage_d_hybrid_verify_reorder_prune_lethal_guard_and_d512() -> None:
+    """Verifies:
+    (a) BlindSelect SKIP_BLIND + Stage-2 finalist rollout verification
+    (b) REORDER_JOKERS pruning in beam expansion when order is already optimal
+    (c) Lethal-verb guard overriding generic ACT_PLAY into declared PLAY_* + RUST_MASK_BIT
+    (d) Hard-deck weighting (b_black/b_plasma/b_nebula) + d512x12 preset & replay distillation smoke step
+    """
+    import json
+    from training.reinforcement.config import default_combo_weights
+    from training.reinforcement.replay import SearchReplayDataset
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, obs_size = obs_layout()
+    gmap = {n: (o, r, c) for n, o, r, c in groups}
+    net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss", aux_heads=True, embed_from="", len_buckets=1)
+    net.model.eval()
+
+    # (a) BlindSelect SKIP_BLIND + Stage-2 finalist rollout verification
+    env_bs = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True)
+    env_bs.reset(seed=91)
+    st_bs = json.loads(env_bs.state_json())
+    st_bs["blind_tags"]["Small"] = "tag_investment"
+    _, inf_bs = env_bs.load_state_json(json.dumps(st_bs), auto_advance=False)
+    eng_bs = BatchedSearchEngine(
+        net, dev, max_workers=64, threads=4, amp=False, search_rounds=False, search_shops=False,
+        shop_beam=True, shop_beam_width=4, shop_beam_depth=2, shop_beam_worlds=2,
+        shop_beam_verify_finalists=2, shop_beam_verify_worlds=2, shop_beam_verify_blinds=1,
+        use_gumbel_noise=False, seed=7,
+    )
+    try:
+        res_bs = eng_bs.search_batch([env_bs], [inf_bs], [1], [1])[0]
+        assert res_bs.used_search and eng_bs.shop_beam_verifications >= 1, "BlindSelect SKIP_BLIND must trigger Stage-2 finalist verification"
+        assert res_bs.action in (ACTION_INDEX["SELECT_BLIND"], ACTION_INDEX["SKIP_BLIND"])
+    finally:
+        eng_bs.close()
+        env_bs.close()
+
+    # (b) REORDER_JOKERS pruning in beam expansion when shop_cap_ctx[15] == 0 and no utility reorder
+    mask_ro = np.zeros(len(ACTIONS), dtype=bool)
+    mask_ro[ACTION_INDEX["REORDER_JOKERS"]] = True
+    mask_ro[ACTION_INDEX["END_SHOP"]] = True
+    mask_ro[ACTION_INDEX["BUY_0"]] = True
+    lp_ro = np.full(len(ACTIONS), -5.0, dtype=np.float32)
+    lp_ro[ACTION_INDEX["REORDER_JOKERS"]] = -0.05  # greedy wants REORDER_JOKERS!
+    lp_ro[ACTION_INDEX["END_SHOP"]] = -1.0
+    lp_ro[ACTION_INDEX["BUY_0"]] = -1.5
+    obs_ro = np.zeros(obs_size, dtype=np.float32)
+    obs_ro[gmap["shop_cap_ctx"][0]] = 1.0  # has_preview=1, structural_order_suboptimal=0
+    sel_aids = BatchedSearchEngine._select_shop_beam_actions(
+        mask_ro, lp_ro, obs_ro, gmap, beam_width=4, greedy_a=ACTION_INDEX["REORDER_JOKERS"], is_root=True
+    )
+    assert ACTION_INDEX["REORDER_JOKERS"] not in sel_aids, f"REORDER_JOKERS should be pruned when unjustified: {sel_aids}"
+    assert ACTION_INDEX["END_SHOP"] in sel_aids and ACTION_INDEX["BUY_0"] in sel_aids
+
+    # (c) Lethal-verb guard overrides generic ACT_PLAY -> declared guaranteed-lethal PLAY_* + RUST_MASK_BIT
+    env_c = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True)
+    env_c.reset(seed=777)
+    env_c.step((ACTION_INDEX["SELECT_BLIND"], []))
+    st_c = json.loads(env_c.state_json())
+    st_c["blind"]["chips"] = 20.0  # guaranteed lethal with declared hands
+    _, inf_c = env_c.load_state_json(json.dumps(st_c), auto_advance=False)
+    assert float(env_c.obs_buffer[gmap["tactical_ctx"][0]]) > 0.5, "Test combat state must have guaranteed lethal"
+
+    # Force model greedy choice to generic ACT_PLAY (0) via tiny bias on glob_head
+    orig_act_dist = net.model.action_dist
+    def force_generic_play(logits, ro, mask):
+        lp_a, ent = orig_act_dist(logits, ro, mask)
+        forced_lp = torch.full_like(lp_a, -20.0).masked_fill(~mask, -1e9)
+        forced_lp[:, ACTION_INDEX["PLAY"]] = -0.01
+        return torch.log_softmax(forced_lp, dim=-1), ent
+
+    eng_lg = BatchedSearchEngine(
+        net, dev, max_workers=64, threads=4, amp=False, search_rounds=False, search_shops=False,
+        shop_beam=True, lethal_verb_guard=True, use_gumbel_noise=False, seed=3,
+    )
+    try:
+        net.model.action_dist = force_generic_play
+        res_lg = eng_lg.search_batch([env_c], [inf_c], [1], [1])[0]
+        assert eng_lg.lethal_guard_fixes == 1, f"Expected lethal_guard_fixes==1, got {eng_lg.lethal_guard_fixes}"
+        assert res_lg.action != ACTION_INDEX["PLAY"] or res_lg.distill_action == res_lg.action
+        assert res_lg.overrode_greedy is True
+        assert (int(res_lg.distill_pick_masks[0]) & HS.RUST_MASK_BIT) != 0
+        # Verify substituted action executes legally and clears blind!
+        _, _, _, _, step_inf = env_c.step((res_lg.action, res_lg.picks))
+        assert int(step_inf.get("illegal", 0)) == 0 and int(step_inf.get("blinds", 0)) >= 1
+    finally:
+        net.model.action_dist = orig_act_dist
+        eng_lg.close()
+        env_c.close()
+
+    # (d) Hard-deck weights (b_black, b_plasma, b_nebula) + d512x12 preset & replay distillation smoke step
+    cw = default_combo_weights(emphasize_hard_decks=True)
+    assert cw["b_black"][-1] > cw["default"][-1]
+    assert cw["b_plasma"][-1] > cw["default"][-1]
+    assert cw["b_nebula"][-1] > cw["default"][-1]
+
+    net_512 = build_policy(groups, dev, preset="d512", critic_type="hl_gauss", aux_heads=True, len_buckets=1)
+    assert net_512.model.d == 512 and len(net_512.model.enc.layers) == 12
+    ds = SearchReplayDataset(capacity=16, obs_dim=obs_size + len(SEL_FEATURES), n_actions=len(ACTIONS))
+    env_d = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True)
+    _, inf_d = env_d.reset(seed=5)
+    try:
+        pi_u = inf_d["action_mask"].astype(np.float32)
+        pi_u /= max(1.0, float(pi_u.sum()))
+        obs_b = np.repeat(np.concatenate([env_d.obs_buffer, env_d._selbuf])[None, :], 4, axis=0).astype(np.float32)
+        ds.add_batch(
+            obs=obs_b,
+            mask=np.repeat(inf_d["action_mask"][None, :].astype(bool), 4, axis=0),
+            pi_search=np.repeat(pi_u[None, :], 4, axis=0),
+            action=np.full(4, ACTION_INDEX["SELECT_BLIND"], dtype=np.int32),
+            sel_spec=np.repeat(np.array([[-1, 0, -1, 0]], dtype=np.int32), 4, axis=0),
+            picks=np.full((4, 5), -1, dtype=np.int32),
+            pick_masks=np.zeros((4, 5), dtype=np.int32),
+            q_search=np.full(4, 0.6, dtype=np.float32),
+            v_prior=np.full(4, 0.5, dtype=np.float32),
+            z_win=np.ones(4, dtype=np.float32),
+            z_ante=np.ones(4, dtype=np.float32),
+            z_dlr=np.ones(4, dtype=np.float32),
+            dlr_mask=np.ones(4, dtype=np.float32),
+            overrode=np.zeros(4, dtype=bool),
+        )
+    finally:
+        env_d.close()
+    mb = ds.sample(4, np.random.default_rng(0), dev)
+    opt512 = torch.optim.Adam(net_512.model.parameters(), lr=1e-4)
+    net_512.model.train()
+    opt512.zero_grad()
+    loss512, m512 = distill_batch_loss(net_512.model, mb, amp=(dev.type == "cuda"))
+    assert torch.isfinite(loss512)
+    loss512.backward()
+    opt512.step()
+    print(
+        f"PASS: test_stage_d_hybrid_verify_reorder_prune_lethal_guard_and_d512 "
+        f"(d512_params={sum(p.numel() for p in net_512.model.parameters()):,}, loss={float(loss512):.3f})"
+    )
+
+
 if __name__ == "__main__":
     test_gumbel_mcts_operators()
     test_symbolic_macro_candidates_and_utility_reorders()
     test_roundeval_cashout_investment_payout_in_leaf()
     test_distill_target_anchor_baseline_and_fast_masker()
+    test_distill_rust_mask_gate_and_search_bit()
+    test_stage_d_shop_beam_sell_buy_combo_and_zero_peeking()
+    test_stage_d_hybrid_verify_reorder_prune_lethal_guard_and_d512()
     test_load_slots_and_determinization_hygiene()
     test_batched_search_engine_round_and_shop()
     test_replay_dataset_and_bf16_safety()

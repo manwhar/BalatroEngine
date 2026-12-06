@@ -8,7 +8,7 @@ standalone:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
@@ -44,6 +44,8 @@ class EvalResult:
     mean_blinds: float
     elapsed_sec: float
     per_deck: dict[str, dict[str, float]]
+    ante_hist: dict[str, list[int]] = field(default_factory=dict)
+    loss_ante_hist: dict[str, list[int]] = field(default_factory=dict)
 
 
 @torch.no_grad()
@@ -61,6 +63,7 @@ def run_eval_episodes(
     seed: int = 100_000,
     amp: bool = True,
     reorder_mask: bool = False,
+    progress: bool = True,
 ) -> EvalResult:
     """Runs `episodes` complete games across `decks` at `stake` in parallel `BalatroVecEnv`."""
     t0 = time.perf_counter()
@@ -110,12 +113,25 @@ def run_eval_episodes(
     deck_stats: dict[str, dict[str, float]] = {
         d: {"games": 0.0, "wins": 0.0, "ante_sum": 0.0, "blinds_sum": 0.0} for d in decks_list
     }
+    ante_hist: dict[str, list[int]] = {d: [0] * 8 for d in decks_list}
+    loss_ante_hist: dict[str, list[int]] = {d: [0] * 8 for d in decks_list}
     ep_blinds = np.zeros(n_envs, dtype=np.int32)
     prev_round = np.zeros(n_envs, dtype=np.int32)
     done_games = 0
+    done_wins = 0
     step_i = 0
     max_slot_games = max(slot_target, default=1)
     max_loop_steps = max_slot_games * max_steps * 2
+
+    pbar = None
+    if progress:
+        try:
+            from tqdm import tqdm
+
+            mode = "Greedy" if greedy else "Sampled"
+            pbar = tqdm(total=total_target, desc=f"Eval {mode} (S{stake})", unit="game", dynamic_ncols=True)
+        except ImportError:
+            pbar = None
 
     try:
         while done_games < total_target and step_i < max_loop_steps:
@@ -150,6 +166,7 @@ def run_eval_episodes(
             ep_blinds += np.maximum(0, info["round"] - prev_round)
             prev_round = np.where(done, 0, info["round"])
 
+            newly_done = 0
             for i in np.flatnonzero(done):
                 if slot_done[i] < slot_target[i]:
                     d = env_decks[i]
@@ -161,10 +178,21 @@ def run_eval_episodes(
                     ds["wins"] += 1.0 if won else 0.0
                     ds["ante_sum"] += float(ante)
                     ds["blinds_sum"] += float(bl)
+                    a_idx = max(0, min(7, ante - 1))
+                    ante_hist[d][a_idx] += 1
+                    if not won:
+                        loss_ante_hist[d][a_idx] += 1
                     slot_done[i] += 1
                     done_games += 1
+                    done_wins += 1 if won else 0
+                    newly_done += 1
                 ep_blinds[i] = 0
+            if pbar is not None and newly_done > 0:
+                pbar.update(newly_done)
+                pbar.set_postfix(win=f"{done_wins / max(1, done_games):.1%}", refresh=False)
     finally:
+        if pbar is not None:
+            pbar.close()
         vec.close()
         if was_training:
             model.train()
@@ -196,6 +224,8 @@ def run_eval_episodes(
         mean_blinds=blinds_sum / max(1, games),
         elapsed_sec=time.perf_counter() - t0,
         per_deck=per_deck,
+        ante_hist=ante_hist,
+        loss_ante_hist=loss_ante_hist,
     )
 
 
@@ -230,6 +260,8 @@ def evaluate_policy(
         "greedy_blinds": greedy_res.mean_blinds,
         "greedy_games": greedy_res.episodes,
         "greedy_per_deck": greedy_res.per_deck,
+        "greedy_ante_hist": greedy_res.ante_hist,
+        "greedy_loss_ante_hist": greedy_res.loss_ante_hist,
         "eval_sec": greedy_res.elapsed_sec,
     }
     if include_sampled:
@@ -558,6 +590,144 @@ def render_all_stakes_image(
     return out_p
 
 
+_DECK_COLORS: tuple[str, ...] = (
+    "#ef4444", "#3b82f6", "#eab308", "#22c55e", "#94a3b8",
+    "#a855f7", "#06b6d4", "#ec4899", "#f97316", "#84cc16",
+    "#14b8a6", "#6366f1", "#f43f5e", "#d946ef", "#38bdf8",
+)
+
+
+def render_ante_histograms_image(
+    res: dict[str, Any],
+    out_path: str | Path,
+    *,
+    stake: int = 8,
+    title: str | None = None,
+) -> Path:
+    """Renders overall colored-by-deck stacked ante histogram plus 15 per-deck ante histograms."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.gridspec import GridSpec
+
+    per_deck = res["greedy_per_deck"]
+    loss_hists = res["greedy_loss_ante_hist"]
+    sorted_decks = sorted(
+        per_deck.keys(),
+        key=lambda d: (per_deck[d]["win_rate"], per_deck[d]["mean_ante"]),
+        reverse=True,
+    )
+    deck_colors = {d: _DECK_COLORS[i % len(_DECK_COLORS)] for i, d in enumerate(sorted_decks)}
+    x_labels = [f"A{i}" for i in range(1, 8)] + ["A8\nLoss", "Win"]
+    x_pos = np.arange(len(x_labels))
+
+    bg_color = "#161922"
+    panel_bg = "#1e222d"
+    fig = plt.figure(figsize=(18, 13.5), dpi=180)
+    fig.patch.set_facecolor(bg_color)
+    gs = GridSpec(4, 5, figure=fig, height_ratios=[1.45, 1.0, 1.0, 1.0], hspace=0.45, wspace=0.28)
+
+    # Top panel: stacked histogram across all runs, colored by deck
+    ax_top = fig.add_subplot(gs[0, :])
+    ax_top.set_facecolor(panel_bg)
+    bottoms = np.zeros(len(x_labels), dtype=np.float64)
+    for d in sorted_decks:
+        lh = list(loss_hists.get(d, [0] * 8))
+        wins = int(round(per_deck[d]["wins"]))
+        vals = np.array(lh[:8] + [wins], dtype=np.float64)
+        label = f"{d.removeprefix('b_')} ({per_deck[d]['win_rate']:.1%})"
+        ax_top.bar(
+            x_pos,
+            vals,
+            bottom=bottoms,
+            width=0.72,
+            color=deck_colors[d],
+            edgecolor="#0f1117",
+            linewidth=0.4,
+            label=label,
+        )
+        bottoms += vals
+
+    tot_n = max(1, int(res["greedy_games"]))
+    for xi, tot_val in enumerate(bottoms):
+        pct = 100.0 * tot_val / tot_n
+        ax_top.text(
+            xi,
+            tot_val + max(1.0, bottoms.max() * 0.015),
+            f"{int(tot_val)}\n({pct:.1f}%)",
+            ha="center",
+            va="bottom",
+            color="#e2e8f0",
+            fontsize=8.5,
+            fontweight="bold",
+        )
+
+    lo, hi = res["greedy_ci"]
+    stake_lbl = STAKE_LABELS[stake - 1] if 1 <= stake <= len(STAKE_LABELS) else f"S{stake}"
+    hdr = title or (
+        f"{stake_lbl} Stake Greedy Ante Distribution by Deck  |  "
+        f"Win: {res['greedy_win']:.2%} [{lo:.2%}..{hi:.2%}]  |  "
+        f"Mean Ante: {res['greedy_ante']:.2f}  (n={res['greedy_games']})"
+    )
+    ax_top.set_title(hdr, color="#e2e8f0", fontsize=12.5, fontweight="bold", pad=12)
+    ax_top.set_xticks(x_pos)
+    ax_top.set_xticklabels(x_labels, color="#cbd5e1", fontsize=9.5, fontweight="bold")
+    ax_top.tick_params(axis="y", colors="#94a3b8", labelsize=9)
+    ax_top.set_ylabel("Games", color="#94a3b8", fontsize=10)
+    ax_top.set_ylim(0, bottoms.max() * 1.18 if bottoms.max() > 0 else 1.0)
+    ax_top.grid(axis="y", color="#2d3343", linestyle="--", linewidth=0.6, alpha=0.7)
+    ax_top.spines["top"].set_visible(False)
+    ax_top.spines["right"].set_visible(False)
+    ax_top.spines["left"].set_color("#334155")
+    ax_top.spines["bottom"].set_color("#334155")
+    ax_top.legend(
+        loc="upper left",
+        bbox_to_anchor=(1.005, 1.02),
+        frameon=True,
+        facecolor=panel_bg,
+        edgecolor="#334155",
+        labelcolor="#e2e8f0",
+        fontsize=8.0,
+        ncol=1,
+    )
+
+    # Bottom 3x5 grid: individual per-deck ante histograms
+    short_x = [f"{i}" for i in range(1, 8)] + ["8L", "W"]
+    for idx, d in enumerate(sorted_decks[:15]):
+        row_i = 1 + (idx // 5)
+        col_i = idx % 5
+        ax = fig.add_subplot(gs[row_i, col_i])
+        ax.set_facecolor(panel_bg)
+        lh = list(loss_hists.get(d, [0] * 8))
+        wins = int(round(per_deck[d]["wins"]))
+        vals = np.array(lh[:8] + [wins], dtype=np.float64)
+        bar_cols = [deck_colors[d]] * 8 + ["#22c55e"]
+        ax.bar(x_pos, vals, width=0.74, color=bar_cols, edgecolor="#0f1117", linewidth=0.35)
+        ax.set_title(
+            f"{d.removeprefix('b_')}  |  {per_deck[d]['win_rate']:.1%}  (A={per_deck[d]['mean_ante']:.2f})",
+            color="#e2e8f0",
+            fontsize=9.5,
+            fontweight="bold",
+            pad=5,
+        )
+        ax.set_xticks(x_pos)
+        ax.set_xticklabels(short_x, color="#94a3b8", fontsize=8)
+        ax.tick_params(axis="y", colors="#94a3b8", labelsize=7.5)
+        ymax = float(vals.max()) if vals.size else 1.0
+        ax.set_ylim(0, max(1.0, ymax * 1.15))
+        ax.grid(axis="y", color="#2d3343", linestyle="--", linewidth=0.5, alpha=0.6)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_color("#334155")
+        ax.spines["bottom"].set_color("#334155")
+
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_p, bbox_inches="tight", pad_inches=0.25, facecolor=bg_color)
+    plt.close(fig)
+    return out_p
+
+
 def _load_or_eval_baseline(
     compare_path: str,
     groups,
@@ -613,13 +783,22 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--search-samples", type=int, default=12)
     p.add_argument("--search-endgame", action="store_true")
     p.add_argument("--search-shop", action="store_true", help="Enable Phase 4 value-bootstrapped Gumbel shop search.")
+    p.add_argument("--shop-beam", action="store_true", help="Enable Stage D selective depth 2-3 intra-shop beam search.")
+    p.add_argument("--shop-beam-width", type=int, default=6, help="Beam width B for intra-shop beam search.")
+    p.add_argument("--shop-beam-depth", type=int, default=2, help="Search depth (2-3) for intra-shop beam search.")
+    p.add_argument("--shop-beam-worlds", type=int, default=4, help="Resampled worlds W for stochastic shop actions.")
+    p.add_argument("--shop-beam-verify-finalists", type=int, default=3, help="Stage-2 finalists verified by 1-2 blind rollouts (0 disables).")
+    p.add_argument("--shop-beam-verify-worlds", type=int, default=3, help="Resampled worlds per Stage-2 finalist.")
+    p.add_argument("--shop-beam-verify-blinds", type=int, default=1, help="Rollout horizon in blinds for Shop Stage-2 verification.")
+    p.add_argument("--no-lethal-verb-guard", action="store_true", help="Disable tactical guaranteed-lethal declared-verb guard.")
+    p.add_argument("--no-beam-round-search", action="store_true", help="Disable targeted round lookahead during --shop-beam.")
     p.add_argument("--search-shop-horizon", type=int, default=4, help="Shop search lookahead horizon in blinds.")
     p.add_argument("--search-m", type=int, default=16, help="Gumbel Top-K macro-action budget per state.")
     p.add_argument("--search-batched", action="store_true", help="Multiplex games concurrently via BatchedSearchEngine.")
     p.add_argument("--search-batch-games", type=int, default=128)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--out-json", default="", help="Optional JSON output path for deck metrics.")
-    p.add_argument("--out-image", default="", help="Optional PNG output path for --all-stakes heatmap table.")
+    p.add_argument("--out-image", default="", help="Optional PNG output path (all-stakes heatmap or single-stake ante histogram).")
     p.add_argument("--compare", default="", help="Optional previous all-stakes JSON, run dir, or `.pt` to show per-cell deltas.")
     args = p.parse_args(argv)
 
@@ -694,7 +873,7 @@ def main(argv: list[str] | None = None) -> None:
             f"win={res['sampled_win']:.2%} [95% CI {slo:.2%}..{shi:.2%}] "
             f"mean_ante={res['sampled_ante']:.2f} blinds={res['sampled_blinds']:.2f}"
         )
-    if args.search:
+    if args.search or args.shop_beam:
         from .search import detect_critic_is_pwin, evaluate_with_search
 
         sres = evaluate_with_search(
@@ -708,9 +887,18 @@ def main(argv: list[str] | None = None) -> None:
             samples=args.search_samples,
             endgame=args.search_endgame,
             shop_search=args.search_shop,
+            shop_beam=args.shop_beam,
+            shop_beam_width=args.shop_beam_width,
+            shop_beam_depth=args.shop_beam_depth,
+            shop_beam_worlds=args.shop_beam_worlds,
+            shop_beam_rounds=not args.no_beam_round_search,
+            shop_beam_verify_finalists=args.shop_beam_verify_finalists,
+            shop_beam_verify_worlds=args.shop_beam_verify_worlds,
+            shop_beam_verify_blinds=args.shop_beam_verify_blinds,
+            lethal_verb_guard=not args.no_lethal_verb_guard,
             shop_horizon_blinds=args.search_shop_horizon,
             gumbel_m=args.search_m,
-            batched=args.search_batched,
+            batched=args.search_batched or args.shop_beam,
             batch_games=args.search_batch_games,
             reorder_mask=args.reorder_mask,
             threads=args.threads,
@@ -718,20 +906,36 @@ def main(argv: list[str] | None = None) -> None:
             critic_is_pwin=detect_critic_is_pwin(args.weights),
         )
         slo2, shi2 = sres["search_ci"]
+        spg = sres["elapsed_sec"] / max(1, sres["search_games"])
+        label = "Beam    " if args.shop_beam else "Search  "
         print(
-            f"Search  (n={sres['search_games']}, stake={args.stake}): "
+            f"{label}(n={sres['search_games']}, stake={args.stake}): "
             f"win={sres['search_win']:.2%} [95% CI {slo2:.2%}..{shi2:.2%}] "
             f"mean_ante={sres['search_ante']:.2f} blinds={sres['search_blinds']:.2f} "
-            f"| gate_pass={sres['gate_passes']}/{sres['searches_round']} overrides={sres['overrides_round']} "
-            f"({sres['elapsed_sec']:.1f}s)"
+            f"| shop={sres.get('searches_shop', 0)} verify={sres.get('shop_beam_verifications', 0)} "
+            f"round={sres['searches_round']} overrides={sres['overrides_round']} "
+            f"leth_fix={sres.get('lethal_guard_fixes', 0)} gen_play_miss={sres.get('generic_play_lethal_misses', 0)} "
+            f"skip={sres.get('skip_blinds', 0)}/{sres.get('skip_opps', 0)} ({sres.get('skip_rate', 0.0):.1%}) "
+            f"rerolls/g={sres.get('rerolls_per_game', 0.0):.1f} ({sres['elapsed_sec']:.1f}s, {spg:.2f}s/game)"
         )
         res["search"] = sres
     print("\nPer-deck greedy breakdown:")
     for d, ds in sorted(res["greedy_per_deck"].items()):
         print(
-            f"  {d:<13s}  games={int(ds['games']):3d}  wins={int(ds['wins']):3d} "
+            f"  {d:<13s}  games={int(ds['games']):4d}  wins={int(ds['wins']):4d} "
             f"({ds['win_rate']:6.2%})  ante={ds['mean_ante']:4.2f}  blinds={ds['mean_blinds']:5.2f}"
         )
+    overall_loss_h = [sum(res["greedy_loss_ante_hist"][d][i] for d in res["greedy_loss_ante_hist"]) for i in range(8)]
+    total_wins = int(round(sum(ds["wins"] for ds in res["greedy_per_deck"].values())))
+    tot_n = max(1, int(res["greedy_games"]))
+    hist_parts = [f"A{i + 1}={overall_loss_h[i]}({100.0 * overall_loss_h[i] / tot_n:.1f}%)" for i in range(7)]
+    hist_parts.append(f"A8L={overall_loss_h[7]}({100.0 * overall_loss_h[7] / tot_n:.1f}%)")
+    hist_parts.append(f"Win={total_wins}({100.0 * total_wins / tot_n:.1f}%)")
+    print("\nOverall ante distribution:", " ".join(hist_parts))
+    weights_dir = Path(args.weights) if Path(args.weights).is_dir() else Path(args.weights).parent
+    hist_img_path = args.out_image or str(weights_dir / f"ante_hist_stake{args.stake}.png")
+    saved_hist = render_ante_histograms_image(res, hist_img_path, stake=args.stake)
+    print(f"Saved ante histograms: {saved_hist}")
     if args.out_json:
         out_p = Path(args.out_json)
         out_p.parent.mkdir(parents=True, exist_ok=True)

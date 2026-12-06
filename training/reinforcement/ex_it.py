@@ -21,15 +21,19 @@ from dataclasses import asdict
 import json
 import math
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from tqdm import tqdm
 
 from ..metrics.logger import MetricsLogger
 from ..metrics.plots import plot_rl_dashboard
+from ..models import hand_select as HS
 from ..models.io import PRESETS, build_policy, save_checkpoint
 from ..models.optim import build_optimizer
 from ..sim.env import ACTIONS, BalatroEnv, BalatroVecEnv, DECKS, SEL_FEATURES, obs_layout
@@ -106,11 +110,16 @@ def distill_batch_loss(
     )
     loss_kl = (kl_terms.sum(dim=1) * w).sum() / w_sum
 
-    # 2. Conditional card-pick pointer cross-entropy on active selection verbs
+    # 2. Conditional card-pick pointer cross-entropy + binary use_rust_mask gate BCE
     if model.training and hasattr(model, "augment_discard_picks"):
         pk_in, pm_in = model.augment_discard_picks(mb_sp, mb_pk, mb_pm)
     else:
         pk_in, pm_in = mb_pk, mb_pm
+
+    used_rust, pm_clean = model.strip_rust_mask_flag(pm_in)
+    mask_avail, gate_z, _ = model._eval_rust_mask_gate(xb, mb_sp[:, 0], mb_sp[:, 2], hand_h, glob_h)
+    used_rust_valid = used_rust & mask_avail
+    hi_pk = torch.where(used_rust_valid, -1, mb_sp[:, 2])
 
     with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
         _, lp_pk, ent_pk, pick_match = pick_fn(
@@ -118,21 +127,28 @@ def distill_batch_loss(
             glob_h.float(),
             mb_sp[:, 0],
             mb_sp[:, 1],
-            mb_sp[:, 2],
+            hi_pk,
             mb_sp[:, 3],
             picks=pk_in,
             hand_info=hand_info,
-            pmask=pm_in,
+            pmask=pm_clean,
             joker_h=joker_h.float(),
             return_match=True,
             set_invariant=True,
         )
 
     active_pick = (mb_sp[:, 0] >= 0) & (mb_sp[:, 2] >= 0)
+    active_ptr = active_pick & ~used_rust_valid
+    gate_nll = F.binary_cross_entropy_with_logits(gate_z, used_rust_valid.float(), reduction="none")
+    # Clamp per-sample pointer NLL so rare symbolic macro outliers (-40 log-prob) don't blow up trunk grads
+    ptr_nll = (-lp_pk.float()).clamp(max=10.0)
+    joint_pk_nll = torch.where(mask_avail, gate_nll, 0.0) + torch.where(active_ptr, ptr_nll, 0.0)
     if bool(active_pick.any().item()):
         pk_w = w * active_pick.float()
-        loss_pick = (-lp_pk.float() * pk_w).sum() / pk_w.sum().clamp(min=1e-6)
-        pick_acc = float((pick_match & active_pick).float().sum().item() / max(1, int(active_pick.sum().item())))
+        loss_pick = (joint_pk_nll * pk_w).sum() / pk_w.sum().clamp(min=1e-6)
+        gate_ok = torch.where(mask_avail, (gate_z >= 0.0) == used_rust_valid, torch.ones_like(active_pick))
+        ptr_ok = torch.where(active_ptr, pick_match, torch.ones_like(active_pick))
+        pick_acc = float(((gate_ok & ptr_ok) & active_pick).float().sum().item() / max(1, int(active_pick.sum().item())))
     else:
         loss_pick = torch.zeros((), device=xb.device, dtype=torch.float32)
         pick_acc = 1.0
@@ -153,6 +169,13 @@ def distill_batch_loss(
         loss_aux = torch.zeros((), device=xb.device, dtype=torch.float32)
 
     mean_ent = (ent_a.float() * w).sum() / w_sum
+    p_use = torch.sigmoid(gate_z)
+    ent_gate = torch.where(
+        mask_avail,
+        -(p_use * F.logsigmoid(gate_z) + (1.0 - p_use) * F.logsigmoid(-gate_z)),
+        0.0,
+    )
+    mean_ent_gate = (ent_gate * w).sum() / w_sum
 
     # 5. Anchor-policy KL regularizer preventing policy collapse / entropy blowup during off-policy distill
     if anchor is not None and float(anchor_kl_coef) > 0.0:
@@ -173,7 +196,20 @@ def distill_batch_loss(
         )
         loss_anch = (act_kl_terms.sum(dim=1) * w).sum() / w_sum
 
-        if bool(active_pick.any().item()):
+        if getattr(anchor.model, "rust_mask", None) is not None and bool(mask_avail.any().item()):
+            with torch.no_grad():
+                _, ref_gz, _ = anchor.model._eval_rust_mask_gate(
+                    xb, mb_sp[:, 0], mb_sp[:, 2], ref_hand_h, ref_glob_h
+                )
+            ref_p = torch.sigmoid(ref_gz)
+            kl_gate_vec = ref_p * (F.logsigmoid(ref_gz) - F.logsigmoid(gate_z)) + (1.0 - ref_p) * (
+                F.logsigmoid(-ref_gz) - F.logsigmoid(-gate_z)
+            )
+            gate_w_anch = w * mask_avail.float()
+            loss_anch = loss_anch + 0.5 * ((kl_gate_vec * gate_w_anch).sum() / gate_w_anch.sum().clamp(min=1e-6))
+
+        if bool(active_ptr.any().item()):
+            hi_ref = torch.where(used_rust_valid, -1, mb_sp[:, 2])
             with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
                 ref_pick_fn = anchor.pick_fn or anchor.model.pick_cards
                 _, ref_lp_pk, _ = ref_pick_fn(
@@ -181,17 +217,17 @@ def distill_batch_loss(
                     ref_glob_h.float(),
                     mb_sp[:, 0],
                     mb_sp[:, 1],
-                    mb_sp[:, 2],
+                    hi_ref,
                     mb_sp[:, 3],
                     picks=pk_in,
                     hand_info=ref_hand_info,
-                    pmask=pm_in,
+                    pmask=pm_clean,
                     joker_h=ref_joker_h.float(),
                     set_invariant=True,
                 )
             delta_pk = (ref_lp_pk.float() - lp_pk.float()).clamp(-10.0, 10.0)
             kl_pk_vec = delta_pk.exp() - 1.0 - delta_pk
-            pk_w_anch = w * active_pick.float()
+            pk_w_anch = w * active_ptr.float()
             loss_anch = loss_anch + 0.5 * ((kl_pk_vec * pk_w_anch).sum() / pk_w_anch.sum().clamp(min=1e-6))
         anchor_kl_val = float(loss_anch.detach().item())
     else:
@@ -204,7 +240,7 @@ def distill_batch_loss(
         + float(value_weight) * loss_val
         + float(aux_coef) * loss_aux
         + float(anchor_kl_coef) * loss_anch
-        - float(ent_reg) * mean_ent
+        - float(ent_reg) * (mean_ent + 0.5 * mean_ent_gate)
     )
 
     with torch.no_grad():
@@ -236,6 +272,8 @@ def _collect_search_games(
     *,
     num_games: int,
     seed_base: int,
+    cycle: int = 0,
+    cycles: int = 0,
 ) -> dict[str, float]:
     """Plays `num_games` search-guided full games concurrently and inserts backfilled traces into `replay`."""
     cw = default_combo_weights(stake_weights=cfg.stake_weights, emphasize_hard_decks=cfg.emphasize_hard_decks)
@@ -269,6 +307,18 @@ def _collect_search_games(
     t_sp0 = time.perf_counter()
     log_step = min(64, max(16, num_games // 4))
     next_log_done = log_step if num_games >= 16 else (num_games + 1)
+    sp_desc = f"[cyc {cycle}/{cycles}] selfplay" if cycle > 0 else "selfplay"
+    pbar = tqdm(
+        total=num_games,
+        desc=sp_desc,
+        unit="game",
+        file=sys.stderr,
+        mininterval=1.0,
+        dynamic_ncols=True,
+        leave=False,
+    )
+    last_pbar_t = t_sp0
+    batch_iter = 0
 
     try:
         for s in range(n_conc):
@@ -293,6 +343,8 @@ def _collect_search_games(
 
         active_slots = list(range(n_conc))
         while active_slots:
+            batch_iter += 1
+            batch_done = 0
             sub_envs = [envs[s] for s in active_slots]
             sub_infs = [infos[s] for s in active_slots]
             sub_gids = [game_ids[s] for s in active_slots]
@@ -352,6 +404,7 @@ def _collect_search_games(
 
                 if done:
                     games_done += 1
+                    batch_done += 1
                     is_trunc_timeout = bool(trunc and not term and not won_flag)
                     if is_trunc_timeout and trajs[s]:
                         z_outcome = float(np.clip(trajs[s][-1]["q"], 0.0, 1.0))
@@ -421,11 +474,10 @@ def _collect_search_games(
                     if games_done >= next_log_done and games_done < num_games:
                         dt_sp = time.perf_counter() - t_sp0
                         rate_gpm = games_done / max(1e-6, dt_sp / 60.0)
-                        print(
+                        tqdm.write(
                             f"[ExIt:{cfg.name}] selfplay games={games_done}/{num_games} "
                             f"search_win={wins / games_done:.1%} ov={override_cnt / max(1, search_cnt):.1%} "
-                            f"rate={rate_gpm:.1f} games/min ({dt_sp:.1f}s)",
-                            flush=True,
+                            f"rate={rate_gpm:.1f} games/min ({dt_sp:.1f}s)"
                         )
                         while next_log_done <= games_done:
                             next_log_done += log_step
@@ -444,7 +496,19 @@ def _collect_search_games(
                     infos[s] = ninf
                     next_active.append(s)
             active_slots = next_active
+            if batch_done:
+                pbar.update(batch_done)
+            now_t = time.perf_counter()
+            if (now_t - last_pbar_t) >= 1.0:
+                last_pbar_t = now_t
+                win_s = f"{wins / games_done:.1%}" if games_done else "--"
+                ov_s = f"{override_cnt / max(1, search_cnt):.1%}" if search_cnt else "--"
+                pbar.set_postfix_str(
+                    f"step={batch_iter} act={len(active_slots)} win={win_s} ov={ov_s}",
+                    refresh=True,
+                )
     finally:
+        pbar.close()
         for ev in envs:
             ev.close()
 
@@ -602,16 +666,42 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
         init_weights = str(ckpt_path)
 
     groups, obs_size = obs_layout()
-    net = build_policy(
-        groups,
-        device,
-        preset=cfg.preset,
-        critic_type=cfg.critic_type,
-        aux_heads=cfg.aux_heads,
-        weights=init_weights,
-        len_buckets=cfg.len_buckets,
-        compile_model=False,
-    )
+    teacher_net = None
+    if cfg.student_preset:
+        net = build_policy(
+            groups,
+            device,
+            preset=cfg.student_preset,
+            critic_type=cfg.critic_type,
+            aux_heads=cfg.aux_heads,
+            weights=str(ckpt_path) if resumed_payload is not None else None,
+            len_buckets=cfg.len_buckets,
+            compile_model=False,
+        )
+        if init_weights and not cfg.distill_replay:
+            teacher_net = build_policy(
+                groups,
+                device,
+                preset=cfg.preset,
+                critic_type=cfg.critic_type,
+                aux_heads=cfg.aux_heads,
+                weights=init_weights,
+                len_buckets=cfg.len_buckets,
+                compile_model=False,
+            )
+            teacher_net.model.eval()
+            teacher_net.model.requires_grad_(False)
+    else:
+        net = build_policy(
+            groups,
+            device,
+            preset=cfg.preset,
+            critic_type=cfg.critic_type,
+            aux_heads=cfg.aux_heads,
+            weights=init_weights,
+            len_buckets=cfg.len_buckets,
+            compile_model=False,
+        )
     opt, emb_ids = build_optimizer(
         net.model,
         optimizer=cfg.optimizer,
@@ -622,6 +712,7 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
         fast_opt=True,
         dev=device,
         emb_params=net.emb_params,
+        shop_preview_lr_mult=float(getattr(cfg, "shop_preview_lr_mult", 1.0)),
     )
     pick_fn = net.pick_train or net.model.pick_cards
 
@@ -650,6 +741,9 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             print(f"[ExIt:{cfg.name}] Resumed cycle={start_cycle}, replay={n_loaded:,} transitions", flush=True)
     else:
         (metrics_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
+        if cfg.distill_replay and Path(cfg.distill_replay).exists():
+            n_loaded = replay.load(Path(cfg.distill_replay))
+            print(f"[ExIt:{cfg.name}] Loaded external replay {cfg.distill_replay}: {n_loaded:,} transitions", flush=True)
 
     # Auto-detect whether critic head is calibrated on [0, 1] P(win) vs blind rewards
     critic_is_pwin = bool(resumed_payload is not None or detect_critic_is_pwin(init_weights))
@@ -697,48 +791,62 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
     for cycle in range(start_cycle + 1, cfg.cycles + 1):
         t0 = time.perf_counter()
 
-        # 1. Search Self-Play Generation
+        # 1. Search Self-Play Generation (skipped when distilling standalone from `--distill-replay`)
         t_phase = time.perf_counter()
-        engine = BatchedSearchEngine(
-            net,
-            device,
-            max_workers=cfg.max_search_workers,
-            threads=cfg.env_threads,
-            amp=amp,
-            reorder_mask=cfg.reorder_mask,
-            search_rounds=cfg.search_rounds,
-            search_shops=cfg.search_shops,
-            gumbel_m=cfg.gumbel_m,
-            round_sim_budget=cfg.round_sim_budget,
-            shop_sim_budget=cfg.shop_sim_budget,
-            shop_horizon_blinds=cfg.shop_horizon_blinds,
-            round_samples=cfg.round_samples,
-            min_worlds=cfg.min_worlds,
-            max_final_worlds=cfg.max_final_worlds,
-            round_max_steps=cfg.round_max_steps,
-            shop_max_steps=cfg.shop_max_steps,
-            c_visit=cfg.c_visit,
-            c_scale=cfg.c_scale,
-            risk_gate=cfg.risk_gate_during_selfplay,
-            use_gumbel_noise=True,
-            bootstrap_round_pwin=True,
-            value_source=cfg.value_source,
-            critic_is_pwin=critic_is_pwin,
-            lp_prior_mix=cfg.lp_prior_mix,
-            q_span_floor=cfg.q_span_floor,
-            seed=cfg.seed + cycle * 1_000_000,
-        )
-        try:
-            gen_stats = _collect_search_games(
-                engine,
-                replay,
-                cfg,
-                rng,
-                num_games=cfg.games_per_cycle,
-                seed_base=cfg.seed + cycle * 100_000,
+        if cfg.distill_replay and cfg.games_per_cycle <= 0:
+            gen_stats = {"search_win": 0.0, "search_ante": 0.0, "override_rate": 0.0, "new_transitions": 0.0}
+        else:
+            sp_net = teacher_net if (teacher_net is not None and cycle == 1) else net
+            engine = BatchedSearchEngine(
+                sp_net,
+                device,
+                max_workers=cfg.max_search_workers,
+                threads=cfg.env_threads,
+                amp=amp,
+                reorder_mask=cfg.reorder_mask,
+                search_rounds=cfg.search_rounds,
+                search_shops=cfg.search_shops,
+                shop_beam=cfg.shop_beam,
+                shop_beam_width=cfg.shop_beam_width,
+                shop_beam_depth=cfg.shop_beam_depth,
+                shop_beam_worlds=cfg.shop_beam_worlds,
+                shop_beam_verify_finalists=cfg.shop_beam_verify_finalists,
+                shop_beam_verify_worlds=cfg.shop_beam_verify_worlds,
+                shop_beam_verify_blinds=cfg.shop_beam_verify_blinds,
+                lethal_verb_guard=cfg.lethal_verb_guard,
+                gumbel_m=cfg.gumbel_m,
+                round_sim_budget=cfg.round_sim_budget,
+                shop_sim_budget=cfg.shop_sim_budget,
+                shop_horizon_blinds=cfg.shop_horizon_blinds,
+                round_samples=cfg.round_samples,
+                min_worlds=cfg.min_worlds,
+                max_final_worlds=cfg.max_final_worlds,
+                round_max_steps=cfg.round_max_steps,
+                shop_max_steps=cfg.shop_max_steps,
+                c_visit=cfg.c_visit,
+                c_scale=cfg.c_scale,
+                risk_gate=cfg.risk_gate_during_selfplay,
+                use_gumbel_noise=True,
+                bootstrap_round_pwin=True,
+                value_source=cfg.value_source,
+                critic_is_pwin=critic_is_pwin,
+                lp_prior_mix=cfg.lp_prior_mix,
+                q_span_floor=cfg.q_span_floor,
+                seed=cfg.seed + cycle * 1_000_000,
             )
-        finally:
-            engine.close()
+            try:
+                gen_stats = _collect_search_games(
+                    engine,
+                    replay,
+                    cfg,
+                    rng,
+                    num_games=cfg.games_per_cycle,
+                    seed_base=cfg.seed + cycle * 100_000,
+                    cycle=cycle,
+                    cycles=cfg.cycles,
+                )
+            finally:
+                engine.close()
         selfplay_s = time.perf_counter() - t_phase
 
         # 2. Prioritized Distillation anchored to Cycle-start Policy Snapshot
@@ -748,14 +856,25 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             frac = min(1.0, float(cycle - 1) / max(1, cfg.cycles - 1)) if cfg.cycles > 1 else 0.0
             lr_now = cfg.lr_floor + (cfg.lr - cfg.lr_floor) * (1.0 - frac)
             for gp in opt.param_groups:
-                gp["lr"] = lr_now
+                gp["lr"] = lr_now * float(gp.get("lr_mult", 1.0))
 
-            distill_anchor = AnchorPolicy.from_model(net.model) if cfg.distill_anchor_kl > 0.0 else None
+            use_anchor_kl = (cfg.distill_anchor_kl > 0.0) and not (cfg.student_preset and cycle == 1 and resumed_payload is None)
+            distill_anchor = AnchorPolicy.from_model(net.model) if use_anchor_kl else None
             net.model.train()
             mb_size = min(cfg.batch_size, cfg.microbatch_size) if cfg.microbatch_size > 0 else cfg.batch_size
 
+            dist_pbar = tqdm(
+                range(cfg.distill_steps_per_cycle),
+                desc=f"[cyc {cycle}/{cfg.cycles}] distill",
+                unit="step",
+                file=sys.stderr,
+                mininterval=1.0,
+                dynamic_ncols=True,
+                leave=False,
+            )
+            last_dp_t = time.perf_counter()
             try:
-                for _step_i in range(cfg.distill_steps_per_cycle):
+                for _step_i in dist_pbar:
                     batch_full = replay.sample(cfg.batch_size, rng, device)
                     opt.zero_grad(set_to_none=True)
                     bs_tot = int(batch_full["obs"].shape[0])
@@ -782,7 +901,16 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                     opt.step()
                     for mk, mv in step_m.items():
                         distill_accum.setdefault(mk, []).append(mv)
+                    now_dp = time.perf_counter()
+                    if (now_dp - last_dp_t) >= 1.0:
+                        last_dp_t = now_dp
+                        dist_pbar.set_postfix_str(
+                            f"loss={step_m.get('loss', 0.0):.3f} kl={step_m.get('policy_kl', 0.0):.3f} "
+                            f"pk={step_m.get('pick_acc', 0.0):.1%}",
+                            refresh=False,
+                        )
             finally:
+                dist_pbar.close()
                 del distill_anchor
             critic_is_pwin = True
 
@@ -976,6 +1104,17 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
 
     p.add_argument("--no-search-rounds", action="store_true")
     p.add_argument("--no-search-shops", action="store_true")
+    p.add_argument("--shop-beam", action="store_true", help="Use Stage D selective depth 2-3 intra-shop beam search.")
+    p.add_argument("--shop-beam-width", type=int, default=dflt.shop_beam_width)
+    p.add_argument("--shop-beam-depth", type=int, default=dflt.shop_beam_depth)
+    p.add_argument("--shop-beam-worlds", type=int, default=dflt.shop_beam_worlds)
+    p.add_argument("--shop-beam-verify-finalists", type=int, default=dflt.shop_beam_verify_finalists)
+    p.add_argument("--shop-beam-verify-worlds", type=int, default=dflt.shop_beam_verify_worlds)
+    p.add_argument("--shop-beam-verify-blinds", type=int, default=dflt.shop_beam_verify_blinds)
+    p.add_argument("--no-lethal-verb-guard", action="store_true")
+    p.add_argument("--student-preset", choices=sorted(PRESETS.keys()) + [""], default=dflt.student_preset, help="Optional larger student preset (e.g. d512) for replay distillation.")
+    p.add_argument("--distill-replay", default=dflt.distill_replay, help="Optional replay.pt path for standalone distillation into student.")
+    p.add_argument("--shop-preview-lr-mult", type=float, default=dflt.shop_preview_lr_mult)
     p.add_argument("--gumbel-m", type=int, default=dflt.gumbel_m)
     p.add_argument("--round-sim-budget", type=int, default=dflt.round_sim_budget)
     p.add_argument("--shop-sim-budget", type=int, default=dflt.shop_sim_budget)
@@ -1026,6 +1165,17 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         env_threads=ns.env_threads,
         search_rounds=not ns.no_search_rounds,
         search_shops=not ns.no_search_shops,
+        shop_beam=ns.shop_beam,
+        shop_beam_width=ns.shop_beam_width,
+        shop_beam_depth=ns.shop_beam_depth,
+        shop_beam_worlds=ns.shop_beam_worlds,
+        shop_beam_verify_finalists=ns.shop_beam_verify_finalists,
+        shop_beam_verify_worlds=ns.shop_beam_verify_worlds,
+        shop_beam_verify_blinds=ns.shop_beam_verify_blinds,
+        lethal_verb_guard=not ns.no_lethal_verb_guard,
+        student_preset=ns.student_preset,
+        distill_replay=ns.distill_replay,
+        shop_preview_lr_mult=ns.shop_preview_lr_mult,
         gumbel_m=ns.gumbel_m,
         round_sim_budget=ns.round_sim_budget,
         shop_sim_budget=ns.shop_sim_budget,

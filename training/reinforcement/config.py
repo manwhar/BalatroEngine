@@ -45,14 +45,14 @@ def default_combo_weights(
     stake_weights: Sequence[float] = DEFAULT_STAKE_WEIGHTS,
     emphasize_hard_decks: bool = True,
 ) -> dict[str, list[float]]:
-    """Returns `(deck, stake)` weights across all stakes (2x weight on Black & Plasma decks)."""
+    """Returns `(deck, stake)` weights across all stakes (3x Black, 2.5x Plasma, 2x Nebula)."""
     row = [float(w) for w in stake_weights]
     if emphasize_hard_decks:
-        double = [2.0 * w for w in row]
         return {
             "default": row,
-            "b_black": double,
-            "b_plasma": double,
+            "b_black": [3.0 * w for w in row],
+            "b_plasma": [2.5 * w for w in row],
+            "b_nebula": [2.0 * w for w in row],
         }
     return {"default": row}
 
@@ -193,6 +193,7 @@ class RLConfig:
     lr_schedule: str = "exp"
     lr_decay_updates: int = 800
     lr_warmup_updates: int = 0
+    shop_preview_lr_mult: float = 1.0
     muon_wd: float = 0.05
     weight_decay: float = 0.0
     embed_adam: bool = True
@@ -242,11 +243,16 @@ class RLConfig:
     kl_ema: float = 0.1
 
     ent_target: float = 0.0
+    ent_target_end: float = -1.0
+    ent_target_anneal_updates: int = 0
     ent_start: int = 500
     ent_gain: float = 0.1
     ent_ema: float = 0.1
-    ent_coef_min: float = 0.002
+    ent_coef_min: float = 1e-4
     ent_coef_max: float = 0.05
+    toggle_cost: float = 0.0
+    unneeded_reorder_penalty: float = 0.0
+    unblock_skip_prob: float = 0.0
 
     bf16: bool = True
     len_buckets: int = 4
@@ -286,6 +292,15 @@ class RLConfig:
         t = min(1.0, max(0.0, float(update) / float(self.anchor_kl_anneal_updates)))
         return max(0.0, float(self.anchor_kl_coef + t * (self.anchor_kl_end - self.anchor_kl_coef)))
 
+    def ent_target_at(self, update: int) -> float:
+        """Returns target entropy at `update` (linearly annealed when `ent_target_end >= 0`)."""
+        if self.ent_target <= 0.0:
+            return 0.0
+        if self.ent_target_anneal_updates <= 0 or self.ent_target_end < 0.0:
+            return float(self.ent_target)
+        t = min(1.0, max(0.0, float(update) / float(self.ent_target_anneal_updates)))
+        return float(self.ent_target + t * (self.ent_target_end - self.ent_target))
+
     def uses_dynamic_reward_shaping(self) -> bool:
         """True when Python scales Rust blind rewards dynamically mid-run (`reward_blind -> reward_blind_end`)."""
         return bool(
@@ -321,9 +336,20 @@ class ExItConfig:
     max_search_workers: int = 2048
     max_steps_per_game: int = 3000
 
-    # Cross-game Gumbel Top-K Sequential Halving & Value-Bootstrapped Shop Search
+    # Cross-game Gumbel Top-K Sequential Halving & Value-Bootstrapped Shop Search / Stage D Beam Search
     search_rounds: bool = True
     search_shops: bool = True
+    shop_beam: bool = False
+    shop_beam_width: int = 6
+    shop_beam_depth: int = 2
+    shop_beam_worlds: int = 4
+    shop_beam_verify_finalists: int = 3
+    shop_beam_verify_worlds: int = 3
+    shop_beam_verify_blinds: int = 1
+    lethal_verb_guard: bool = True
+    student_preset: str = ""         # Optional larger student preset (e.g. "d512") for replay distillation
+    distill_replay: str = ""         # Optional replay.pt path for standalone distillation into student_preset
+    shop_preview_lr_mult: float = 1.0
     gumbel_m: int = 10
     round_sim_budget: int = 48
     shop_sim_budget: int = 64
@@ -347,22 +373,22 @@ class ExItConfig:
     replay_save: bool = True
     min_replay_to_train: int = 4096
 
-    distill_steps_per_cycle: int = 200
+    distill_steps_per_cycle: int = 50
     batch_size: int = 2048
     microbatch_size: int = 512
     optimizer: str = "muon"
-    lr: float = 2e-5
-    lr_floor: float = 5e-6
+    lr: float = 2e-6
+    lr_floor: float = 1e-6
     muon_wd: float = 0.05
     weight_decay: float = 0.0
     embed_adam: bool = True
     max_grad_norm: float = 0.5
 
     pick_weight: float = 1.0
-    value_weight: float = 0.5
-    aux_coef: float = 0.25
+    value_weight: float = 0.10
+    aux_coef: float = 0.10
     ent_reg: float = 0.002
-    distill_anchor_kl: float = 0.05
+    distill_anchor_kl: float = 1.5
     distill_rollback_drop: float = 0.03
 
     # Interleaved short on-policy P(win) PPO fine-tuning between distillation cycles

@@ -17,7 +17,7 @@ from . import hand_select as HS
 from . import speed as SP
 from .critic import AuxiliaryHeads, HLGaussValueHead
 from .layers import FastEncoder, FastEncoderLayer, ZeroLinear, pad_inputs, symlog
-from .tactical import TacticalEncoder
+from .tactical import RustMaskGate, ShopPreviewEncoder, TacticalEncoder
 
 CARD_GROUPS = ["hand", "jokers", "consumables", "shop", "vouchers", "boosters", "pack"]
 MAX_HAND = 24
@@ -213,6 +213,7 @@ class Policy(nn.Module):
         vtok = torch.zeros(len(self.sel_verbs), dtype=torch.long)
         ht_, he_ = HS.verb_targets(self.sel_verbs)
         self.register_buffer("sel_ht", torch.tensor(ht_), persistent=False)
+        self.register_buffer("sel_pm_ht", torch.where(self.sel_ht == HS.HS_ANY, 11, self.sel_ht), persistent=False)
         for v, name in enumerate(self.sel_verbs):
             vmap[act_map[name]] = v
             if name.startswith("USE_CONS_"):
@@ -226,6 +227,11 @@ class Policy(nn.Module):
         self.register_buffer(
             "jmove_mask",
             torch.tensor([a.startswith(JOKER_MOVES) for a in self.actions]),
+            persistent=False,
+        )
+        self.register_buffer(
+            "reorder_ent_mask",
+            torch.tensor([a == "REORDER_JOKERS" or a.startswith(JOKER_MOVES) for a in self.actions]),
             persistent=False,
         )
 
@@ -274,6 +280,12 @@ class Policy(nn.Module):
             TacticalEncoder(d, self.actions)
             if ("play_preview" in self.g and "tactical_ctx" in self.g)
             else None
+        )
+        self.rust_mask: RustMaskGate | None = (
+            RustMaskGate(d) if "play_masks" in self.g else None
+        )
+        self.shop_preview: ShopPreviewEncoder | None = (
+            ShopPreviewEncoder(d, self.actions) if "shop_cap_ctx" in self.g else None
         )
 
     def _value_scalar(self, ro: torch.Tensor) -> torch.Tensor:
@@ -362,6 +374,16 @@ class Policy(nn.Module):
             h0 = h0 + self.tactical.global_features(pp_tact, tc_tact)
         else:
             pp_tact = tc_tact = None
+        if self.shop_preview is not None:
+            sc_pv = self.part(x, "shop_cap_ctx")[:, 0]
+            shop_pv = self.part(x, "shop_preview")
+            vouch_pv = self.part(x, "voucher_preview")
+            pack_pv = self.part(x, "pack_preview")
+            joker_pv = self.part(x, "joker_preview")
+            cons_pv = self.part(x, "cons_preview")
+            h0 = h0 + self.shop_preview.global_features(sc_pv, shop_pv, vouch_pv, pack_pv, joker_pv, cons_pv)
+        else:
+            sc_pv = shop_pv = vouch_pv = pack_pv = joker_pv = cons_pv = None
         glob = self.glob[2](self.glob[1](h0))
         bt = self.part(x, "blind_tags")[:, 0].long()
         blind = (
@@ -420,6 +442,10 @@ class Policy(nn.Module):
             h_bias = self.tactical.hand_token_bias(tc_tact)
             is_hand_tok = (sub < self.card_rows) & (c_idx < MAX_HAND)
             ct = ct + h_bias.gather(1, c_idx.clamp(max=MAX_HAND - 1)[..., None].expand(-1, -1, self.d)) * is_hand_tok[..., None]
+        if self.shop_preview is not None and shop_pv is not None:
+            sp_bias = self.shop_preview.card_token_biases(shop_pv, vouch_pv, pack_pv, joker_pv, cons_pv)
+            is_card_tok = sub < self.card_rows
+            ct = ct + sp_bias.gather(1, c_idx.clamp(max=self.card_rows - 1)[..., None].expand(-1, -1, self.d)) * is_card_tok[..., None]
         t_idx = (sub - self.card_rows).clamp(0, tg.shape[1] - 1)
         tt = self.tag(tg.gather(1, t_idx).clamp(0, N_TAG)) + self.group.weight[len(CARD_GROUPS) + 1]
         ct = torch.where(is_tag[..., None], tt, ct)
@@ -433,6 +459,10 @@ class Policy(nn.Module):
         logits = torch.where(self.verb >= 0, card, glob_l)
         if self.tactical is not None and pp_tact is not None and tc_tact is not None:
             logits = self.tactical.apply_action_bias(logits, pp_tact, tc_tact)
+        if self.shop_preview is not None and sc_pv is not None:
+            logits = self.shop_preview.apply_action_bias(
+                logits, sc_pv, shop_pv, vouch_pv, pack_pv, joker_pv, cons_pv
+            )
         if not extra:
             return logits, self._value_scalar(ro)
 
@@ -459,7 +489,13 @@ class Policy(nn.Module):
         lp_sub = F.log_softmax(logits.float().masked_fill(~m_jm, -1e9), -1)
         lp_all = torch.where(self.jmove_mask, lp_top[:, -1:] + lp_sub, lp_top[:, :-1]).masked_fill(~mask, -1e9)
         p_top, p_sub = lp_top.exp(), lp_sub.exp()
-        ent = -(p_top * lp_top).sum(-1) + p_top[:, -1].detach() * (-(p_sub * lp_sub).sum(-1)) * any_jm.squeeze(1)
+        ent_full = -(p_top * lp_top).sum(-1) + p_top[:, -1].detach() * (-(p_sub * lp_sub).sum(-1)) * any_jm.squeeze(1)
+        # Exclude REORDER_JOKERS & JOKER_* actions from action entropy bonus so PPO cannot farm risk-free no-op reorders.
+        m_non_ro = mask & ~self.reorder_ent_mask
+        has_non_ro = m_non_ro.any(1)
+        lp_nr = F.log_softmax(logits.float().masked_fill(~m_non_ro, -1e9), dim=-1)
+        ent_nr = -(lp_nr.exp() * lp_nr).sum(-1)
+        ent = torch.where(has_non_ro, ent_nr, ent_full)
         return lp_all, ent
 
     @staticmethod
@@ -644,37 +680,180 @@ class Policy(nn.Module):
             return torch.stack(outs, 1), lp_sum, ent_sum / n_live.clamp(min=1), torch.stack(rec, 1)
         return torch.stack(outs, 1), lp_sum, ent_sum / n_live.clamp(min=1)
 
+    @staticmethod
+    def strip_rust_mask_flag(mb_pm: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns `(used_rust, clean_pick_masks)` with `HS.RUST_MASK_BIT` cleared from col 0."""
+        used_rust = (mb_pm[:, 0].long() & HS.RUST_MASK_BIT) != 0
+        if not bool(used_rust.any().item()):
+            return used_rust, mb_pm
+        pm_clean = mb_pm.clone()
+        pm_clean[:, 0] = (pm_clean[:, 0].long() & ~HS.RUST_MASK_BIT).to(mb_pm.dtype)
+        return used_rust, pm_clean
+
+    def _eval_rust_mask_gate(
+        self,
+        x: torch.Tensor,
+        verb: torch.Tensor,
+        hi_: torch.Tensor,
+        hand_h: torch.Tensor,
+        glob_h: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Evaluates `RustMaskGate` for batch verb `verb`, returning `(mask_avail, gate_z, rmask)`."""
+        bsz = x.shape[0]
+        dev = x.device
+        rmask = torch.zeros(bsz, MAX_HAND, dtype=torch.bool, device=dev)
+        if self.rust_mask is None:
+            return torch.zeros(bsz, dtype=torch.bool, device=dev), torch.zeros(bsz, dtype=torch.float32, device=dev), rmask
+
+        v_c = verb.clamp(min=0)
+        pm_ht = self.sel_pm_ht[v_c]
+        is_play_v = (verb >= 0) & (hi_ >= 0) & (pm_ht >= 0)
+        pm_ht_c = pm_ht.clamp(min=0)
+
+        pm_all = self.part(x, "play_masks")
+        rmask = (pm_all.gather(1, pm_ht_c[:, None, None].expand(-1, 1, MAX_HAND)).squeeze(1) > 0.5) & is_play_v[:, None]
+        mask_avail = is_play_v & rmask.any(dim=1)
+        if not bool(mask_avail.any().item()):
+            return mask_avail, torch.zeros(bsz, dtype=torch.float32, device=dev), rmask
+
+        ro = glob_h[:, 0].float()
+        verb_emb = self.sel_verb(v_c).float()
+        rmask_f = rmask.float()
+        mask_card_h = (hand_h.float() * rmask_f[:, :, None]).sum(dim=1) / rmask_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+        pp_all = self.part(x, "play_preview")
+        pp_row = pp_all.gather(1, pm_ht_c[:, None, None].expand(-1, 1, pp_all.shape[2])).squeeze(1).float()
+        tc_scalars = self.part(x, "tactical_ctx")[:, 0, :8].float()
+
+        gate_z = self.rust_mask(ro, verb_emb, mask_card_h, pp_row, tc_scalars, pm_ht_c).float()
+        gate_z = torch.where(mask_avail, gate_z, torch.zeros_like(gate_z))
+        return mask_avail, gate_z, rmask
+
+    def _rmask_to_picks(
+        self,
+        rmask: torch.Tensor,
+        *,
+        hctx_t: torch.Tensor | None = None,
+        x: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Converts `(B, 24)` Rust candidate mask into `(B, 5)` ascending hand indices (forced cards stripped)."""
+        if hctx_t is not None:
+            cards_ctx = hctx_t[:, :MAX_HAND].long()
+            forced = (((cards_ctx >> 9) & 1) & ((cards_ctx >> 10) & 1)).bool()
+        elif x is not None:
+            forced = self.part(x, "hand")[..., 30] > 0.5
+        else:
+            forced = torch.zeros_like(rmask)
+        pick_bits = rmask & ~forced
+        idx = torch.arange(MAX_HAND, device=rmask.device, dtype=torch.long).expand_as(pick_bits)
+        key = torch.where(pick_bits, idx, 99)
+        vals, _ = key.topk(5, dim=1, largest=False, sorted=True)
+        return torch.where(vals < MAX_HAND, vals, -1)
+
+    @torch.no_grad()
+    def decode_action_picks(
+        self,
+        x: torch.Tensor,
+        a_t: torch.Tensor,
+        spec_t: torch.Tensor,
+        hctx_t: torch.Tensor,
+        hctx_np,
+        hand_h: torch.Tensor,
+        glob_h: torch.Tensor,
+        hand_info: tuple[torch.Tensor, ...],
+        joker_h: torch.Tensor,
+        *,
+        amp: bool = False,
+        pick_fn=None,
+        greedy: bool = False,
+        record: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Decodes `(picks, lp_pk, sel_spec, pick_masks)` using `rust_mask` gate with `pick_cards` fallback."""
+        pick_fn = pick_fn or self.pick_cards
+        dev = x.device
+        use_amp = bool(amp and dev.type == "cuda")
+        bsz = x.shape[0]
+        vi = self.sel_vmap[a_t]
+        lo_, hi_, el_ = spec_t.gather(1, vi.clamp(min=0)[:, None, None].expand(-1, 1, 3)).squeeze(1).unbind(1)
+        hi_ = torch.where(vi >= 0, hi_, torch.full_like(hi_, -1))
+        sp_t = torch.stack([vi, lo_, hi_, el_], dim=1)
+
+        mask_avail, gate_z, rmask = self._eval_rust_mask_gate(x, vi, hi_, hand_h, glob_h)
+        if greedy:
+            want_rust = gate_z >= 0.0
+        else:
+            want_rust = torch.bernoulli(torch.sigmoid(gate_z).clamp(0.0, 1.0)) > 0.5
+        use_rust = mask_avail & want_rust
+
+        need_ptr = (vi >= 0) & (hi_ >= 0) & ~use_rust
+        if bool(need_ptr.any().item()):
+            hi_ptr = torch.where(need_ptr, hi_, torch.full_like(hi_, -1))
+            tgt = torch.where(need_ptr, self.sel_ht[vi.clamp(min=0)], -1)
+            msk = HS.HandMasker(hctx_t, tgt, boss=True, ctx_host=hctx_np) if bool((tgt >= 0).any().item()) else None
+            with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+                pk_out = pick_fn(
+                    hand_h.float(),
+                    glob_h.float(),
+                    vi,
+                    lo_,
+                    hi_ptr,
+                    el_,
+                    hand_info=hand_info,
+                    masker=msk,
+                    record=record,
+                    joker_h=joker_h.float(),
+                    greedy=greedy,
+                )
+            if record:
+                pk, lp_ptr, _, pm_ = pk_out
+            else:
+                pk, lp_ptr, _ = pk_out
+                pm_ = torch.zeros((bsz, 5), dtype=torch.int32, device=dev)
+        else:
+            pk = torch.full((bsz, 5), -1, dtype=torch.long, device=dev)
+            lp_ptr = torch.zeros(bsz, dtype=torch.float32, device=dev)
+            pm_ = torch.full((bsz, 5), HS.STOP_BIT if record else 0, dtype=torch.int32, device=dev)
+
+        if bool(use_rust.any().item()):
+            rust_pk = self._rmask_to_picks(rmask, hctx_t=hctx_t, x=x)
+            pk = torch.where(use_rust[:, None], rust_pk, pk)
+            if record:
+                pm_ = pm_.clone()
+                pm_[:, 0] = torch.where(use_rust, pm_[:, 0] | HS.RUST_MASK_BIT, pm_[:, 0])
+
+        lp_gate = torch.where(
+            mask_avail,
+            torch.where(use_rust, F.logsigmoid(gate_z), F.logsigmoid(-gate_z)),
+            torch.zeros_like(gate_z),
+        )
+        lp_pk = lp_gate + torch.where(need_ptr, lp_ptr.float(), torch.zeros_like(lp_ptr))
+        return pk, lp_pk, sp_t, pm_
+
     @torch.no_grad()
     def act(self, x, mask, spec_t, hctx_t, hctx_np=None, amp: bool = False, pick_fn=None, greedy: bool = False):
         """Samples (or takes greedy argmax when `greedy=True`) an action and its card picks."""
-        pick_fn = pick_fn or self.pick_cards
         with torch.autocast("cuda", torch.bfloat16, enabled=amp and x.device.type == "cuda"):
             out = self(x, extra=True)
             logits, v = out[0], out[1]
             lp_a, _ = self.action_dist(logits, out[3], mask)
         a = lp_a.argmax(-1) if greedy else torch.multinomial(lp_a.exp(), 1, True).squeeze(1)
         lp = lp_a.gather(1, a[:, None]).squeeze(1)
-        vi = self.sel_vmap[a]
-        lo_, hi_, el_ = spec_t.gather(1, vi.clamp(min=0)[:, None, None].expand(-1, 1, 3)).squeeze(1).unbind(1)
-        hi_ = torch.where(vi >= 0, hi_, torch.full_like(hi_, -1))
-        tgt = torch.where((vi >= 0) & (hi_ >= 0), self.sel_ht[vi.clamp(min=0)], -1)
-        msk = HS.HandMasker(hctx_t, tgt, boss=True, ctx_host=hctx_np) if bool((tgt >= 0).any().item()) else None
-        with torch.autocast("cuda", torch.bfloat16, enabled=amp and x.device.type == "cuda"):
-            pk, lp_pk, _, pm_ = pick_fn(
-                out[2].float(),
-                out[3].float(),
-                vi,
-                lo_,
-                hi_,
-                el_,
-                hand_info=out[4],
-                masker=msk,
-                record=True,
-                joker_h=out[5].float(),
-                greedy=greedy,
-            )
+        pk, lp_pk, sp_t, pm_ = self.decode_action_picks(
+            x,
+            a,
+            spec_t,
+            hctx_t,
+            hctx_np,
+            out[2],
+            out[3],
+            out[4],
+            out[5],
+            amp=amp,
+            pick_fn=pick_fn,
+            greedy=greedy,
+            record=True,
+        )
         lp = lp + lp_pk
-        return a, lp, v.float(), pk, torch.stack([vi, lo_, hi_, el_], 1), pm_
+        return a, lp, v.float(), pk, sp_t, pm_
 
     def act_greedy(self, x, mask, spec_t, hctx_t, hctx_np=None, amp: bool = False, pick_fn=None):
         """Deterministic argmax inference matching RL simulation action decoding."""
@@ -720,22 +899,43 @@ class Policy(nn.Module):
         v = v.float()
         lp = lp_all.gather(1, mb_a[:, None]).squeeze(1)
         ent_sum = ent_a.sum()
+
+        used_rust, pm_clean = self.strip_rust_mask_flag(mb_pm)
+        mask_avail, gate_z, _ = self._eval_rust_mask_gate(xb, mb_sp[:, 0], mb_sp[:, 2], out[2], out[3])
+        used_rust_valid = used_rust & mask_avail
+        hi_pk = torch.where(used_rust_valid, -1, mb_sp[:, 2])
+
         with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
             _, lp_pk, ent_pk = pick_fn(
                 out[2].float(),
                 out[3].float(),
                 mb_sp[:, 0],
                 mb_sp[:, 1],
-                mb_sp[:, 2],
+                hi_pk,
                 mb_sp[:, 3],
                 picks=mb_pk,
                 hand_info=out[4],
-                pmask=mb_pm,
+                pmask=pm_clean,
                 joker_h=out[5].float(),
             )
+        lp_gate = torch.where(
+            mask_avail,
+            torch.where(used_rust_valid, F.logsigmoid(gate_z), F.logsigmoid(-gate_z)),
+            torch.zeros_like(gate_z),
+        )
+        p_use = torch.sigmoid(gate_z)
+        ent_gate = torch.where(
+            mask_avail,
+            -(p_use * F.logsigmoid(gate_z) + (1.0 - p_use) * F.logsigmoid(-gate_z)),
+            torch.zeros_like(gate_z),
+        )
+        is_reorder = mb_sp[:, 0] == self.sel_verb_reorder_jokers
+        ent_pk = torch.where(is_reorder, torch.zeros_like(ent_pk), ent_pk)
+        lp_total = lp + lp_gate + torch.where(used_rust_valid, torch.zeros_like(lp_pk), lp_pk)
+        ent_total = ent_sum + ent_gate.sum() + ent_pk.sum()
         if return_extras:
-            return lp + lp_pk, v, ent_sum + ent_pk.sum(), v_logits, aux_preds
-        return lp + lp_pk, v, ent_sum + ent_pk.sum()
+            return lp_total, v, ent_total, v_logits, aux_preds
+        return lp_total, v, ent_total
 
     @staticmethod
     def augment_discard_picks(mb_sp: torch.Tensor, mb_pk: torch.Tensor, mb_pm: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -807,24 +1007,33 @@ class Policy(nn.Module):
         else:
             pk_in, pm_in = mb_pk, mb_pm
 
+        used_rust, pm_clean = self.strip_rust_mask_flag(pm_in)
+        mask_avail, gate_z, _ = self._eval_rust_mask_gate(xb, mb_sp[:, 0], mb_sp[:, 2], out[2], out[3])
+        used_rust_valid = used_rust & mask_avail
+        hi_pk = torch.where(used_rust_valid, -1, mb_sp[:, 2])
+
         with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
             _, lp_pk, ent_pk, pick_match = pick_fn(
                 out[2].float(),
                 out[3].float(),
                 mb_sp[:, 0],
                 mb_sp[:, 1],
-                mb_sp[:, 2],
+                hi_pk,
                 mb_sp[:, 3],
                 picks=pk_in,
                 hand_info=out[4],
-                pmask=pm_in,
+                pmask=pm_clean,
                 joker_h=out[5].float(),
                 return_match=True,
                 set_invariant=True,
             )
 
-        pick_nll = -lp_pk
+        gate_nll = F.binary_cross_entropy_with_logits(gate_z, used_rust_valid.float(), reduction="none")
         active_pick = (mb_sp[:, 0] >= 0) & (mb_sp[:, 2] >= 0)
+        active_ptr = active_pick & ~used_rust_valid
+        pick_nll = torch.where(mask_avail, gate_nll, torch.zeros_like(gate_nll)) + torch.where(
+            active_ptr, -lp_pk.float(), torch.zeros_like(lp_pk, dtype=torch.float32)
+        )
         total_loss_vec = action_loss_vec + float(pick_weight) * pick_nll
 
         with torch.no_grad():
@@ -832,7 +1041,10 @@ class Policy(nn.Module):
             top1_ok = pred_a == mb_a
             k3 = min(3, lp_all.shape[1])
             top3_ok = (lp_all.topk(k3, dim=1).indices == mb_a[:, None]).any(dim=1)
-            full_ok = top1_ok & pick_match
+            gate_ok = torch.where(mask_avail, (gate_z >= 0.0) == used_rust_valid, torch.ones_like(active_pick))
+            ptr_ok = torch.where(active_ptr, pick_match, torch.ones_like(active_pick))
+            joint_match = gate_ok & ptr_ok
+            full_ok = top1_ok & joint_match
             confidence = lp_all.gather(1, pred_a[:, None]).squeeze(1).exp()
             target_prob = (-action_nll).exp()
 
@@ -842,7 +1054,7 @@ class Policy(nn.Module):
             "pick_ce": pick_nll.mean().detach(),
             "top1_ok": top1_ok,
             "top3_ok": top3_ok,
-            "pick_ok": pick_match,
+            "pick_ok": joint_match,
             "active_pick": active_pick,
             "full_ok": full_ok,
             "entropy": ent_a.mean().detach(),

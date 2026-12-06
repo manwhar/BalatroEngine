@@ -11,6 +11,7 @@ mod macro_ctx;
 mod obs;
 mod order_mask;
 mod script;
+mod shop_preview;
 mod tactical_preview;
 
 use std::fmt::Write as _;
@@ -20,9 +21,11 @@ pub use self::deckfix::{DeckMetrics, deck_metrics};
 use self::hand_eval::{CoreCtx, HS_ANY, MAX_HAND, N_HANDS, core_ctx, core_rule, sel_ctx, sel_eval};
 pub use self::hand_eval::{HS_CTX, straight_lut};
 pub use self::ids::{jokers_by_key, vouchers_by_key};
+#[cfg(test)]
+use self::obs::write_obs;
 use self::obs::{
-	MAX_BOOST, MAX_CONS, MAX_JOKERS, MAX_PACK, MAX_SHOP, MAX_VOUCH, write_hand_ctx, write_obs,
-	write_obs_selection,
+	MAX_BOOST, MAX_CONS, MAX_JOKERS, MAX_PACK, MAX_SHOP, MAX_VOUCH, write_hand_ctx,
+	write_obs_selection, write_obs_with_cache,
 };
 pub use self::obs::{OBS_GROUPS, OBS_SIZE, SEL_F};
 use self::order_mask::order_may_matter;
@@ -32,6 +35,7 @@ use crate::actions::Action;
 use crate::card::{AnyCard, Card, CardLike, CardMask, Kind, PlayingCard};
 use crate::data::{Back, Edition, Seal, Spectral, Tarot};
 use crate::game::{Area, BlindSlot, Game, Phase, State};
+use crate::obs::BuildPreview;
 use crate::{SEED_CHARS, Stake, consumables, num};
 
 /// The number of actions: the length of the mask that
@@ -403,6 +407,7 @@ pub struct BalEnv {
 	episode_start: i32,
 	script: String,
 	core_cache: CoreCtx,
+	preview_cache: Vec<BuildPreview>,
 }
 
 /// A selection: its verb, and its cards in pick order after the forced ones.
@@ -494,6 +499,7 @@ impl BalEnv {
 			episode_start: -1,
 			script: String::new(),
 			core_cache: CoreCtx::default(),
+			preview_cache: Vec::new(),
 		};
 		env.refresh_core();
 		env
@@ -539,6 +545,7 @@ impl BalEnv {
 		self.blue_seals = self.count_blue_seals();
 		self.skips_pending = 0;
 		self.script.clear();
+		self.preview_cache.clear();
 		if let Some(ref sp) = self.start {
 			if self.cfg.record {
 				self.script.clone_from(&sp.script);
@@ -587,6 +594,7 @@ impl BalEnv {
 		self.earned = 0.0;
 		self.softlocks = 0;
 		self.script.clear();
+		self.preview_cache.clear();
 		if auto_advance {
 			let mut unused = BalStepInfo::default();
 			self.auto_advance(&mut unused);
@@ -1044,11 +1052,12 @@ impl BalEnv {
 		&mut self, obs_out: &mut [f32], sel_out: &mut [f32], mask_out: &mut [u8],
 		specs_out: &mut [i32], hctx_out: &mut [i32],
 	) {
-		write_obs(
+		write_obs_with_cache(
 			&mut self.g,
 			self.cfg.hide_face_down,
 			self.cfg.reward_best_score.then_some(self.best_score),
 			self.jokers_reordered,
+			&mut self.preview_cache,
 			obs_out,
 		);
 		write_obs_selection(&self.g, sel_out);
@@ -1304,7 +1313,7 @@ impl BalEnv {
 		ids.iter().map(|&id| self.hand_position(id)).collect()
 	}
 
-	fn reorder_jokers(&mut self, order: &[usize]) {
+	fn reorder_jokers(&mut self, order: &[usize]) -> bool {
 		let nj = self.g.areas.jokers.len();
 		let mut target = Vec::with_capacity(nj);
 		let mut used = vec![false; nj];
@@ -1317,6 +1326,7 @@ impl BalEnv {
 				target.push(self.g.areas.jokers[i].core.id);
 			}
 		}
+		let mut moved = false;
 		for (k, &tid) in target.iter().enumerate() {
 			if self.g.areas.jokers[k].core.id == tid {
 				continue;
@@ -1329,7 +1339,9 @@ impl BalEnv {
 				from: num::byte(k + 1 + offset),
 				to: num::byte(k),
 			});
+			moved = true;
 		}
+		moved
 	}
 
 	fn apply_death_reorder(&mut self, order: &[usize]) -> CardMask {
@@ -1382,9 +1394,10 @@ impl BalEnv {
 			None => info.illegal = 1,
 			Some((ACT_REORDER_JOKERS, Some((_, order)))) => {
 				self.jokers_reordered = true;
-				info.reorder_unneeded = u8::from(!order_may_matter(&self.g));
+				let may_matter = order_may_matter(&self.g);
+				let moved = self.reorder_jokers(order);
+				info.reorder_unneeded = u8::from(!may_matter || !moved);
 				info.reward -= self.cfg.toggle_cost;
-				self.reorder_jokers(order);
 				self.auto_advance(&mut info);
 			}
 			Some((a, sel_order)) => self.step_valid_action(a, sel_order, &mut info),

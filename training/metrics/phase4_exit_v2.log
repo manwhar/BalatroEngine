@@ -1,0 +1,29 @@
+[ExIt:phase4_exit_v2] cycles=24 games/cycle=512 conc=256 shop_search=True (H=2blinds) round_search=True m=10 min_w=4 c_scale=2.0 mix=0.005 risk_gate=True distill=200steps ppo=12upd
+[ExIt:phase4_exit_v2] Cycle 0 baseline: eval=50.00% ante=6.70 (score=50.67)
+[ExIt:phase4_exit_v2] selfplay games=64/512 search_win=0.0% ov=17.2% rate=1.9 games/min (2001.3s)
+[ExIt:phase4_exit_v2] selfplay games=128/512 search_win=3.9% ov=18.0% rate=1.6 games/min (4747.7s)
+[ExIt:phase4_exit_v2] selfplay games=192/512 search_win=22.4% ov=17.4% rate=1.8 games/min (6493.9s)
+[ExIt:phase4_exit_v2] selfplay games=256/512 search_win=37.5% ov=17.1% rate=2.1 games/min (7173.8s)
+[ExIt:phase4_exit_v2] selfplay games=320/512 search_win=46.2% ov=16.9% rate=2.4 games/min (7994.8s)
+[ExIt:phase4_exit_v2] selfplay games=384/512 search_win=48.7% ov=16.9% rate=2.5 games/min (9282.9s)
+[ExIt:phase4_exit_v2] selfplay games=448/512 search_win=51.1% ov=16.9% rate=2.5 games/min (10693.3s)
+[ExIt:phase4_exit_v2] WARNING: post-distill eval=41.33% dropped >3% below best=50.00%; rolling back to best.pt & skipping PPO
+[ExIt:phase4_exit_v2] cyc 001/24 | search_win=56.1% ov=16.6% replay=157,396 | kl=0.5999 anch=0.3339 agree=69.5% eval=50.00% [sp=14833s ds=51s ppo=0s ev=21s tot=14905.0s]
+[ExIt:phase4_exit_v2] Resumed cycle=1, replay=157,396 transitions
+[ExIt:phase4_exit_v2] cycles=8 games/cycle=512 conc=256 shop_search=True (H=2blinds) round_search=True m=10 min_w=4 c_scale=2.0 mix=0.005 risk_gate=True distill=50steps ppo=12upd
+[ExIt:phase4_exit_v2] selfplay games=64/512 search_win=0.0% ov=17.2% rate=2.4 games/min (1591.5s)
+[ExIt:phase4_exit_v2] selfplay games=128/512 search_win=0.8% ov=18.6% rate=1.9 games/min (4005.6s)
+[ExIt:phase4_exit_v2] selfplay games=192/512 search_win=17.7% ov=17.8% rate=2.0 games/min (5900.5s)
+[ExIt:phase4_exit_v2] selfplay games=256/512 search_win=30.9% ov=17.5% rate=2.3 games/min (6711.6s)
+[ExIt:phase4_exit_v2] selfplay games=320/512 search_win=40.9% ov=17.2% rate=2.5 games/min (7552.8s)
+[ExIt:phase4_exit_v2] selfplay games=384/512 search_win=45.6% ov=17.1% rate=2.5 games/min (9164.2s)
+[ExIt:phase4_exit_v2] selfplay games=448/512 search_win=49.1% ov=16.9% rate=2.4 games/min (10982.1s)
+[ExIt:phase4_exit_v2] cyc 002/8 | search_win=54.9% ov=16.6% replay=315,820 | kl=0.8305 anch=0.0032 agree=73.4% eval=49.67% [sp=12094s ds=13s ppo=42s ev=54s tot=12203.6s]
+[ExIt:phase4_exit_v2] selfplay games=64/512 search_win=0.0% ov=17.7% rate=1.6 games/min (2401.9s)
+[ExIt:phase4_exit_v2] selfplay games=128/512 search_win=9.4% ov=17.7% rate=1.5 games/min (4990.5s)
+[ExIt:phase4_exit_v2] selfplay games=192/512 search_win=30.7% ov=17.3% rate=1.9 games/min (6121.7s)
+[ExIt:phase4_exit_v2] selfplay games=256/512 search_win=42.2% ov=17.1% rate=2.2 games/min (6988.0s)
+[ExIt:phase4_exit_v2] selfplay games=320/512 search_win=48.8% ov=17.0% rate=2.4 games/min (8135.6s)
+[ExIt:phase4_exit_v2] selfplay games=384/512 search_win=51.6% ov=17.1% rate=2.3 games/min (9919.5s)
+[ExIt:phase4_exit_v2] selfplay games=448/512 search_win=54.7% ov=16.8% rate=2.3 games/min (11513.3s)
+[ExIt:phase4_exit_v2] cyc 003/8 | search_win=60.2% ov=16.5% replay=478,424 | kl=0.7983 anch=0.0017 agree=71.9% eval=47.33% [sp=13326s ds=14s ppo=44s ev=58s tot=13441.6s]

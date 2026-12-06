@@ -18,8 +18,20 @@ from .layers import ZeroLinear, symlog
 
 N_HAND_TYPES: int = 12
 PLAY_PREVIEW_FEATURES: int = 8
+PLAY_MASKS_FEATURES: int = 24
 TACTICAL_SCALAR_FEATURES: int = 8
 TACTICAL_CTX_FEATURES: int = TACTICAL_SCALAR_FEATURES + 24
+
+SHOP_CAP_CTX_FEATURES: int = 16
+ITEM_PREVIEW_FEATURES: int = 4
+SHOP_PREVIEW_SLOTS: int = 8
+VOUCHER_PREVIEW_SLOTS: int = 4
+PACK_PREVIEW_SLOTS: int = 8
+JOKER_PREVIEW_SLOTS: int = 20
+CONS_PREVIEW_SLOTS: int = 10
+TOTAL_ITEM_PREVIEW_SLOTS: int = (
+    SHOP_PREVIEW_SLOTS + VOUCHER_PREVIEW_SLOTS + PACK_PREVIEW_SLOTS + JOKER_PREVIEW_SLOTS + CONS_PREVIEW_SLOTS
+)
 
 # Exact HandType::ALL ordering (0..10 declared hands, 11 = unconstrained PLAY / High Card)
 PLAY_HAND_ACTION_NAMES: tuple[str, ...] = (
@@ -90,4 +102,168 @@ class TacticalEncoder(nn.Module):
         out = logits.clone()
         out[:, self.play_action_ids] = out[:, self.play_action_ids] + p_bias
         out[:, self.reorder_action_id] = out[:, self.reorder_action_id] + r_bias
+        return out
+
+
+class RustMaskGate(nn.Module):
+    """Differentiable binary gate deciding whether to execute Rust's candidate card mask directly."""
+
+    def __init__(self, d: int) -> None:
+        super().__init__()
+        self.d = int(d)
+        in_dim = 3 * self.d + PLAY_PREVIEW_FEATURES + TACTICAL_SCALAR_FEATURES
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, self.d),
+            nn.GELU(),
+            ZeroLinear(self.d, 1),
+        )
+
+    def forward(
+        self,
+        ro: torch.Tensor,
+        verb_emb: torch.Tensor,
+        mask_card_h: torch.Tensor,
+        pp_row: torch.Tensor,
+        tc_scalars: torch.Tensor,
+        pm_ht: torch.Tensor,
+    ) -> torch.Tensor:
+        """Returns gate logits `(B,)` (`> 0` selects direct Rust-mask play execution)."""
+        feats = torch.cat(
+            [ro, verb_emb, mask_card_h, symlog(pp_row), symlog(tc_scalars)],
+            dim=-1,
+        )
+        learned = self.net(feats).squeeze(-1)
+        is_lethal = pp_row[:, 3] > 0.5
+        is_five_card = (pm_ht <= 7) & (pm_ht != 4)
+        prior = torch.where(is_lethal, 1.5, torch.where(is_five_card, 0.05, -0.05)).to(learned.dtype)
+        return learned + prior
+
+
+class ShopPreviewEncoder(nn.Module):
+    """Encodes Rust Stage A shop/pack/blind capacity & item-delta previews with zero-init projections."""
+
+    def __init__(self, d: int, actions: list[str]) -> None:
+        super().__init__()
+        self.d = int(d)
+        glob_in = SHOP_CAP_CTX_FEATURES + TOTAL_ITEM_PREVIEW_SLOTS * ITEM_PREVIEW_FEATURES
+        self.glob_proj = ZeroLinear(glob_in, 2 * self.d)
+
+        self.joker_card_proj = ZeroLinear(ITEM_PREVIEW_FEATURES, self.d)
+        self.cons_card_proj = ZeroLinear(ITEM_PREVIEW_FEATURES, self.d)
+        self.shop_card_proj = ZeroLinear(ITEM_PREVIEW_FEATURES, self.d)
+        self.voucher_card_proj = ZeroLinear(ITEM_PREVIEW_FEATURES, self.d)
+        self.pack_card_proj = ZeroLinear(ITEM_PREVIEW_FEATURES, self.d)
+
+        pair_in = ITEM_PREVIEW_FEATURES + SHOP_CAP_CTX_FEATURES
+        self.buy_bias = ZeroLinear(pair_in, 1)
+        self.buy_use_bias = ZeroLinear(pair_in, 1)
+        self.redeem_bias = ZeroLinear(pair_in, 1)
+        self.pack_bias = ZeroLinear(pair_in, 1)
+        self.sell_joker_bias = ZeroLinear(pair_in, 1)
+        self.use_cons_bias = ZeroLinear(pair_in, 1)
+        self.sell_cons_bias = ZeroLinear(pair_in, 1)
+        self.macro_shop_bias = ZeroLinear(SHOP_CAP_CTX_FEATURES, 4)
+        self.shop_reorder_bias = ZeroLinear(SHOP_CAP_CTX_FEATURES, 1)
+
+        self.register_buffer("buy_ids", torch.tensor([actions.index(f"BUY_{i}") for i in range(SHOP_PREVIEW_SLOTS)], dtype=torch.long), persistent=False)
+        self.register_buffer("buy_use_ids", torch.tensor([actions.index(f"BUY_USE_{i}") for i in range(SHOP_PREVIEW_SLOTS)], dtype=torch.long), persistent=False)
+        self.register_buffer("redeem_ids", torch.tensor([actions.index(f"REDEEM_{i}") for i in range(VOUCHER_PREVIEW_SLOTS)], dtype=torch.long), persistent=False)
+        self.register_buffer("pick_ids", torch.tensor([actions.index(f"PICK_{i}") for i in range(PACK_PREVIEW_SLOTS)], dtype=torch.long), persistent=False)
+        self.register_buffer("sell_joker_ids", torch.tensor([actions.index(f"SELL_JOKER_{i}") for i in range(JOKER_PREVIEW_SLOTS)], dtype=torch.long), persistent=False)
+        self.register_buffer("use_cons_ids", torch.tensor([actions.index(f"USE_CONS_{i}") for i in range(CONS_PREVIEW_SLOTS)], dtype=torch.long), persistent=False)
+        self.register_buffer("sell_cons_ids", torch.tensor([actions.index(f"SELL_CONS_{i}") for i in range(CONS_PREVIEW_SLOTS)], dtype=torch.long), persistent=False)
+        self.register_buffer(
+            "macro_shop_ids",
+            torch.tensor([actions.index(n) for n in ("SELECT_BLIND", "SKIP_BLIND", "END_SHOP", "REROLL")], dtype=torch.long),
+            persistent=False,
+        )
+        self.reorder_action_id = actions.index("REORDER_JOKERS")
+
+    def global_features(
+        self,
+        shop_cap_ctx: torch.Tensor,
+        shop_pv: torch.Tensor,
+        vouch_pv: torch.Tensor,
+        pack_pv: torch.Tensor,
+        joker_pv: torch.Tensor,
+        cons_pv: torch.Tensor,
+    ) -> torch.Tensor:
+        """Projects shop capacity and flattened item previews into `glob` hidden space `(B, 2*d)`."""
+        bsz = shop_cap_ctx.shape[0]
+        has_pv = (shop_cap_ctx[:, 0:1] > 0.5).to(shop_cap_ctx.dtype)
+        feats = torch.cat(
+            [
+                symlog(shop_cap_ctx),
+                symlog(shop_pv.reshape(bsz, SHOP_PREVIEW_SLOTS * ITEM_PREVIEW_FEATURES)),
+                symlog(vouch_pv.reshape(bsz, VOUCHER_PREVIEW_SLOTS * ITEM_PREVIEW_FEATURES)),
+                symlog(pack_pv.reshape(bsz, PACK_PREVIEW_SLOTS * ITEM_PREVIEW_FEATURES)),
+                symlog(joker_pv.reshape(bsz, JOKER_PREVIEW_SLOTS * ITEM_PREVIEW_FEATURES)),
+                symlog(cons_pv.reshape(bsz, CONS_PREVIEW_SLOTS * ITEM_PREVIEW_FEATURES)),
+            ],
+            dim=1,
+        )
+        return self.glob_proj(feats) * has_pv
+
+    @staticmethod
+    def _masked_slot_proj(proj: nn.Module, pv: torch.Tensor) -> torch.Tensor:
+        mark = (pv[..., 3:4] > 0.5).to(pv.dtype)
+        return proj(symlog(pv)) * mark
+
+    def card_token_biases(
+        self,
+        shop_pv: torch.Tensor,
+        vouch_pv: torch.Tensor,
+        pack_pv: torch.Tensor,
+        joker_pv: torch.Tensor,
+        cons_pv: torch.Tensor,
+    ) -> torch.Tensor:
+        """Returns `(B, 78, d)` residual biases aligned with `CARD_GROUPS`."""
+        bsz, dev, dt = shop_pv.shape[0], shop_pv.device, shop_pv.dtype
+        z_hand = torch.zeros((bsz, 24, self.d), device=dev, dtype=dt)
+        z_boost = torch.zeros((bsz, 4, self.d), device=dev, dtype=dt)
+        return torch.cat(
+            [
+                z_hand,
+                self._masked_slot_proj(self.joker_card_proj, joker_pv),
+                self._masked_slot_proj(self.cons_card_proj, cons_pv),
+                self._masked_slot_proj(self.shop_card_proj, shop_pv),
+                self._masked_slot_proj(self.voucher_card_proj, vouch_pv),
+                z_boost,
+                self._masked_slot_proj(self.pack_card_proj, pack_pv),
+            ],
+            dim=1,
+        )
+
+    @staticmethod
+    def _slot_bias(head: nn.Module, pv: torch.Tensor, sc_sym: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        sc_exp = sc_sym[:, None, :].expand(-1, pv.shape[1], -1)
+        inp = torch.cat([symlog(pv), sc_exp], dim=-1)
+        mark = (pv[..., 3] > 0.5).to(dtype)
+        return head(inp).squeeze(-1).to(dtype) * mark
+
+    def apply_action_bias(
+        self,
+        logits: torch.Tensor,
+        shop_cap_ctx: torch.Tensor,
+        shop_pv: torch.Tensor,
+        vouch_pv: torch.Tensor,
+        pack_pv: torch.Tensor,
+        joker_pv: torch.Tensor,
+        cons_pv: torch.Tensor,
+    ) -> torch.Tensor:
+        """Adds learned capacity/item-delta biases onto shop, blind-select, pack, and sell/use logits."""
+        has_pv = (shop_cap_ctx[:, 0:1] > 0.5).to(logits.dtype)
+        sc_sym = symlog(shop_cap_ctx)
+        dt = logits.dtype
+
+        out = logits.clone()
+        out[:, self.buy_ids] = out[:, self.buy_ids] + self._slot_bias(self.buy_bias, shop_pv, sc_sym, dt)
+        out[:, self.buy_use_ids] = out[:, self.buy_use_ids] + self._slot_bias(self.buy_use_bias, shop_pv, sc_sym, dt)
+        out[:, self.redeem_ids] = out[:, self.redeem_ids] + self._slot_bias(self.redeem_bias, vouch_pv, sc_sym, dt)
+        out[:, self.pick_ids] = out[:, self.pick_ids] + self._slot_bias(self.pack_bias, pack_pv, sc_sym, dt)
+        out[:, self.sell_joker_ids] = out[:, self.sell_joker_ids] + self._slot_bias(self.sell_joker_bias, joker_pv, sc_sym, dt)
+        out[:, self.use_cons_ids] = out[:, self.use_cons_ids] + self._slot_bias(self.use_cons_bias, cons_pv, sc_sym, dt)
+        out[:, self.sell_cons_ids] = out[:, self.sell_cons_ids] + self._slot_bias(self.sell_cons_bias, cons_pv, sc_sym, dt)
+        out[:, self.macro_shop_ids] = out[:, self.macro_shop_ids] + self.macro_shop_bias(sc_sym).to(dt) * has_pv
+        out[:, self.reorder_action_id] = out[:, self.reorder_action_id] + self.shop_reorder_bias(sc_sym).squeeze(-1).to(dt) * has_pv[:, 0]
         return out

@@ -1,6 +1,7 @@
-//! `RLBalatro`'s observation (`OBS_SIZE = 8640` floats, `SEL_F = 44` floats,
+//! `RLBalatro`'s observation (`OBS_SIZE = 9144` floats, `SEL_F = 44` floats,
 //! `HS_CTX = 32` ints), extended with `deck_stats` (`2 × 103`), `macro_ctx` (`1 × 24`),
-//! `play_preview` (`12 × 8`), and `tactical_ctx` (`1 × 32`).
+//! `play_preview` (`12 × 8`), `tactical_ctx` (`1 × 32`), `play_masks` (`12 × 24`),
+//! `shop_cap_ctx` (`1 × 16`), and per-zone item previews (`shop`/`voucher`/`pack`/`joker`/`cons`).
 
 use std::cmp::Ordering;
 
@@ -10,14 +11,15 @@ use super::ids::{
 	joker_live, tag_id, voucher_alpha,
 };
 use super::macro_ctx::{MACRO_CTX_F, write_macro_ctx};
+use super::shop_preview::{ITEM_PREVIEW_F, SHOP_CAP_CTX_F, write_shop_previews};
 use super::tactical_preview::{
-	N_HAND_TYPES, PLAY_PREVIEW_F, TACTICAL_CTX_F, write_tactical_preview,
+	N_HAND_TYPES, PLAY_MASKS_F, PLAY_PREVIEW_F, TACTICAL_CTX_F, write_tactical_preview,
 };
 use crate::card::{AnyCard, Card, Kind, PlayingCard, SuitTest};
 use crate::data::{ALL_VOUCHERS, BlindKind, Center, Edition, Enhancement, HandType, Joker, Suit};
 use crate::game::{BlindSlot, Game, State};
 use crate::num;
-use crate::obs::unseen_pool;
+use crate::obs::{BuildPreview, unseen_pool};
 use crate::round::blind_amount;
 
 pub(super) const MAX_JOKERS: usize = 20;
@@ -65,7 +67,7 @@ pub const SEL_F: usize = 8 + 12 + MAX_HAND;
 /// (cards selected) are 0 because no card is ever selected, see [`SEL_F`];
 /// scalar 32 (play blocked) is only set between the events of a draw, and
 /// scalar 46 (inflation) only in challenge runs, which are not simulated.
-pub const OBS_GROUPS: [(&str, usize, usize); 22] = [
+pub const OBS_GROUPS: [(&str, usize, usize); 29] = [
 	("scalars", 1, SCALAR_F),
 	("hand_levels", 12, HAND_LEVEL_F),
 	("hand", MAX_HAND, CARD_F),
@@ -88,6 +90,13 @@ pub const OBS_GROUPS: [(&str, usize, usize); 22] = [
 	("macro_ctx", 1, MACRO_CTX_F),
 	("play_preview", N_HAND_TYPES, PLAY_PREVIEW_F),
 	("tactical_ctx", 1, TACTICAL_CTX_F),
+	("play_masks", N_HAND_TYPES, PLAY_MASKS_F),
+	("shop_cap_ctx", 1, SHOP_CAP_CTX_F),
+	("shop_preview", MAX_SHOP, ITEM_PREVIEW_F),
+	("voucher_preview", MAX_VOUCH, ITEM_PREVIEW_F),
+	("pack_preview", MAX_PACK, ITEM_PREVIEW_F),
+	("joker_preview", MAX_JOKERS, ITEM_PREVIEW_F),
+	("cons_preview", MAX_CONS, ITEM_PREVIEW_F),
 ];
 
 /// The length of the observation: the sum of [`OBS_GROUPS`].
@@ -100,7 +109,7 @@ pub const OBS_SIZE: usize = {
 	}
 	total
 };
-const _: () = assert!(OBS_SIZE == 8640);
+const _: () = assert!(OBS_SIZE == 9144);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlayingZone {
@@ -422,9 +431,18 @@ fn write_round_ctx(g: &Game, p: &mut [f32]) {
 /// jokers shows only that it is there.
 /// `best_score` is the episode's best hand score, written as the last float
 /// with `reward_best_score` and left at 0 without.
+#[cfg(test)]
 pub(super) fn write_obs(
 	g: &mut Game, hide_face_down: bool, best_score: Option<f64>, jokers_reordered: bool,
 	out: &mut [f32],
+) {
+	let mut tmp = Vec::new();
+	write_obs_with_cache(g, hide_face_down, best_score, jokers_reordered, &mut tmp, out);
+}
+
+pub(super) fn write_obs_with_cache(
+	g: &mut Game, hide_face_down: bool, best_score: Option<f64>, jokers_reordered: bool,
+	preview_cache: &mut Vec<BuildPreview>, out: &mut [f32],
 ) {
 	g.update_derived();
 	out[..OBS_SIZE].fill(0.0);
@@ -451,10 +469,16 @@ pub(super) fn write_obs(
 	off += write_active_areas(g, &ox, &ox_open, &mut counts, &mut out[off..]);
 	counts[7] = write_deck(g, &ox, &ox_open, &mut out[off..off + MAX_DECK * CARD_F]);
 	off += MAX_DECK * CARD_F;
-	let tactical_off = OBS_SIZE - TACTICAL_CTX_F;
-	let preview_off = tactical_off - N_HAND_TYPES * PLAY_PREVIEW_F;
-	let macro_off = preview_off - MACRO_CTX_F;
-	let stats_off = macro_off - 2 * DECK_STATS_F;
+
+	let tail_len =
+		MAX_TAGS * TAG_F + 10 + 3 + N_JOKER_KEYS + HAND_TARGET_F + BOUNTY_F + TARGET_F + ROUND_CTX_F;
+	let stats_off = off + tail_len;
+	let macro_off = stats_off + 2 * DECK_STATS_F;
+	let preview_off = macro_off + MACRO_CTX_F;
+	let tactical_off = preview_off + N_HAND_TYPES * PLAY_PREVIEW_F;
+	let masks_off = tactical_off + TACTICAL_CTX_F;
+	let shop_pv_off = masks_off + N_HAND_TYPES * PLAY_MASKS_F;
+
 	write_tail(g, &mut counts, &mut out[off..stats_off]);
 	if let Some(best) = best_score {
 		out[stats_off - 1] = num::feat(best.max(0.0).ln_1p());
@@ -467,8 +491,10 @@ pub(super) fn write_obs(
 		ox.smeared,
 		&mut out[macro_off..preview_off],
 	);
-	let (play_out, ctx_out) = out[preview_off..OBS_SIZE].split_at_mut(tactical_off - preview_off);
-	write_tactical_preview(g, ox.hide, play_out, ctx_out);
+	let (play_out, rest) = out[preview_off..shop_pv_off].split_at_mut(tactical_off - preview_off);
+	let (ctx_out, masks_out) = rest.split_at_mut(masks_off - tactical_off);
+	write_tactical_preview(g, ox.hide, play_out, ctx_out, masks_out);
+	write_shop_previews(g, ox.hide, preview_cache, &mut out[shop_pv_off..OBS_SIZE]);
 }
 
 /// Writes the two `deck_stats` rows (`full` owned deck, then `remaining` unseen/draw pile).

@@ -49,6 +49,8 @@ class RolloutCollector:
         reward_blind: float = 1.0,
         reward_win: float = 1.0,
         reward_lose: float = 0.0,
+        toggle_cost: float = 0.0,
+        unneeded_reorder_penalty: float = 0.0,
     ) -> None:
         self.env = env
         self.net = net
@@ -61,6 +63,8 @@ class RolloutCollector:
         self.reward_blind = float(reward_blind)
         self.reward_win = float(reward_win)
         self.reward_lose = float(reward_lose)
+        self.toggle_cost = float(toggle_cost)
+        self.unneeded_reorder_penalty = float(unneeded_reorder_penalty)
 
         self.obs_pin: torch.Tensor | None = None
         self.sel_pin: torch.Tensor | None = None
@@ -205,6 +209,13 @@ class RolloutCollector:
                     r * np.float32(self.reward_blind)
                     + now_won.astype(np.float32) * np.float32(self.reward_win)
                     + now_lost.astype(np.float32) * np.float32(self.reward_lose)
+                ).astype(np.float32)
+            if self.toggle_cost > 0.0:
+                is_ro = (a_np == _REORDER_JOKERS_ID).astype(np.float32)
+                r = (r - np.float32(self.toggle_cost) * is_ro).astype(np.float32)
+            if self.unneeded_reorder_penalty > 0.0 and "reorder_unneeded" in info:
+                r = (
+                    r - np.float32(self.unneeded_reorder_penalty) * info["reorder_unneeded"].astype(np.float32)
                 ).astype(np.float32)
 
             delta_b = np.maximum(0, info["round"] - self.prev_round)

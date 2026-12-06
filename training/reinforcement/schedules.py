@@ -23,12 +23,13 @@ def compute_lr(cfg, update: int, steps: int, kl_ctl: dict) -> float:
 
 
 def update_ent_controller(cfg, update: int, ent: float, ent_ctl: dict) -> float:
-    """Adjusts entropy coefficient in log-space when `ent_target > 0`."""
-    if cfg.ent_target <= 0 or np.isnan(ent):
+    """Adjusts entropy coefficient in log-space toward `ent_target_at(update)` when > 0."""
+    target = cfg.ent_target_at(update) if hasattr(cfg, "ent_target_at") else float(cfg.ent_target)
+    if target <= 0.0 or np.isnan(ent):
         return float(ent_ctl["coef"])
     ent_ctl["ema"] = ent if ent_ctl["ema"] is None else (1.0 - cfg.ent_ema) * ent_ctl["ema"] + cfg.ent_ema * ent
     if update >= cfg.ent_start:
-        step = cfg.ent_gain * (cfg.ent_target - ent_ctl["ema"]) / cfg.ent_target
+        step = cfg.ent_gain * (target - ent_ctl["ema"]) / target
         ent_ctl["coef"] = float(np.clip(ent_ctl["coef"] * math.exp(step), cfg.ent_coef_min, cfg.ent_coef_max))
     return float(ent_ctl["coef"])
 

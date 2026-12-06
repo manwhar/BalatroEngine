@@ -111,7 +111,7 @@ def test_zero_disruption_checkpoint_migration() -> None:
     step-0 policy action logits bit-for-bit (< 1e-5)."""
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     groups_new, obs_size_new = obs_layout()
-    groups_old = [g for g in groups_new if g[0] not in ("deck_stats", "macro_ctx", "play_preview", "tactical_ctx")]
+    groups_old = [g for g in groups_new if g[1] < 8282]
     obs_size_old = sum(r * c for _, _, r, c in groups_old)
     assert obs_size_old == 8282 and obs_size_new >= 8512
 
