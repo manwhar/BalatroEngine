@@ -16,6 +16,8 @@ balatro_source
 JokerDisplay-2.0.8
 batch_runs
 
+tools/diag_*.json
+
 cookies.txt
 training/reinforcement/antezero_sim_rs/target/
 training/metrics/*/
