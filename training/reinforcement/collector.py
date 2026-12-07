@@ -9,7 +9,8 @@ from typing import Any
 import numpy as np
 import torch
 
-from ..sim.env import ACTION_INDEX, ACTIONS, BalatroVecEnv
+from ..models.tactical import PLAY_HAND_ACTION_NAMES
+from ..sim.env import ACTION_INDEX, ACTIONS, BalatroVecEnv, IDS
 from .curriculum import TaskCurriculum
 from .rollout import RolloutBuffer
 
@@ -18,6 +19,31 @@ _DISCARD_ID = ACTION_INDEX["DISCARD"]
 _REROLL_ID = ACTION_INDEX["REROLL"]
 _END_SHOP_ID = ACTION_INDEX["END_SHOP"]
 _SKIP_PACK_ID = ACTION_INDEX["SKIP_PACK"]
+_PLAY_ID = ACTION_INDEX["PLAY"]
+_SELECT_BLIND_ID = ACTION_INDEX["SELECT_BLIND"]
+_SKIP_BLIND_ID = ACTION_INDEX["SKIP_BLIND"]
+_PLAY_HAND_IDS: tuple[int, ...] = tuple(ACTION_INDEX[n] for n in PLAY_HAND_ACTION_NAMES)
+_DNA_CID: int = int(IDS["center"]["j_dna"]) + 1
+_SIXTH_CID: int = int(IDS["center"]["j_sixth_sense"]) + 1
+_STONE_CID: int = int(IDS["center"]["m_stone"]) + 1
+_STRONG_SKIP_TAG_IDS: frozenset[int] = frozenset(
+    int(IDS["tag"][k]) + 1
+    for k in (
+        "tag_investment",
+        "tag_voucher",
+        "tag_negative",
+        "tag_coupon",
+        "tag_d_six",
+        "tag_orbital",
+        "tag_rare",
+        "tag_polychrome",
+        "tag_holo",
+        "tag_foil",
+        "tag_double",
+        "tag_economy",
+    )
+    if k in IDS.get("tag", {})
+)
 
 # Action category LUT: 0=other, 1=play, 2=discard, 3=jmove, 4=shop
 _ACTION_CAT = np.zeros(len(ACTIONS), dtype=np.int32)
@@ -51,6 +77,8 @@ class RolloutCollector:
         reward_lose: float = 0.0,
         toggle_cost: float = 0.0,
         unneeded_reorder_penalty: float = 0.0,
+        lethal_generic_play_penalty: float = 0.0,
+        skip_explore_prob: float = 0.0,
     ) -> None:
         self.env = env
         self.net = net
@@ -65,6 +93,9 @@ class RolloutCollector:
         self.reward_lose = float(reward_lose)
         self.toggle_cost = float(toggle_cost)
         self.unneeded_reorder_penalty = float(unneeded_reorder_penalty)
+        self.lethal_generic_play_penalty = float(lethal_generic_play_penalty)
+        self.skip_explore_prob = float(skip_explore_prob)
+        self._gmap: dict[str, tuple[int, int, int]] = dict(getattr(net.model, "g", {}))
 
         self.obs_pin: torch.Tensor | None = None
         self.sel_pin: torch.Tensor | None = None
@@ -163,6 +194,9 @@ class RolloutCollector:
         dead_ends = 0
         softlocks = 0
         reorder_unneeded = 0
+        lethal_generic_misses = 0
+        skip_blinds = 0
+        skip_opps = 0
         blinds_step = 0
         games = 0
         act_play = act_disc = act_shop = act_jmove = 0
@@ -171,12 +205,50 @@ class RolloutCollector:
         self.completed_blinds.clear()
         self.completed_returns.clear()
         finite_ok = torch.tensor(True, device=self.dev)
+        gmap = self._gmap
+        tc_off = gmap["tactical_ctx"][0] if "tactical_ctx" in gmap else -1
+        pp_info = gmap.get("play_preview")
+        sc_off = gmap["scalars"][0] if "scalars" in gmap else -1
+        bt_off = gmap["blind_tags"][0] if "blind_tags" in gmap else -1
+        jk_info = gmap.get("jokers")
+        hd_info = gmap.get("hand")
 
         for t in range(T):
             finite_ok = finite_ok & torch.isfinite(x).all()
             a, lp, v, pk, sp, pm = model.act(
                 x, mask, spec_t, hctx_t, hctx_np, amp=self.amp, pick_fn=self.net.pick_roll
             )
+
+            # Optional tag-targeted SKIP_BLIND exploration on Ante 1-3 strong tags (exact model lp -> ratio=1.0)
+            pre_mask_np = self.info["action_mask"]
+            pre_obs_np = self.env.obs_buffer
+            bs_can_skip = pre_mask_np[:, _SKIP_BLIND_ID] & pre_mask_np[:, _SELECT_BLIND_ID]
+            if bs_can_skip.any():
+                skip_opps += int(bs_can_skip.sum())
+                if self.skip_explore_prob > 0.0 and bt_off >= 0 and sc_off >= 0:
+                    a_cpu = a.detach().cpu().numpy()
+                    flip_idx: list[int] = []
+                    for i in np.flatnonzero(bs_can_skip):
+                        if int(a_cpu[i]) != _SELECT_BLIND_ID or int(self.cur_ante[i]) > 3:
+                            continue
+                        on_deck = int(round(float(pre_obs_np[i, sc_off + 26])))
+                        tag_id = (
+                            int(round(float(pre_obs_np[i, bt_off])))
+                            if on_deck == 1
+                            else (int(round(float(pre_obs_np[i, bt_off + 1]))) if on_deck == 2 else 0)
+                        )
+                        if tag_id in _STRONG_SKIP_TAG_IDS and float(self.seed_rng.random()) < self.skip_explore_prob:
+                            flip_idx.append(int(i))
+                    if flip_idx:
+                        idx_t = torch.tensor(flip_idx, device=self.dev, dtype=torch.long)
+                        raw_m = getattr(model, "_orig_mod", model)
+                        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=self.amp):
+                            fl_logits, _, _, fl_glob, _, _ = raw_m(x.index_select(0, idx_t), extra=True)
+                            fl_lp_all, _ = raw_m.action_dist(fl_logits, fl_glob, mask.index_select(0, idx_t))
+                        a[idx_t] = _SKIP_BLIND_ID
+                        lp[idx_t] = fl_lp_all[:, _SKIP_BLIND_ID].to(lp.dtype)
+                        pk[idx_t] = -1
+
             is_pool_t = torch.from_numpy(self.curriculum.cur_is_pool_mask).to(self.dev, non_blocking=True)
             ante_t = torch.from_numpy(self.cur_ante).to(self.dev, non_blocking=True)
             buf.store_step(t, x, mask, a, lp, v, pk, sp, pm, is_pool_t, ante_t)
@@ -184,6 +256,42 @@ class RolloutCollector:
             apk = torch.cat([a[:, None], pk], dim=1).cpu().numpy()
             a_np = apk[:, 0]
             pk_np = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
+            if bs_can_skip.any():
+                skip_blinds += int((a_np == _SKIP_BLIND_ID).sum())
+
+            # Detect generic ACT_PLAY when Rust guarantees a legal declared lethal PLAY_* (exempt Hand-1 DNA/Sixth Sense)
+            lethal_pen_mask: np.ndarray | None = None
+            if self.lethal_generic_play_penalty > 0.0 and tc_off >= 0 and pp_info is not None:
+                suspect = (a_np == _PLAY_ID) & (pre_obs_np[:, tc_off] > 0.5)
+                if suspect.any():
+                    pp_off, pp_r, pp_c = pp_info
+                    lethal_pen_mask = np.zeros(len(a_np), dtype=np.float32)
+                    for i in np.flatnonzero(suspect):
+                        row = pre_obs_np[i]
+                        # Check Hand-1 DNA / Sixth Sense exemption
+                        exempt = False
+                        if sc_off >= 0 and jk_info is not None and float(row[sc_off + 34]) <= 0.5:
+                            jk_off, jk_r, jk_c = jk_info
+                            jmat = row[jk_off : jk_off + jk_r * jk_c].reshape(jk_r, jk_c)
+                            cids = {int(round(float(jr[1]))) for jr in jmat if jr[0] > 0.5 and jr[6] < 0.5}
+                            if _DNA_CID in cids:
+                                exempt = True
+                            elif _SIXTH_CID in cids and hd_info is not None:
+                                hd_off, hd_r, hd_c = hd_info
+                                hmat = row[hd_off : hd_off + hd_r * hd_c].reshape(hd_r, hd_c)
+                                for hr in hmat:
+                                    if hr[0] > 0.5 and hr[6] < 0.5 and hr[7] < 0.5 and int(round(float(hr[1]))) != _STONE_CID and int(round(float(hr[2]))) == 6:
+                                        exempt = True
+                                        break
+                        if exempt:
+                            continue
+                        pp = row[pp_off : pp_off + pp_r * pp_c].reshape(pp_r, pp_c)
+                        has_decl_lethal = any(
+                            pp[ht, 3] > 0.5 and bool(pre_mask_np[i, _PLAY_HAND_IDS[ht]]) for ht in range(12)
+                        )
+                        if has_decl_lethal:
+                            lethal_pen_mask[i] = 1.0
+                            lethal_generic_misses += 1
 
             total_actions += len(a_np)
             cats = np.bincount(_ACTION_CAT[a_np], minlength=5)
@@ -217,6 +325,8 @@ class RolloutCollector:
                 r = (
                     r - np.float32(self.unneeded_reorder_penalty) * info["reorder_unneeded"].astype(np.float32)
                 ).astype(np.float32)
+            if lethal_pen_mask is not None:
+                r = (r - np.float32(self.lethal_generic_play_penalty) * lethal_pen_mask).astype(np.float32)
 
             delta_b = np.maximum(0, info["round"] - self.prev_round)
             blinds_step += int(delta_b.sum())
@@ -272,4 +382,6 @@ class RolloutCollector:
             "act_shop_share": act_shop / denom,
             "act_jmove_share": act_jmove / denom,
             "reorder_unneeded_share": reorder_unneeded / denom,
+            "lethal_generic_misses": float(lethal_generic_misses),
+            "skip_rate": float(skip_blinds / skip_opps) if skip_opps > 0 else 0.0,
         }

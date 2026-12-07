@@ -269,8 +269,8 @@ class BatchedSearchEngine:
         shop_beam_depth: int = 2,
         shop_beam_worlds: int = 4,
         shop_beam_round_gate: bool = True,
-        shop_beam_verify_finalists: int = 3,
-        shop_beam_verify_worlds: int = 3,
+        shop_beam_verify_finalists: int = 0,
+        shop_beam_verify_worlds: int = 6,
         shop_beam_verify_blinds: int = 1,
         lethal_verb_guard: bool = True,
         gumbel_m: int = 10,
@@ -383,10 +383,14 @@ class BatchedSearchEngine:
         conf: float,
         obs_row: np.ndarray | None,
         gmap: dict[str, tuple[int, int, int]] | None,
+        *,
+        allow_bs_skip: bool = False,
     ) -> bool:
         """Tight Stage D gating: trigger intra-shop beam search only on decision-critical states."""
         if obs_row is None or gmap is None:
-            return st_name in ("Shop", "Pack") or (st_name == "BlindSelect" and bool(mask_np[_SKIP_BLIND_ID]))
+            return st_name in ("Shop", "Pack") or (
+                allow_bs_skip and st_name == "BlindSelect" and bool(mask_np[_SKIP_BLIND_ID])
+            )
         sc_off = gmap["scalars"][0] if "scalars" in gmap else -1
         dollars = float(obs_row[sc_off + 12]) if sc_off >= 0 else 0.0
         p_clear_boss = 1.0
@@ -403,7 +407,7 @@ class BatchedSearchEngine:
         if st_name == "BlindSelect":
             if bool(mask_np[_REROLL_BOSS_ID]):
                 return True
-            if bool(mask_np[_SKIP_BLIND_ID]):
+            if allow_bs_skip and bool(mask_np[_SKIP_BLIND_ID]):
                 if "blind_tags" in gmap and sc_off >= 0:
                     bt_off = gmap["blind_tags"][0]
                     on_deck = int(round(float(obs_row[sc_off + 26])))
@@ -508,6 +512,7 @@ class BatchedSearchEngine:
         search_shops: bool,
         shop_beam: bool = False,
         shop_beam_round_gate: bool = True,
+        allow_bs_skip: bool = False,
         conf: float = 0.0,
         obs_row: np.ndarray | None = None,
         gmap: dict[str, tuple[int, int, int]] | None = None,
@@ -530,7 +535,7 @@ class BatchedSearchEngine:
             return "round"
         if shop_beam:
             if st_name in ("Shop", "Pack", "BlindSelect") and BatchedSearchEngine._should_trigger_shop_beam(
-                st_name, mask_np, conf, obs_row, gmap
+                st_name, mask_np, conf, obs_row, gmap, allow_bs_skip=allow_bs_skip
             ):
                 return "shop_beam"
             return None
@@ -895,6 +900,7 @@ class BatchedSearchEngine:
                 search_shops=self.search_shops,
                 shop_beam=self.shop_beam,
                 shop_beam_round_gate=self.shop_beam_round_gate,
+                allow_bs_skip=(self.shop_beam_verify_finalists > 0),
                 conf=float(probs_np[i, ga]),
                 obs_row=raw_np[i],
                 gmap=self.gmap,
@@ -1647,42 +1653,37 @@ class BatchedSearchEngine:
                             next_frontier.append((k_c, rci_c, env_c, rpen_c, acts_p))
                 frontier = next_frontier
 
-            # 2. Stage 2 — Selective Finalist Rollout Verification (1-2 blind determinized rollouts
-            #    grounding top 2-4 finalists against on-policy V(s) Goodharting & BlindSelect SKIP_BLIND).
+            # 2. Stage 2 — Selective Finalist Confirmation Gate (6-world 1-2 blind determinized rollouts
+            #    triggered ONLY when Stage 1 proposes an override OR BlindSelect has a strong skip tag,
+            #    preventing V(s) Goodharting without injecting 3-world rollout noise into every shop).
             verified_q: list[dict[int, float]] = [{} for _ in range(n_b)]
             if self.shop_beam_verify_finalists > 0:
                 verify_tasks: list[_RolloutTask] = []
                 beam_src_envs = [envs[gi] for gi in beam_gi]
-                sp_cap_off = self.gmap["shop_cap_ctx"][0] if "shop_cap_ctx" in self.gmap else -1
                 for k, gi in enumerate(beam_gi):
                     cands = root_cands[k]
                     if len(cands) < 2:
                         continue
                     s1_q = [best_q[k][ci] if best_q[k][ci] > -1e8 else float(pwin_np[gi]) for ci in range(len(cands))]
                     greedy_a = int(greedy_a_np[gi])
-                    greedy_ci = next((ci for ci, c in enumerate(cands) if c.action == greedy_a), 0)
+                    greedy_ci_opt = next((ci for ci, c in enumerate(cands) if c.action == greedy_a), None)
+                    greedy_ci = greedy_ci_opt if greedy_ci_opt is not None else 0
                     is_bs_skip = bool(mask_np[gi, _SELECT_BLIND_ID] and mask_np[gi, _SKIP_BLIND_ID])
                     ranked = sorted(
                         range(len(cands)),
-                        key=lambda ci: s1_q[ci] + (0.0 if is_bs_skip else 0.025 * float(lp_np[gi, cands[ci].action])),
+                        key=lambda ci: s1_q[ci] + 0.025 * float(lp_np[gi, cands[ci].action]),
                         reverse=True,
                     )
                     best_s1_ci = ranked[0]
-                    close_gap = (s1_q[ranked[0]] - s1_q[ranked[1]]) < 0.04
-                    low_cap = False
-                    if sp_cap_off >= 0 and float(raw_np[gi, sp_cap_off]) > 0.5:
-                        low_cap = (float(raw_np[gi, sp_cap_off + 3]) < 0.85) or (float(raw_np[gi, sp_cap_off + 6]) < 0.90)
-                    should_verify = is_bs_skip or (best_s1_ci != greedy_ci) or (close_gap and low_cap)
+                    should_verify = is_bs_skip or (greedy_ci_opt is not None and best_s1_ci != greedy_ci)
                     if not should_verify:
                         continue
-                    finalists: list[int] = []
+                    finalists: list[int] = [greedy_ci]
                     for ci in ranked:
                         if ci not in finalists:
                             finalists.append(ci)
-                        if len(finalists) >= self.shop_beam_verify_finalists:
+                        if len(finalists) >= max(2, self.shop_beam_verify_finalists):
                             break
-                    if greedy_ci not in finalists:
-                        finalists.append(greedy_ci)
                     if is_bs_skip:
                         skip_ci = next((ci for ci, c in enumerate(cands) if c.action == _SKIP_BLIND_ID), None)
                         if skip_ci is not None and skip_ci not in finalists:
@@ -1770,18 +1771,27 @@ class BatchedSearchEngine:
                     q_span_floor=self.q_span_floor,
                 )
 
-                # Prior-regularized selection prevents winner's curse while letting verified BlindSelect skips win cleanly.
+                # Prior-regularized selection with Stage-2 confirmation gate:
+                # Stage 2 confirms/vetoes proposed overrides (requiring +0.015 rollout margin on Shop,
+                # +0.04 on BlindSelect SKIP_BLIND) so rollout noise never causes spurious overrides.
+                greedy_ci = next((ci for ci, c in enumerate(cands) if c.action == greedy_a), 0)
                 if is_bs_skip and verified_q[k]:
-                    eff_lp = smooth_log_prior(lp_np[gi], mask_np[gi], prior_mix=0.05)
-                    best_ci = max(
-                        range(len(cands)),
-                        key=lambda ci: cand_q[ci] + 0.008 * float(eff_lp[cands[ci].action]),
-                    )
+                    best_ci = greedy_ci
+                    g_vq = verified_q[k].get(greedy_ci, cand_q[greedy_ci])
+                    for ci, vq in verified_q[k].items():
+                        if ci != greedy_ci and vq >= g_vq + 0.04:
+                            if vq > verified_q[k].get(best_ci, g_vq):
+                                best_ci = ci
                 else:
-                    best_ci = max(
-                        range(len(cands)),
-                        key=lambda ci: cand_q[ci] + 0.025 * float(lp_np[gi, cands[ci].action]),
-                    )
+                    s1_scores = [
+                        (best_q[k][ci] if best_q[k][ci] > -1e8 else float(pwin_np[gi]))
+                        + 0.025 * float(lp_np[gi, cands[ci].action])
+                        for ci in range(len(cands))
+                    ]
+                    best_ci = max(range(len(cands)), key=lambda ci: s1_scores[ci])
+                    if best_ci != greedy_ci and best_ci in verified_q[k] and greedy_ci in verified_q[k]:
+                        if verified_q[k][best_ci] < verified_q[k][greedy_ci] + 0.015:
+                            best_ci = greedy_ci
                 chosen = cands[best_ci]
                 overrode = (chosen.action != greedy_a) or (list(chosen.picks) != greedy_pks)
                 if chosen.action != greedy_a:

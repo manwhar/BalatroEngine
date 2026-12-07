@@ -3,9 +3,10 @@
 **Goal:** Push Gold Stake win rate from our current **`52%–56%`** greedy plateau toward **`~65%–80%+`** via **Stage D selective intra-shop beam search + distillation into `Policy` + `ShopPreviewEncoder`**, and then toward **`~80%–90%+` across all 15 decks** with test-time search and non-peeking Phase 5 hard-seed mining.
 
 > [!IMPORTANT]
-> **Strategic Pivot Summary (Post-Stage-C Empirical Audit):**
-> 1. **What Stage C (`phase3_pwin_shop_v1`, 482M steps) proved:** Pure model-free `0/1` PPO on `d384×8` plateaus in the **mid-50s greedy** (`52%–55%`, `best.pt` `56.00%` on 600 games), even with `gae_lambda=0.995` and entropy annealing (`0.71 -> 0.51`). In addition, sharing the `8.7e-6` trunk LR kept `ShopPreviewEncoder` near-zero (`std = 0.001–0.0026`), and back-and-forth `[A,B] -> [B,A]` joker swaps bloated `act_jmove_share` to `23%`.
-> 2. **Path to `65%–80%+` → `80%–90%+`:** Fix `--shop-preview-lr-mult` (`15–20×` head LR) and universal `--toggle-cost` (`~0.002`), and prioritize **Stage D selective depth 2–3 intra-shop beam/tree search** (`Sell -> Buy -> Reroll -> Pack -> Reorder`) scored by calibrated `V(s)` + Rust `BuildPreview` (`<2–4s/game`), **distilling those multi-step shop decisions back into `Policy` + `ShopPreviewEncoder`** alongside **non-peeking per-deck hard-seed Phase 5 mining**.
+> **Strategic Pivot Summary (Post-Stage-C & Stage-D Benchmark Audit):**
+> 1. **What Stage C (`phase3_pwin_shop_v1`, 482M steps) proved:** Pure model-free `0/1` PPO on `d384×8` reached **`53.60%`** on 1,500 fixed Gold Stake games (`55.33%` 600g diag), but plateaued in the mid-50s because `ShopPreviewEncoder` stayed near-zero under the `8.7e-6` trunk LR (`std = 0.001–0.0026`), `REORDER_JOKERS` bloated to `92.5`/game (`23%` of steps), `ACT_PLAY` lethal verb misses jumped `+72%` (`1,525`), and `SKIP_BLIND` remained `0.00%`.
+> 2. **What Stage D (`--shop-beam`, 150 fixed games) proved:** Prior-regularized **Stage-1 depth-2 intra-shop beam search (`verify=0`)** jumped **`54.00% -> 61.33%` (`+7.33%`, `b_black 30% -> 50%`)** at **`4.50s/game`** (23× faster than flat 1-ply `104s/game`), while `lethal_verb_guard` eliminated `ACT_PLAY` lethal misses (`847` fixes, `gen_play_miss -> 0–2`). Naive Stage-2 1–2 blind rollouts regressed (`46%–49%`) due to `SKIP_BLIND` 2-blind survival bias + uncalibrated OOD `V(s)`, so Stage-2 verification defaults to `0` until `V(s)` is calibrated off-policy on skips.
+> 3. **Ordered Path to `65%–80%+` Greedy → `80%–90%+` Search:** (1) Stage D0 (`phase3_pwin_shop_v2`, DONE — `last.pt` cut reorders `10.1×` to `9.15/g`, cut `ACT_PLAY` lethal misses `97.2%` to `42`, woke `ShopPreviewEncoder` `12.6×`, calibrated skip `V(s)`) → (2) **Stage D1b: Online DAgger Teacher-Student Distillation (`online_distill.py`, `d384×8 → d512×12`)** streaming 100% fresh Gold Stake rollouts (`~131M` steps, ~35–45 min) to bootstrap `d512×12` cleanly to **`52%–55%+` greedy** without offline memorization → (3) **Stage D2: `d512×12` Pure `P(win)` PPO** (`315M–500M` steps) → (4) **Stage D3: `d512×12` Stage-1 `--shop-beam` ExIt + Non-Peeking Phase 5 Hard-Seed Mining**.
 
 ---
 
@@ -120,18 +121,29 @@ Stopped at `u7,355 / 8,000` (`482.0M` steps). Fixed 1,500-game Gold Stake eval h
 
 ---
 
-### Stage D — Two-Stage Intra-Shop Beam Search, `d512 × 12` Distillation, & Hard-Deck Phase 5
-**Realistic Targets:** `d384 × 8` + Stage D beam (`~60%–66%` greedy / **`~68%–75%`** test-time search) → `d512 × 12` beam-ExIt distillation + Phase 5 hard-seed mining (`~70%–78%` greedy / **`~80%–88%+`** test-time search, with `b_black` ~60%–75%).
+### Stage D — RL Cleanup (`shop_v2`), Online DAgger (`d384 → d512`), `d512 × 12` PPO, & Beam-ExIt + Phase 5
+**Realistic Targets:**
+- **Stage D0 (`phase3_pwin_shop_v2`, DONE):** `last.pt` (`u=2400`) hit `53.07%` 1,500g greedy (`ante=6.74`, `blinds=19.35`), cut reorders `92.5 → 9.15/g` (`10.1×`), cut `ACT_PLAY` lethal misses `1,525 → 42` (`97.2%`), woke `ShopPreviewEncoder` `12.6×` (`buy_bias.std=0.0169`), boosted `$25+` interest `46.2% → 53.4%`, and proved `d384×8` is capacity-saturated.
+- **Stage D1 Offline Audit (`exit_d512_beam_v1`, FAILED — Offline Memorization):** 4 cycles + 2,000 `--distill-replay` steps on the `500k`-transition `replay.pt` (~1,700 unique games) reached `pick_acc=93.9%`, `top1_agree=84.9%`, `brier=0.019` on replay, but held-out Gold Stake greedy eval plateaued at **`15.83%`** (`ante=4.60`). Root cause: `500k` offline transitions is far too narrow to train a `43M`-param `d512×12` transformer with random embeddings from scratch.
+- **Stage D1b (`online_distill.py` DAgger, ~35–45 min):** Stream `131M` fresh Gold Stake transitions (`d384×8 last.pt → d512×12`, `teacher_rollout_prob 1.0 → 0.25`) with dense soft KL on actions, `RustMaskGate`, card picks, `HLGauss` value logits, and `aux` heads → **`52%–55%+` greedy** with fully calibrated `P(win)` critic.
+- **Stage D2 (`d512 × 12` pure `P(win)` PPO, ~2.5–3.5 hr):** Break the `d384×8` ceiling → **`62%–68%+` greedy** (`b_black >= 35%–45%`, `b_plasma / b_nebula >= 50%–60%`).
+- **Stage D3 (`d512 × 12` Stage-1 `--shop-beam` ExIt + Phase 5 Hard-Seed Mining, ~4–8 hr):** **`70%–78%+` greedy** / **`80%–88%+`** test-time search (`b_black` ~60%–75%).
 
-1. **Two-Stage Selective Intra-Shop + `BlindSelect` Beam Search (Avoiding `V(s)` Goodharting):**
-   - **Stage 1 (Fast Proposal Beam):** Operate **inside** `Shop` / `Pack` / `BlindSelect` with `Sell -> Buy -> Reroll -> Pack -> Redeem -> Reorder` sequences (beam width `B = 6..8`, depth `2–3` macro actions), including `SKIP_BLIND` vs `SELECT_BLIND` and `EndShop` (`$25` interest) vs `Reroll` (re-randomizing unseen RNG across `W` worlds for any stochastic shop/pack/tag action). Prune `REORDER_JOKERS` unless `shop_cap_ctx[15] > 0.5` or copy/at-blind jokers require it. Rank candidates via `V(s_exit)` + Rust `BuildPreview` (`cap_next`, `cap_boss`) to select the **top 2–4 finalist builds**.
-   - **Stage 2 (Selective Finalist Verification):** Do **not** trust raw on-policy `V(s)` alone on OOD shop pivots or `SKIP_BLIND`. Whenever finalists are close, disagree with the base policy, or `cap_boss.p_clear < 0.85`, verify the **top 2–4 finalists** with short `1–2` blind determinized rollouts before committing — grounding search in true gameplay while staying **20×–40× faster** (`< 2–5s/game`) than flat 1-ply rollouts (`104s/game`).
-   - **Tactical Lethal-Verb Guard & Combat Cleanup:** Whenever `tactical_ctx[0] > 0.5` and `Policy` picks generic `ACT_PLAY` or a non-lethal `PLAY_*` verb, inject Rust's guaranteed-lethal `best_ht` `(verb, rust_mask)` as a top candidate (and enforce on `hands_left == 1` with no `DNA`/`Sixth Sense` conflict) to eliminate the `1,525` `ACT_PLAY` misses and `25` lethal-throw losses.
-2. **Pull Capacity Scaling (`d512 × 12`, ~45M params) Into Stage D ExIt:**
-   - The `shop_v1` per-deck trade-off (`b_yellow +7%, b_anaglyph +12%` while `b_black -10%, b_blue -10%, b_plasma -8%`) shows `d384 × 8` (`16.8M` params) is saturating across 15 decks × 150 jokers. Once Stage D beam search proves a `+5%–10%` search lift, distill clean beam-search replay traces (`pi_beam`, `z_win`, awakened `ShopPreviewEncoder` via `--shop-preview-lr-mult`, and `--toggle-cost 0.002`) directly into **`d512 × 12`** rather than waiting for `d384 × 8` to hit `68%` greedy.
-3. **Non-Peeking Hard-Seed Phase 5 Mining (`tools/mine_hard_seeds.py`):**
-   - Emphasize **`b_black`**, **`b_plasma`**, and **`b_nebula`** (`2×–3×` weight) plus Ante 1–3 and Ante 5–6 failure seeds using **re-randomized unseen future RNG** from each decision point (zero psychic reroll peeking).
-   - Distill solved lines + beam-search targets iteratively into `d512 × 12` (`-> ~80%–88%+` across all 15 decks).
+#### Verified Stage D 150-Game Benchmark (`rl_phase3_pwin_shop_v1/best.pt`, `seed=100000`)
+- **Greedy:** `54.00%` (`mean_ante=6.77`, `blinds=19.38`, `b_black=30%`, `0.22s/game`).
+- **Stage-1 Prior-Regularized Beam (`verify=0`, [shop_beam_150_eval.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/weights/rl_phase3_pwin_shop_v1/shop_beam_150_eval.json)):** **`61.33%`** (`+7.33%`, `mean_ante=7.25`, `blinds=20.88`, `b_black=50%`, `b_abandoned=80%`, `b_yellow=70%`, **`4.50s/game`** — 23× faster than flat 1-ply `104s/game`).
+- **Stage-2 Short-Horizon Rollouts (`v2`: `46.00%` / `9.32s/g`; `v3` confirmation gate: `49.33%` / `7.37s/g`):** Proved `lethal_verb_guard` eliminates `ACT_PLAY` misses (`847` fixes, `gen_play_miss=0–2`) and `REORDER_JOKERS` pruning cuts reorders (`92.5 -> 67.1/g`), but 2-blind `SKIP_BLIND` survival bias + uncalibrated OOD `V(s)` triggered `148` harmful skips (`blinds 20.88 -> 18.03`). **Decision:** Default `--shop-beam-verify-finalists 0` (Stage-1 beam + lethal-verb guard + reorder pruning) and calibrate `V(s)` on skips via PPO `--skip-explore-prob 0.15` first.
+
+1. **Stage D0 — Targeted `150M`-Step RL Cleanup (`phase3_pwin_shop_v2`) Before ExIt:**
+   - `--shop-preview-lr-mult 20.0` awakens `ShopPreviewEncoder` (`glob_proj`, `buy_bias`, zone card biases) without disturbing trunk KL.
+   - `--toggle-cost 0.002` eliminates back-and-forth `[A,B] -> [B,A]` joker swaps (`92.5/g -> <5/g`) before search rollouts.
+   - `--lethal-generic-play-penalty 0.02` penalizes picking generic `ACT_PLAY` when Rust proves a legal declared lethal `PLAY_*` (exempting Hand-1 `DNA`/`Sixth Sense`), permanently fixing `ACT_PLAY` lethal misses in pure greedy play.
+   - `--skip-explore-prob 0.15` (Ante 1–3 strong tags only, exact model `lp` -> `ratio=1.0`) calibrates `V(s)` and `aux.p_win` on true full-game `0/1` outcomes of strong-tag skips (`tag_investment`, `tag_coupon`, `tag_rare`, `tag_negative`, `tag_double`, etc.).
+   - Hard-deck weighting (`default_combo_weights`: **`b_black 3.0×`, `b_plasma 2.5×`, `b_nebula 2.0×`**).
+2. **Stage D1 — Stage-1 `--shop-beam` ExIt Distillation into `d512 × 12` (`43.0M` Params):**
+   - Generate `2,000–3,000` games of clean Stage-1 beam replay (`verify=0`, `lethal_verb_guard=True`, `REORDER_JOKERS` pruning, `~4s/game`) and distill directly into **`--student-preset d512`** (`d_model=512, layers=12, heads=16`, `42,977,100` params) to break the `d384 × 8` deck-vs-deck capacity ceiling.
+3. **Stage D2 — `d512 × 12` PPO Polish & Non-Peeking Hard-Seed Phase 5 Mining (`tools/mine_hard_seeds.py`):**
+   - Run `250M–500M` pure `P(win)` PPO steps on the distilled `d512 × 12` student, then mine non-peeking hard seeds on `b_black` Ante 1–3 and `b_plasma`/`b_nebula` Ante 4–6 losses (`-> ~70%–78%+` greedy / `~80%–88%+` test-time search).
 
 ---
 
@@ -144,40 +156,65 @@ Stopped at `u7,355 / 8,000` (`482.0M` steps). Fixed 1,500-game Gold Stake eval h
 - [x] **Stage A (`OBS_SIZE: 8928 -> 9144`):** Implemented `shop_preview.rs` + `ShopPreviewEncoder` + zero-disruption `8928 -> 9144` migration tests + throughput verified (`97.5k sps`).
 - [x] **Stage B:** Implemented `ent_target` annealing (`share_ctl=True` fix), `REORDER_JOKERS` entropy exclusion + `reorder_unneeded` fix, `gae_lambda=0.995` + `start_frac=0.0`, `unblock_skip_blind`, and `diagnose_failures.py` upgrades.
 - [x] **Stage C (`phase3_pwin_shop_v1`, `482M` steps):** Stopped at `u7,355` (**`53.60%`** on 1,500 fixed games, `55.33%` 600g diag); proved pure `0/1` PPO plateaus in mid-50s on `d384×8` with deck-vs-deck capacity trade-offs and identified `--shop-preview-lr-mult`, universal `--toggle-cost`, `generic_PLAY` lethal misses, and `SKIP_BLIND=0%`.
-- [ ] **Next — RL Fixes + Two-Stage Stage D Beam Search:** Add `--shop-preview-lr-mult` + `--toggle-cost`, build two-stage `Shop`+`BlindSelect` beam search (fast `V(s)`+`BuildPreview` proposal → selective 1–2 blind finalist rollout verification) + lethal-verb guard (`-> ~68%–75%` search on `d384×8`).
-- [ ] **Stage D2 — `d512 × 12` Beam-ExIt Distillation + Hard-Deck Phase 5 (`b_black`, `b_plasma`, `b_nebula`):** Distill clean beam-search traces into `d512 × 12` (~45M params) and mine non-peeking hard seeds (`-> ~70%–78%` greedy / `~80%–88%+` test-time search).
+- [x] **Stage D Infrastructure & Benchmark:** Implemented `--shop-preview-lr-mult`, `--toggle-cost`, `--lethal-generic-play-penalty`, `--skip-explore-prob`, `3× b_black / 2.5× b_plasma / 2× b_nebula` weighting, `d512 × 12` preset (`43.0M` params), `lethal_verb_guard`, and `--shop-beam` (`54.00% -> 61.33%` `+7.33%` on 150g at `4.50s/game`).
+- [x] **Stage D0 (`phase3_pwin_shop_v2`, `157M` steps):** `last.pt` (`u2400`) cut reorders `92.5 -> 9.15/g`, cut `ACT_PLAY` lethal misses `1,525 -> 42`, woke `ShopPreviewEncoder` `12.6×`, and confirmed `d384×8` capacity saturation (`53.07%` 1,500g).
+- [x] **Stage D1 Offline Audit (`exit_d512_beam_v1`):** Confirmed `500k` offline transitions memorize (`top1=84.9%`, `brier=0.019`, held-out `15.83%`); implemented `online_distill.py` streaming DAgger to replace offline from-scratch bootstrap.
+- [ ] **Next — Stage D1b (`distill_d512_dagger_v1`, `131M` steps, ~35–45 min):** Online DAgger `d384×8 last.pt → d512×12` (`-> 52%–55%+` greedy, calibrated `HLGauss` + `aux`).
+- [ ] **Stage D2 (`rl_d512_pwin_v1`, `315M` steps, ~2.5–3.5 hr):** Pure `P(win)` PPO on `d512×12` (`-> 62%–68%+` greedy).
+- [ ] **Stage D3 (`d512×12` Stage-1 `--shop-beam` ExIt + Non-Peeking Phase 5 Mining):** Fine-tune already-strong `d512×12` on beam-search replay & hard seeds (`-> 70%–78%+` greedy / `80%–88%+` search).
 
-### Canonical Commands (PowerShell & WSL)
-
-```powershell
-# 1. Monitor live Phase 3 run without interrupting it
-Get-Content training/metrics/rl_phase3_pwin_rustmask_v2/summary.md
-
-# 2. Mandatory 1,500-game fixed-seed Gold Stake promotion gate (100/deck, CI ±2.5%)
-python -m training.reinforcement.eval --weights training/weights/rl_phase3_pwin_rustmask_v2/best.pt --episodes 1500 --seed 100000 --greedy-only --reorder-mask
-
-# 3. Failure-mode & RustMaskGate diagnostic audit
-python -m tools.diagnose_failures --weights training/weights/rl_phase3_pwin_rustmask_v2/best.pt --episodes 600 --out-json tools/diag_rustmask_v2.json
-```
+### Canonical Execution Commands (WSL2 `~/balatro-venv`)
 
 ```bash
-# 4. ONLY AFTER PID 6324 finishes: rebuild WSL wheel (OBS_SIZE=9144) and launch Stage C pure Gold PPO
 source ~/balatro-venv/bin/activate
 cd /mnt/c/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine
-maturin develop --release -m training/reinforcement/antezero_sim_rs/sim/py/Cargo.toml
 
+# Stage D1b: Online DAgger Teacher-Student Distillation d384x8 -> d512x12 (~35-45 min on RTX 5090)
+python -u -m training.reinforcement.online_distill \
+  --name d512_dagger_v1 \
+  --teacher-weights training/weights/rl_phase3_pwin_shop_v2/last.pt \
+  --student-preset d512 \
+  --num-envs 512 --num-steps 64 --env-threads 16 \
+  --total-steps 131072000 \
+  --teacher-rollout-prob-start 1.0 --teacher-rollout-prob-end 0.25 \
+  --teacher-rollout-anneal-updates 2000 \
+  --minibatch-size 4096 --microbatch-size 2048 \
+  --lr 4e-4 --lr-floor 4e-5 --lr-warmup-updates 50 --shop-preview-lr-mult 2.0 \
+  --eval-every 200 --eval-episodes 600 --save-every 100 \
+  --compile
+
+# Gate D1b: Mandatory 1,500-game fixed-seed Gold Stake eval (~3-4 min)
+python -m training.reinforcement.eval \
+  --weights training/weights/distill_d512_dagger_v1/best.pt \
+  --episodes 1500 --seed 100000 --greedy-only --reorder-mask \
+  --out-json training/weights/distill_d512_dagger_v1/gold_1500_eval.json
+
+# Stage D2: Pure P(win) PPO on DAgger-bootstrapped d512 x 12 (315M steps, ~2.5-3.5 hr)
 python -u -m training.reinforcement.train \
-  --name phase3_pwin_shop_v1 \
-  --weights training/weights/rl_phase3_pwin_rustmask_v2/best.pt \
-  --anchor-weights training/weights/rl_phase3_pwin_rustmask_v2/best.pt \
+  --name d512_pwin_v1 \
+  --preset d512 \
+  --weights training/weights/distill_d512_dagger_v1/best.pt \
+  --anchor-weights training/weights/distill_d512_dagger_v1/best.pt \
   --pwin-mode --stake-only 8 --start-frac 0.0 --start-frac-end 0.0 \
-  --total-steps 524288000 --reward-blind 0.0 --reward-blind-anneal-updates 0 \
+  --total-steps 314572800 --reward-blind 0.0 --reward-blind-anneal-updates 0 \
   --critic-warmup-updates 0 --gae-lambda 0.995 \
-  --lr 1.5e-5 --lr-floor 8e-6 --kl-start 0 \
-  --anchor-kl-coef 0.05 --anchor-kl-anneal-updates 1500 \
-  --ent-coef 0.004 --ent-coef-min 0.0001 --ent-start 0 \
-  --ent-target 0.70 --ent-target-end 0.40 --ent-target-anneal-updates 6000 \
-  --unneeded-reorder-penalty 0.001 --unblock-skip-prob 0.10 \
+  --lr 1.2e-5 --lr-floor 5e-6 --shop-preview-lr-mult 5.0 --kl-start 0 \
+  --anchor-kl-coef 0.03 --anchor-kl-anneal-updates 1500 \
+  --ent-coef 0.003 --ent-coef-min 0.0001 --ent-start 0 \
+  --ent-target 0.45 --ent-target-end 0.30 --ent-target-anneal-updates 3000 \
+  --toggle-cost 0.002 --lethal-generic-play-penalty 0.02 --skip-explore-prob 0.10 \
   --eval-every 200 --eval-episodes 600 \
   --share-ctl --compile
+
+# Gate D2: 1,500-game Greedy + 150-game Stage-1 Beam Benchmark (~15 min)
+python -m training.reinforcement.eval \
+  --weights training/weights/rl_d512_pwin_v1/best.pt \
+  --episodes 1500 --seed 100000 --greedy-only --reorder-mask \
+  --out-json training/weights/rl_d512_pwin_v1/gold_1500_eval.json
+python -m training.reinforcement.eval \
+  --weights training/weights/rl_d512_pwin_v1/best.pt \
+  --episodes 150 --seed 100000 --greedy-only --reorder-mask \
+  --shop-beam --shop-beam-depth 2 --shop-beam-width 6 --shop-beam-worlds 4 \
+  --shop-beam-verify-finalists 0 --search-batch-games 150 \
+  --out-json training/weights/rl_d512_pwin_v1/shop_beam_150_eval.json
 ```

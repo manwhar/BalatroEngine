@@ -152,6 +152,8 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         reward_lose=cfg.reward_lose,
         toggle_cost=cfg.toggle_cost,
         unneeded_reorder_penalty=cfg.unneeded_reorder_penalty,
+        lethal_generic_play_penalty=cfg.lethal_generic_play_penalty,
+        skip_explore_prob=cfg.skip_explore_prob,
     )
     collector.reset()
 
@@ -219,6 +221,8 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                 "act_shop_share": roll["act_shop_share"],
                 "act_jmove_share": roll["act_jmove_share"],
                 "reorder_unneeded_share": roll["reorder_unneeded_share"],
+                "lethal_generic_misses": roll["lethal_generic_misses"],
+                "skip_rate": roll["skip_rate"],
             }
 
             if cfg.eval_episodes > 0 and cfg.eval_every > 0 and (update % cfg.eval_every == 0 or update == max_updates):
@@ -417,7 +421,9 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--ent-coef-max", type=float, default=0.05)
     p.add_argument("--toggle-cost", type=float, default=0.0, help="Universal reward penalty per REORDER_JOKERS step.")
     p.add_argument("--unneeded-reorder-penalty", type=float, default=0.0)
+    p.add_argument("--lethal-generic-play-penalty", type=float, default=0.0, help="Penalty when picking generic ACT_PLAY while a declared lethal PLAY_* is legal.")
     p.add_argument("--unblock-skip-prob", type=float, default=0.0)
+    p.add_argument("--skip-explore-prob", type=float, default=0.0, help="Tag-targeted SKIP_BLIND exploration probability on Ante 1-3 strong tags.")
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument("--critic-type", choices=("scalar", "hl_gauss"), default=None)
     p.add_argument("--aux-heads", action="store_true", help="Enable unbiased P(win)/P(ante)/dollars aux heads.")
@@ -581,7 +587,9 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         ent_coef_max=ns.ent_coef_max,
         toggle_cost=ns.toggle_cost,
         unneeded_reorder_penalty=ns.unneeded_reorder_penalty,
+        lethal_generic_play_penalty=ns.lethal_generic_play_penalty,
         unblock_skip_prob=ns.unblock_skip_prob,
+        skip_explore_prob=ns.skip_explore_prob,
         vf_coef=ns.vf_coef,
         critic_type=critic_type,
         aux_heads=aux_heads,

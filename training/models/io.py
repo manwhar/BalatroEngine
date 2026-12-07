@@ -279,7 +279,11 @@ def build_policy(
         else:
             if emb_path:
                 print(f"[Policy] Pretrained text embeddings not found at {emb_path}; using random nn.Embedding init.", flush=True)
-            emb = []
+            emb = [
+                m.weight
+                for n, m in model.named_modules()
+                if isinstance(m, nn.Embedding) and n in ("center", "blind", "boss", "tag")
+            ]
 
     model.len_buckets = max(1, int(len_buckets))
     model.len_round = max(1, int(len_round)) if (model.len_buckets > 1 or compile_model) else 1

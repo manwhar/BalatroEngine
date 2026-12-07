@@ -1172,8 +1172,75 @@ def test_stage_d_hybrid_verify_reorder_prune_lethal_guard_and_d512() -> None:
     opt512.step()
     print(
         f"PASS: test_stage_d_hybrid_verify_reorder_prune_lethal_guard_and_d512 "
-        f"(d512_params={sum(p.numel() for p in net_512.model.parameters()):,}, loss={float(loss512):.3f})"
+        f"(d512_params={sum(p.numel() for p in net_512.model.parameters()):,}, loss={float(loss512.detach()):.3f})"
     )
+
+
+def test_online_dagger_distill_d384_to_d512_and_reload() -> None:
+    """Verifies online_distill.py runs d384->d512 DAgger with finite decreasing KL, resume, and best.pt reload."""
+    import csv
+    import math
+    import tempfile
+    from training.models.io import save_checkpoint
+    from training.reinforcement.online_distill import OnlineDistillConfig, train_online_distill
+    from training.reinforcement.search import detect_critic_is_pwin
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, _ = obs_layout()
+    with tempfile.TemporaryDirectory() as tmp:
+        t_path = Path(tmp) / "teacher_d384.pt"
+        t_net = build_policy(groups, dev, preset="run95", critic_type="hl_gauss", aux_heads=True)
+        save_checkpoint(t_path, t_net.model, t_net.config, extra={"pwin_mode": True})
+
+        cfg = OnlineDistillConfig(
+            name="smoke_dagger",
+            teacher_weights=str(t_path),
+            teacher_preset="run95",
+            student_preset="d512",
+            run_root=tmp,
+            seed=42,
+            num_envs=8,
+            num_steps=16,
+            env_threads=4,
+            total_steps=384,  # 3 updates x 128 steps
+            teacher_rollout_prob_start=1.0,
+            teacher_rollout_prob_end=0.5,
+            teacher_rollout_anneal_updates=2,
+            epochs=2,
+            minibatch_size=64,
+            microbatch_size=32,
+            lr=1e-3,
+            lr_floor=1e-4,
+            lr_warmup_updates=1,
+            save_every=2,
+            eval_every=3,
+            eval_episodes=2,
+            device=str(dev),
+        )
+        res = train_online_distill(cfg)
+        best_p = Path(res["best_path"])
+        assert best_p.exists(), "best.pt not created"
+        csv_p = Path(res["metrics_dir"]) / "metrics.csv"
+        assert csv_p.exists() and (Path(res["metrics_dir"]) / "summary.md").exists()
+        with csv_p.open(encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        assert len(rows) == 3
+        kl0 = float(rows[0]["policy_kl"])
+        kl2 = float(rows[-1]["policy_kl"])
+        assert math.isfinite(kl0) and math.isfinite(kl2) and kl2 < kl0, f"KL did not decrease: {kl0:.4f} -> {kl2:.4f}"
+
+        # Verify resume for 1 extra update
+        cfg_res = OnlineDistillConfig(**{**cfg.__dict__, "resume": True, "total_steps": 512, "eval_every": 4})
+        train_online_distill(cfg_res)
+
+        # Verify seamless reload into d512 for train.py / eval.py
+        reloaded = build_policy(groups, dev, preset="d512", critic_type="hl_gauss", aux_heads=True, weights=str(best_p))
+        assert reloaded.config["d_model"] == 512 and reloaded.config["layers"] == 12
+        assert detect_critic_is_pwin(best_p), "best.pt must carry pwin_mode=True"
+        print(
+            f"PASS: test_online_dagger_distill_d384_to_d512_and_reload "
+            f"(kl={kl0:.3f}->{kl2:.3f}, top1={float(rows[-1]['top1_agree']):.1%})"
+        )
 
 
 if __name__ == "__main__":
@@ -1184,6 +1251,7 @@ if __name__ == "__main__":
     test_distill_rust_mask_gate_and_search_bit()
     test_stage_d_shop_beam_sell_buy_combo_and_zero_peeking()
     test_stage_d_hybrid_verify_reorder_prune_lethal_guard_and_d512()
+    test_online_dagger_distill_d384_to_d512_and_reload()
     test_load_slots_and_determinization_hygiene()
     test_batched_search_engine_round_and_shop()
     test_replay_dataset_and_bf16_safety()

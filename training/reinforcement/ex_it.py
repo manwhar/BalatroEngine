@@ -678,14 +678,14 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             len_buckets=cfg.len_buckets,
             compile_model=False,
         )
-        if init_weights and not cfg.distill_replay:
+        if cfg.weights and not cfg.distill_replay:
             teacher_net = build_policy(
                 groups,
                 device,
                 preset=cfg.preset,
                 critic_type=cfg.critic_type,
                 aux_heads=cfg.aux_heads,
-                weights=init_weights,
+                weights=cfg.weights,
                 len_buckets=cfg.len_buckets,
                 compile_model=False,
             )
@@ -730,7 +730,10 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
     best_eval_ante = 0.0
     if resumed_payload is not None:
         if "opt" in resumed_payload:
-            opt.load_state_dict(resumed_payload["opt"])
+            try:
+                opt.load_state_dict(resumed_payload["opt"])
+            except ValueError as exc:
+                print(f"[ExIt:{cfg.name}] Warning: optimizer state mismatch on resume ({exc}); starting fresh opt.", flush=True)
         st = resumed_payload.get("state", {})
         start_cycle = int(st.get("cycle", 0))
         best_score = float(st.get("best_score", -1e9))
@@ -796,7 +799,7 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
         if cfg.distill_replay and cfg.games_per_cycle <= 0:
             gen_stats = {"search_win": 0.0, "search_ante": 0.0, "override_rate": 0.0, "new_transitions": 0.0}
         else:
-            sp_net = teacher_net if (teacher_net is not None and cycle == 1) else net
+            sp_net = teacher_net if (teacher_net is not None and (cycle == 1 or best_eval_win < 0.52)) else net
             engine = BatchedSearchEngine(
                 sp_net,
                 device,
@@ -858,7 +861,7 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             for gp in opt.param_groups:
                 gp["lr"] = lr_now * float(gp.get("lr_mult", 1.0))
 
-            use_anchor_kl = (cfg.distill_anchor_kl > 0.0) and not (cfg.student_preset and cycle == 1 and resumed_payload is None)
+            use_anchor_kl = (cfg.distill_anchor_kl > 0.0) and not (cfg.student_preset and (cycle == 1 or best_eval_win < 0.50))
             distill_anchor = AnchorPolicy.from_model(net.model) if use_anchor_kl else None
             net.model.train()
             mb_size = min(cfg.batch_size, cfg.microbatch_size) if cfg.microbatch_size > 0 else cfg.batch_size

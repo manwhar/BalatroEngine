@@ -252,7 +252,9 @@ class RLConfig:
     ent_coef_max: float = 0.05
     toggle_cost: float = 0.0
     unneeded_reorder_penalty: float = 0.0
+    lethal_generic_play_penalty: float = 0.0
     unblock_skip_prob: float = 0.0
+    skip_explore_prob: float = 0.0
 
     bf16: bool = True
     len_buckets: int = 4
@@ -343,8 +345,8 @@ class ExItConfig:
     shop_beam_width: int = 6
     shop_beam_depth: int = 2
     shop_beam_worlds: int = 4
-    shop_beam_verify_finalists: int = 3
-    shop_beam_verify_worlds: int = 3
+    shop_beam_verify_finalists: int = 0
+    shop_beam_verify_worlds: int = 6
     shop_beam_verify_blinds: int = 1
     lethal_verb_guard: bool = True
     student_preset: str = ""         # Optional larger student preset (e.g. "d512") for replay distillation
