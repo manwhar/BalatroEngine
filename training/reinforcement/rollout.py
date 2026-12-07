@@ -58,7 +58,10 @@ class RolloutBuffer:
         self.track_aux = bool(track_aux)
 
         pin = buf_dev.type == "cpu" and dev.type == "cuda"
-        self.x = torch.zeros((self.T, self.E, obs_dim), dtype=torch.float32, device=buf_dev, pin_memory=pin)
+        try:
+            self.x = torch.zeros((self.T, self.E, obs_dim), dtype=torch.float32, device=buf_dev, pin_memory=pin)
+        except RuntimeError:
+            self.x = torch.zeros((self.T, self.E, obs_dim), dtype=torch.float32, device=buf_dev, pin_memory=False)
         self.m = torch.zeros((self.T, self.E, n_actions), dtype=torch.bool, device=dev)
         self.a = torch.zeros((self.T, self.E), dtype=torch.long, device=dev)
         self.lp = torch.zeros((self.T, self.E), dtype=torch.float32, device=dev)
