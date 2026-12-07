@@ -276,6 +276,11 @@ class Policy(nn.Module):
             if "macro_ctx" in self.g
             else None
         )
+        self.glob_bosses_seen: ZeroLinear | None = (
+            ZeroLinear(self.g["bosses_seen"][2], 2 * d)
+            if "bosses_seen" in self.g
+            else None
+        )
         self.tactical: TacticalEncoder | None = (
             TacticalEncoder(d, self.actions)
             if ("play_preview" in self.g and "tactical_ctx" in self.g)
@@ -368,6 +373,8 @@ class Policy(nn.Module):
             h0 = h0 + self.glob_deck_stats(symlog(self.part(x, "deck_stats").reshape(bsz, -1)))
         if self.glob_macro is not None:
             h0 = h0 + self.glob_macro(symlog(self.part(x, "macro_ctx")[:, 0]))
+        if self.glob_bosses_seen is not None:
+            h0 = h0 + self.glob_bosses_seen(self.part(x, "bosses_seen")[:, 0])
         if self.tactical is not None:
             pp_tact = self.part(x, "play_preview")
             tc_tact = self.part(x, "tactical_ctx")[:, 0]

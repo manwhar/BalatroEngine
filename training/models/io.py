@@ -205,6 +205,7 @@ def load_checkpoint(
     allowed_missing_prefixes = (
         "glob_deck_stats.",
         "glob_macro.",
+        "glob_bosses_seen.",
         "tactical.",
         "rust_mask.",
         "shop_preview.",

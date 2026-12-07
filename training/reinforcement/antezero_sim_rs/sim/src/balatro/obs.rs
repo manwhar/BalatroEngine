@@ -16,7 +16,7 @@ use super::tactical_preview::{
 	N_HAND_TYPES, PLAY_MASKS_F, PLAY_PREVIEW_F, TACTICAL_CTX_F, write_tactical_preview,
 };
 use crate::card::{AnyCard, Card, Kind, PlayingCard, SuitTest};
-use crate::data::{ALL_VOUCHERS, BlindKind, Center, Edition, Enhancement, HandType, Joker, Suit};
+use crate::data::{ALL_BLINDS, ALL_VOUCHERS, BlindKind, Center, Edition, Enhancement, HandType, Joker, Suit};
 use crate::game::{BlindSlot, Game, State};
 use crate::num;
 use crate::obs::{BuildPreview, unseen_pool};
@@ -46,6 +46,8 @@ const TARGET_F: usize = N_JOKER_KEYS + 3;
 const ROUND_CTX_F: usize = 46 + N_VOUCHER_KEYS + 1;
 /// Full-deck and remaining-deck summary statistics (`2 × 103` floats).
 pub const DECK_STATS_F: usize = 103;
+/// Binary indicators for every boss blind already seen in the current run (`1 × 31` floats).
+pub const BOSSES_SEEN_F: usize = 31;
 /// The length of the selection observation: `RLBalatro`'s preview of the
 /// hand cards toggled into the selection.
 ///
@@ -67,7 +69,7 @@ pub const SEL_F: usize = 8 + 12 + MAX_HAND;
 /// (cards selected) are 0 because no card is ever selected, see [`SEL_F`];
 /// scalar 32 (play blocked) is only set between the events of a draw, and
 /// scalar 46 (inflation) only in challenge runs, which are not simulated.
-pub const OBS_GROUPS: [(&str, usize, usize); 29] = [
+pub const OBS_GROUPS: [(&str, usize, usize); 30] = [
 	("scalars", 1, SCALAR_F),
 	("hand_levels", 12, HAND_LEVEL_F),
 	("hand", MAX_HAND, CARD_F),
@@ -97,6 +99,7 @@ pub const OBS_GROUPS: [(&str, usize, usize); 29] = [
 	("pack_preview", MAX_PACK, ITEM_PREVIEW_F),
 	("joker_preview", MAX_JOKERS, ITEM_PREVIEW_F),
 	("cons_preview", MAX_CONS, ITEM_PREVIEW_F),
+	("bosses_seen", 1, BOSSES_SEEN_F),
 ];
 
 /// The length of the observation: the sum of [`OBS_GROUPS`].
@@ -109,7 +112,7 @@ pub const OBS_SIZE: usize = {
 	}
 	total
 };
-const _: () = assert!(OBS_SIZE == 9144);
+const _: () = assert!(OBS_SIZE == 9175);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlayingZone {
@@ -494,7 +497,22 @@ pub(super) fn write_obs_with_cache(
 	let (play_out, rest) = out[preview_off..shop_pv_off].split_at_mut(tactical_off - preview_off);
 	let (ctx_out, masks_out) = rest.split_at_mut(masks_off - tactical_off);
 	write_tactical_preview(g, ox.hide, play_out, ctx_out, masks_out);
-	write_shop_previews(g, ox.hide, preview_cache, &mut out[shop_pv_off..OBS_SIZE]);
+	let bosses_off = OBS_SIZE - BOSSES_SEEN_F;
+	write_shop_previews(g, ox.hide, preview_cache, &mut out[shop_pv_off..bosses_off]);
+	write_bosses_seen(g, &mut out[bosses_off..OBS_SIZE]);
+}
+
+/// Writes binary `1.0` flags for every boss blind already seen in the current run.
+fn write_bosses_seen(g: &Game, out: &mut [f32]) {
+	out.fill(0.0);
+	for b in ALL_BLINDS {
+		if g.blind_select.bosses_used[b] > 0 {
+			let idx = usize::from(blind_id(b));
+			if idx < out.len() {
+				out[idx] = 1.0;
+			}
+		}
+	}
 }
 
 /// Writes the two `deck_stats` rows (`full` owned deck, then `remaining` unseen/draw pile).
