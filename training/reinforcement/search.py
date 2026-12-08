@@ -855,9 +855,13 @@ class BatchedSearchEngine:
                         hands_left = float(raw_np[i, sc_off + 13])
                         conflict = self._has_hand1_dna_sixth_conflict(raw_np[i], self.gmap)
                         greedy_pks = [int(p) for p in g_pk_np[i] if int(p) >= 0]
-                        chose_nonlethal_play = ga in _PLAY_ANY_IDS
+                        # Only override on LAST HAND (`hands_left <= 1`) or accidental generic `ACT_PLAY`.
+                        # Never override intentional declared non-lethal `PLAY_*` on hands_left >= 2
+                        # (strong policies intentionally play non-lethal hands to farm Green Joker,
+                        # Ride the Bus, Vagabond, Wee/Square Joker, Blue Seal, or Gold Cards).
+                        chose_generic_play = (ga == _PLAY_ID)
                         if (hands_left <= 1.5 and not conflict) or (
-                            chose_nonlethal_play and not (conflict and len(greedy_pks) == 1)
+                            chose_generic_play and not (conflict and len(greedy_pks) == 1)
                         ):
                             self.lethal_guard_fixes += 1
                             self.overrides += 1
@@ -1671,7 +1675,7 @@ class BatchedSearchEngine:
                     is_bs_skip = bool(mask_np[gi, _SELECT_BLIND_ID] and mask_np[gi, _SKIP_BLIND_ID])
                     ranked = sorted(
                         range(len(cands)),
-                        key=lambda ci: s1_q[ci] + 0.025 * float(lp_np[gi, cands[ci].action]),
+                        key=lambda ci: s1_q[ci] + 0.06 * float(lp_np[gi, cands[ci].action]),
                         reverse=True,
                     )
                     best_s1_ci = ranked[0]
@@ -1785,10 +1789,19 @@ class BatchedSearchEngine:
                 else:
                     s1_scores = [
                         (best_q[k][ci] if best_q[k][ci] > -1e8 else float(pwin_np[gi]))
-                        + 0.025 * float(lp_np[gi, cands[ci].action])
+                        + 0.06 * float(lp_np[gi, cands[ci].action])
                         for ci in range(len(cands))
                     ]
                     best_ci = max(range(len(cands)), key=lambda ci: s1_scores[ci])
+                    # Require a clear prior-regularized margin over greedy (stricter when build already clears boss)
+                    p_boss_now = 0.0
+                    if "shop_cap_ctx" in self.gmap:
+                        sp_off = self.gmap["shop_cap_ctx"][0]
+                        if float(raw_np[gi, sp_off]) > 0.5:
+                            p_boss_now = float(raw_np[gi, sp_off + 3])
+                    req_margin = 0.025 if p_boss_now >= 0.70 else 0.010
+                    if best_ci != greedy_ci and s1_scores[best_ci] < s1_scores[greedy_ci] + req_margin:
+                        best_ci = greedy_ci
                     if best_ci != greedy_ci and best_ci in verified_q[k] and greedy_ci in verified_q[k]:
                         if verified_q[k][best_ci] < verified_q[k][greedy_ci] + 0.015:
                             best_ci = greedy_ci

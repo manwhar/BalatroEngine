@@ -39,8 +39,9 @@ def update_kl_controller(cfg, update: int, kl: float, kl_ctl: dict) -> float:
     if cfg.target_kl > 0 and not np.isnan(kl):
         kl_ctl["ema"] = kl if kl_ctl["ema"] is None else (1.0 - cfg.kl_ema) * kl_ctl["ema"] + cfg.kl_ema * kl
         if update >= cfg.kl_start:
+            kl_min = float(getattr(cfg, "kl_min_factor", 0.25))
             if kl_ctl["ema"] > cfg.kl_high * cfg.target_kl:
-                kl_ctl["m"] *= 1.0 - cfg.kl_step
+                kl_ctl["m"] = max(kl_min, kl_ctl["m"] * (1.0 - cfg.kl_step))
             elif kl_ctl["ema"] < cfg.kl_low * cfg.target_kl:
                 kl_ctl["m"] = min(cfg.kl_max_factor, kl_ctl["m"] * (1.0 + cfg.kl_step))
     return float(kl_ctl["m"])

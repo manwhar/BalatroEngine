@@ -45,14 +45,14 @@ def default_combo_weights(
     stake_weights: Sequence[float] = DEFAULT_STAKE_WEIGHTS,
     emphasize_hard_decks: bool = True,
 ) -> dict[str, list[float]]:
-    """Returns `(deck, stake)` weights across all stakes (3x Black, 2.5x Plasma, 2x Nebula)."""
+    """Returns `(deck, stake)` weights across all stakes (4x Black, 2.2x Nebula, 1.8x Plasma)."""
     row = [float(w) for w in stake_weights]
     if emphasize_hard_decks:
         return {
             "default": row,
-            "b_black": [3.0 * w for w in row],
-            "b_plasma": [2.5 * w for w in row],
-            "b_nebula": [2.0 * w for w in row],
+            "b_black": [4.0 * w for w in row],
+            "b_nebula": [2.2 * w for w in row],
+            "b_plasma": [1.8 * w for w in row],
         }
     return {"default": row}
 
@@ -239,6 +239,7 @@ class RLConfig:
     kl_high: float = 1.25
     kl_low: float = 0.75
     kl_step: float = 0.03
+    kl_min_factor: float = 0.25
     kl_max_factor: float = 2.0
     kl_ema: float = 0.1
 
@@ -398,7 +399,7 @@ class ExItConfig:
     ppo_num_envs: int = 512
     ppo_num_steps: int = 64
     ppo_minibatch_size: int = 4096
-    ppo_microbatch_size: int = 4096
+    ppo_microbatch_size: int = 1024
     ppo_lr: float = 1.5e-5
     ppo_gae_lambda: float = 0.98
     ppo_anchor_kl: float = 0.05
