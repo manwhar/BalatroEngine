@@ -374,15 +374,22 @@ end
 -- ==========================================
 
 local VANILLA_SUIT_ORIGINAL = {Diamonds = 0.001, Clubs = 0.002, Hearts = 0.003, Spades = 0.004}
-local function vanilla_suit_original(v)
-    if SMODS and SMODS.Suits then
-        for k, suit in pairs(SMODS.Suits) do
-            if VANILLA_SUIT_ORIGINAL[k] and suit.suit_nominal == v then
-                return VANILLA_SUIT_ORIGINAL[k]
+local function vanilla_suit_original(v, suit_name)
+    if v and v ~= 0 then
+        if SMODS and SMODS.Suits then
+            for k, suit in pairs(SMODS.Suits) do
+                if VANILLA_SUIT_ORIGINAL[k] and (suit.suit_nominal == v or VANILLA_SUIT_ORIGINAL[k] == v) then
+                    return VANILLA_SUIT_ORIGINAL[k]
+                end
+            end
+        end
+        for _, orig in pairs(VANILLA_SUIT_ORIGINAL) do
+            if orig == v then
+                return v
             end
         end
     end
-    return v
+    return VANILLA_SUIT_ORIGINAL[suit_name] or 0.004
 end
 
 local function edition_of(c)
@@ -416,7 +423,7 @@ local function card_info(c)
         t.bonus = c.ability and c.ability.bonus or 0
         t.perma_bonus = c.ability and c.ability.perma_bonus or 0
         t.times_played = c.base and c.base.times_played or 0
-        t.suit_nominal_original = vanilla_suit_original(c.base and c.base.suit_nominal_original or 0.004)
+        t.suit_nominal_original = vanilla_suit_original(c.base and c.base.suit_nominal_original, t.suit)
     end
     t.base_cost = c.base_cost or 0
     t.extra_cost = c.extra_cost or 0
