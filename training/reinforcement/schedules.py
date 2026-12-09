@@ -37,7 +37,8 @@ def update_ent_controller(cfg, update: int, ent: float, ent_ctl: dict) -> float:
 def update_kl_controller(cfg, update: int, kl: float, kl_ctl: dict) -> float:
     """Scales learning rate multiplier based on approx-KL EMA relative to `target_kl`."""
     if cfg.target_kl > 0 and not np.isnan(kl):
-        kl_ctl["ema"] = kl if kl_ctl["ema"] is None else (1.0 - cfg.kl_ema) * kl_ctl["ema"] + cfg.kl_ema * kl
+        kl_obs = min(float(kl), 5.0 * float(cfg.target_kl))
+        kl_ctl["ema"] = kl_obs if kl_ctl["ema"] is None else (1.0 - cfg.kl_ema) * kl_ctl["ema"] + cfg.kl_ema * kl_obs
         if update >= cfg.kl_start:
             kl_min = float(getattr(cfg, "kl_min_factor", 0.25))
             if kl_ctl["ema"] > cfg.kl_high * cfg.target_kl:

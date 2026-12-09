@@ -4,13 +4,13 @@
 use std::iter;
 use std::sync::OnceLock;
 
-use crate::card::{Ability, Card, Kind};
+use crate::card::{Ability, Card, Kind, SuitTest};
 use crate::data::{
 	ALL_BACKS, ALL_BLINDS, ALL_BOOSTERS, ALL_JOKERS, ALL_PLANETS, ALL_SPECTRALS, ALL_TAGS,
 	ALL_TAROTS, ALL_VOUCHERS, Back, BlindKind, Booster, CENTER_COUNT, Center, Enhancement, Joker,
-	Spectral, TagKind, Tarot, Voucher,
+	Spectral, Suit, TagKind, Tarot, Voucher,
 };
-use crate::game::Game;
+use crate::game::{Game, State};
 use crate::num;
 
 pub(super) const N_JOKER_KEYS: usize = ALL_JOKERS.len();
@@ -152,7 +152,7 @@ pub(super) fn voucher_alpha(v: Voucher) -> usize {
 
 /// Static + dynamic `(extra0, extra1)` features (`f[17]`, `f[18]`) matching
 /// `RLBalatro`'s card features.
-pub(super) fn card_extras(card: &Card) -> (f32, f32) {
+pub(super) fn card_extras(g: &Game, card: &Card) -> (f32, f32) {
 	let ab = &card.ab;
 	match card.kind {
 		Kind::Booster(b) => (f32::from(b.def().extra), 0.0),
@@ -160,7 +160,16 @@ pub(super) fn card_extras(card: &Card) -> (f32, f32) {
 		Kind::Planet(_) => (0.0, 0.0),
 		Kind::Tarot(t) => match t {
 			Tarot::Hermit => (20.0, 0.0),
-			Tarot::Temperance => (50.0, 0.0),
+			Tarot::Temperance => {
+				let temp_val: f64 = g
+					.areas
+					.jokers
+					.iter()
+					.map(|j| j.core.sell_cost)
+					.sum::<f64>()
+					.min(50.0);
+				(num::feat(temp_val), 0.0)
+			}
 			Tarot::WheelOfFortune => (4.0, 0.0),
 			_ => (0.0, 0.0),
 		},
@@ -396,6 +405,44 @@ pub(super) fn joker_live(g: &Game, card: &Card) -> (f32, f32) {
 		| J::Glass
 		| J::HitTheRoad
 		| J::Ramen => (num::feat(ab.x_mult), 0.0),
+		J::Dna | J::SixthSense => (
+			if g.flow.state == State::SelectingHand && g.round.hands_played < 0.5 {
+				1.0
+			} else {
+				0.0
+			},
+			0.0,
+		),
+		J::Trading | J::Burnt => (
+			if g.flow.state == State::SelectingHand
+				&& g.round.discards_used < 0.5
+				&& g.round.discards_left >= 1.0
+			{
+				1.0
+			} else {
+				0.0
+			},
+			0.0,
+		),
+		J::Acrobat | J::Dusk => (
+			if g.flow.state == State::SelectingHand && g.round.hands_left <= 1.5 {
+				1.0
+			} else {
+				0.0
+			},
+			0.0,
+		),
+		J::Vagabond => (if g.run.dollars <= 4.0 { 1.0 } else { 0.0 }, 0.0),
+		J::Blackboard => {
+			let smeared = g.areas.has_joker(Joker::Smeared);
+			let all_black = g.flow.state == State::SelectingHand
+				&& !g.areas.hand.cards.is_empty()
+				&& g.areas.hand.cards.iter().all(|pc| {
+					pc.is_suit(Suit::Spades, SuitTest::Scoring, smeared)
+						|| pc.is_suit(Suit::Clubs, SuitTest::Scoring, smeared)
+				});
+			(if all_black { 1.0 } else { 0.0 }, 0.0)
+		}
 		_ => (0.0, 0.0),
 	}
 }

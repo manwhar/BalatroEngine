@@ -389,10 +389,11 @@ pub(super) fn rank_plays(v: &Game) -> Vec<CardMask> {
 	} else {
 		1
 	};
+	let plasma = v.setup.back == crate::data::Back::Plasma;
 	let mut plays = Vec::new();
 	CardMask::for_each_subset(nh, Hand::HIGHLIGHT_LIMIT, |m| {
 		if m.contains_all(forced) && m.fits(nh) && m.len() >= min {
-			plays.push(rough_score(&v.areas, &v.blind, &v.hands, m, flags));
+			plays.push(rough_score(&v.areas, &v.blind, &v.hands, m, flags, plasma));
 		}
 	});
 	let mut out = shortlist(plays, PREVIEW_PLAYS);
@@ -511,7 +512,7 @@ fn best_typed(scratch: &mut Scratch, v: &Game) -> (f64, Option<HandType>) {
 		{
 			best = (
 				s,
-				rough_score(&v.areas, &v.blind, &v.hands, m, flags)
+				rough_score(&v.areas, &v.blind, &v.hands, m, flags, v.setup.back == crate::data::Back::Plasma)
 					.core
 					.map(|(hand, _)| hand),
 			);

@@ -5,10 +5,10 @@
 //! keeping offsets `0..8928` unchanged while strictly enforcing zero-peeking and
 //! `hide_face_down` hygiene.
 
-use super::obs::{MAX_CONS, MAX_JOKERS, MAX_PACK, MAX_SHOP, MAX_VOUCH};
-use crate::card::CardLike;
+use super::obs::{MAX_BOOST, MAX_CONS, MAX_JOKERS, MAX_PACK, MAX_SHOP, MAX_VOUCH};
+use crate::card::{AnyCard, CardLike};
 use crate::data::{Edition, Joker};
-use crate::game::Game;
+use crate::game::{BlindSlot, Game, State};
 use crate::joker::{Op, Pass, Special, order_role};
 use crate::num;
 use crate::obs::{BuildPreview, ItemZone, PREVIEW_TOK, build_preview};
@@ -17,15 +17,58 @@ use crate::obs::{BuildPreview, ItemZone, PREVIEW_TOK, build_preview};
 pub const SHOP_CAP_CTX_F: usize = 16;
 /// Columns per item slot preview (`[gain, ratio, p_clear, mark]`).
 pub const ITEM_PREVIEW_F: usize = PREVIEW_TOK;
+/// Economy consequence context & item feature widths (`Phase E1`).
+pub const SHOP_ECON_CTX_F: usize = 16;
+pub const SHOP_ECON_ITEM_F: usize = 6;
+pub const BOOSTER_ECON_F: usize = 6;
+pub const JOKER_ECON_F: usize = 4;
+pub const SHOP_ECON_TOTAL_F: usize = SHOP_ECON_CTX_F
+	+ MAX_SHOP * SHOP_ECON_ITEM_F
+	+ MAX_BOOST * BOOSTER_ECON_F
+	+ MAX_JOKERS * JOKER_ECON_F;
 
-/// Detects obvious sub-optimal joker ordering in O(nj) without breaking `BuildPreview` caching:
-/// an additive `+Mult` / Holographic joker sitting right of a multiplicative `xMult` / Polychrome
-/// joker, or `Blueprint` in the rightmost slot / `Brainstorm` copying a non-additive/mult slot at slot 0.
+#[inline]
+fn interest_bracket(dollars: f64, cap: f64) -> f64 {
+	let c = cap.max(0.0);
+	(dollars.clamp(0.0, c) / 5.0).floor()
+}
+
+/// Resolves the non-copy joker target of a `Blueprint`/`Brainstorm` at `idx` (handles chains).
+fn resolve_copy_target(jokers: &[crate::card::Card], start: usize) -> Option<Joker> {
+	let nj = jokers.len();
+	let mut cur = start;
+	let mut visited = 0u32;
+	while cur < nj && (visited & (1u32 << cur)) == 0 {
+		visited |= 1u32 << cur;
+		let j = jokers[cur].joker()?;
+		if jokers[cur].core.debuff {
+			return None;
+		}
+		match j {
+			Joker::Blueprint => cur += 1,
+			Joker::Brainstorm => cur = 0,
+			_ => return Some(j),
+		}
+	}
+	None
+}
+
+/// Detects sub-optimal joker ordering in O(nj) without breaking `BuildPreview` caching:
+/// - `+Mult` / Holographic sitting right of `xMult` / Polychrome
+/// - `Blueprint` at rightmost / `Brainstorm` at leftmost
+/// - `BlindSelect` with `Burglar`/`Cartomancer`/`Marble` not copied by active `Blueprint`/`Brainstorm`
+/// - `Shop` with `Perkeo` (+ held consumable) not copied by active `Blueprint`/`Brainstorm`
 fn structural_order_suboptimal(g: &Game) -> f32 {
 	let jokers = &g.areas.jokers;
 	if jokers.len() < 2 {
 		return 0.0;
 	}
+	let mut has_burglar = false;
+	let mut has_cartomancer = false;
+	let mut has_marble = false;
+	let mut has_perkeo = false;
+	let mut copiers: Vec<usize> = Vec::new();
+
 	let mut seen_mul = false;
 	for (i, c) in jokers.iter().enumerate() {
 		let Some(j) = c.joker() else {
@@ -38,7 +81,19 @@ fn structural_order_suboptimal(g: &Game) -> f32 {
 			{
 				return 1.0;
 			}
+			if !c.core.debuff {
+				copiers.push(i);
+			}
 			continue;
+		}
+		if !c.core.debuff {
+			match j {
+				Joker::Burglar => has_burglar = true,
+				Joker::Cartomancer => has_cartomancer = true,
+				Joker::Marble => has_marble = true,
+				Joker::Perkeo => has_perkeo = true,
+				_ => {}
+			}
 		}
 		let is_mul = c.core.edition == Some(Edition::Polychrome)
 			|| matches!(role.mult, Some((Pass::Main, Op::Mul)));
@@ -50,6 +105,38 @@ fn structural_order_suboptimal(g: &Game) -> f32 {
 		}
 		if is_mul {
 			seen_mul = true;
+		}
+	}
+
+	if !copiers.is_empty() {
+		match g.flow.state {
+			State::BlindSelect => {
+				let want_cart = has_cartomancer
+					&& num::float(g.areas.consumables.len()) < g.areas.limits.consumables.limit;
+				if has_burglar || want_cart || has_marble {
+					for &ci in &copiers {
+						let ok = match resolve_copy_target(jokers, ci) {
+							Some(Joker::Burglar) => true,
+							Some(Joker::Cartomancer) => want_cart && !has_burglar,
+							Some(Joker::Marble) => !has_burglar && !want_cart,
+							_ => false,
+						};
+						if !ok {
+							return 1.0;
+						}
+					}
+				}
+			}
+			State::Shop => {
+				if has_perkeo && !g.areas.consumables.is_empty() {
+					for &ci in &copiers {
+						if resolve_copy_target(jokers, ci) != Some(Joker::Perkeo) {
+							return 1.0;
+						}
+					}
+				}
+			}
+			_ => {}
 		}
 	}
 	0.0
@@ -173,6 +260,158 @@ pub(super) fn write_shop_previews(
 	);
 }
 
+/// Writes `shop_econ_ctx` (`16`), `shop_econ_items` (`8×6`), `booster_econ` (`4×6`),
+/// and `joker_econ` (`20×4`) into `out` (`168` floats total). Emits exact zeros
+/// outside `Shop | BlindSelect | OpenPack` and when `hide_face_down` observes a face-down joker.
+pub(super) fn write_shop_econ(g: &Game, hide_face_down: bool, out: &mut [f32]) {
+	out[..SHOP_ECON_TOTAL_F].fill(0.0);
+	let in_macro = matches!(g.flow.state, State::Shop | State::BlindSelect) || g.pack.open.is_some();
+	if !in_macro || (hide_face_down && g.areas.jokers.iter().any(|j| j.core.face_down)) {
+		return;
+	}
+
+	let (ctx_out, rest) = out[..SHOP_ECON_TOTAL_F].split_at_mut(SHOP_ECON_CTX_F);
+	let (shop_out, rest) = rest.split_at_mut(MAX_SHOP * SHOP_ECON_ITEM_F);
+	let (boost_out, joker_out) = rest.split_at_mut(MAX_BOOST * BOOSTER_ECON_F);
+
+	let dollars = g.run.dollars;
+	let cap = g.run.interest_cap.max(0.0);
+	let cur_bracket = interest_bracket(dollars, cap);
+	let spendable = dollars - g.run.bankrupt_at;
+	let reroll_cost = g.shop.reroll_cost;
+	let post_reroll = dollars - reroll_cost;
+	let post_reroll_bracket = interest_bracket(post_reroll, cap);
+	let to_next = if dollars < cap {
+		5.0 - dollars.max(0.0).rem_euclid(5.0)
+	} else {
+		0.0
+	};
+
+	let aff_boosters = if g.shop.open {
+		g.areas
+			.shop_boosters
+			.iter()
+			.take(MAX_BOOST)
+			.filter(|c| c.core.cost <= 0.0 || spendable >= c.core.cost)
+			.count()
+	} else {
+		0
+	};
+	let aff_shop = if g.shop.open {
+		g.areas
+			.shop_jokers
+			.iter()
+			.take(MAX_SHOP)
+			.filter(|c| {
+				let cost = c.core().cost;
+				cost <= 0.0 || spendable >= cost
+			})
+			.count()
+	} else {
+		0
+	};
+	let rental_cnt = g.areas.jokers.iter().filter(|j| j.ab.rental).count();
+	let perish_le2 = g
+		.areas
+		.jokers
+		.iter()
+		.filter(|j| j.ab.perishable() && !j.core.debuff && j.ab.perish_tally() <= 2.0)
+		.count();
+
+	ctx_out[0] = 1.0;
+	ctx_out[1] = num::feat((dollars / 25.0).clamp(-1.0, 4.0));
+	ctx_out[2] = num::feat(cur_bracket / 5.0);
+	ctx_out[3] = num::feat((reroll_cost / 10.0).clamp(0.0, 4.0));
+	ctx_out[4] = if post_reroll_bracket < cur_bracket { 1.0 } else { 0.0 };
+	ctx_out[5] = if post_reroll >= cap { 1.0 } else { 0.0 };
+	ctx_out[6] = num::feat((post_reroll / 25.0).clamp(-1.0, 4.0));
+	ctx_out[7] = num::feat((to_next / 5.0).clamp(0.0, 1.0));
+	ctx_out[8] = num::feat(((spendable - dollars).max(0.0) / 20.0).clamp(0.0, 2.0));
+	ctx_out[9] = if num::float(g.areas.jokers.len()) >= g.areas.limits.jokers.limit {
+		1.0
+	} else {
+		0.0
+	};
+	ctx_out[10] = if num::float(g.areas.consumables.len()) >= g.areas.limits.consumables.limit {
+		1.0
+	} else {
+		0.0
+	};
+	ctx_out[11] = num::feat(num::float(aff_boosters) / 4.0);
+	ctx_out[12] = num::feat(num::float(aff_shop) / 8.0);
+	ctx_out[13] = num::feat((num::float(rental_cnt) / 5.0).clamp(0.0, 2.0));
+	ctx_out[14] = num::feat((num::float(perish_le2) / 5.0).clamp(0.0, 2.0));
+	ctx_out[15] = if g.blind_select.on_deck == Some(BlindSlot::Boss) {
+		1.0
+	} else {
+		0.0
+	};
+
+	if g.shop.open {
+		for (i, item) in g.areas.shop_jokers.iter().take(MAX_SHOP).enumerate() {
+			let cost = item.core().cost;
+			let post_d = dollars - cost;
+			let d_bracket = interest_bracket(post_d, cap) - cur_bracket;
+			let flag = if hide_face_down && item.core().face_down {
+				0.0
+			} else if let AnyCard::Card(cc) = item {
+				if cc.ab.rental {
+					1.0
+				} else if cc.ab.perishable() {
+					0.5
+				} else {
+					0.0
+				}
+			} else {
+				0.0
+			};
+			let row = &mut shop_out[i * SHOP_ECON_ITEM_F..(i + 1) * SHOP_ECON_ITEM_F];
+			row[0] = 1.0;
+			row[1] = if cost <= 0.0 || spendable >= cost { 1.0 } else { 0.0 };
+			row[2] = num::feat((post_d / 25.0).clamp(-1.0, 4.0));
+			row[3] = num::feat(d_bracket / 5.0);
+			row[4] = if post_d >= cap { 1.0 } else { 0.0 };
+			row[5] = flag;
+		}
+		for (i, b) in g.areas.shop_boosters.iter().take(MAX_BOOST).enumerate() {
+			let cost = b.core.cost;
+			let post_d = dollars - cost;
+			let d_bracket = interest_bracket(post_d, cap) - cur_bracket;
+			let row = &mut boost_out[i * BOOSTER_ECON_F..(i + 1) * BOOSTER_ECON_F];
+			row[0] = 1.0;
+			row[1] = if cost <= 0.0 || spendable >= cost { 1.0 } else { 0.0 };
+			row[2] = num::feat((post_d / 25.0).clamp(-1.0, 4.0));
+			row[3] = num::feat(d_bracket / 5.0);
+			row[4] = if post_d >= cap { 1.0 } else { 0.0 };
+			row[5] = num::feat((cost / 10.0).clamp(0.0, 2.0));
+		}
+	}
+
+	for (i, j) in g.areas.jokers.iter().take(MAX_JOKERS).enumerate() {
+		let row = &mut joker_out[i * JOKER_ECON_F..(i + 1) * JOKER_ECON_F];
+		row[0] = 1.0;
+		let eternal = j.ab.eternal();
+		let d_bracket = if eternal {
+			0.0
+		} else {
+			interest_bracket(dollars + j.core.sell_cost, cap) - cur_bracket
+		};
+		row[1] = num::feat(d_bracket / 5.0);
+		row[2] = if j.ab.rental && !eternal { 1.0 } else { 0.0 };
+		row[3] = if !eternal && j.ab.perishable() {
+			if j.ab.perish_tally() <= 1.0 {
+				1.0
+			} else if j.ab.perish_tally() <= 2.0 {
+				0.5
+			} else {
+				0.0
+			}
+		} else {
+			0.0
+		};
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use crate::balatro::{
@@ -211,7 +450,7 @@ mod tests {
 
 	#[test]
 	fn obs_layout_offsets_9144() {
-		assert_eq!(OBS_SIZE, 9144);
+		assert_eq!(OBS_SIZE, 9343);
 		assert_eq!(group_off("play_masks"), (8640, 12, 24));
 		assert_eq!(group_off("shop_cap_ctx"), (8928, 1, 16));
 		assert_eq!(group_off("shop_preview"), (8944, 8, 4));
@@ -219,6 +458,70 @@ mod tests {
 		assert_eq!(group_off("pack_preview"), (8992, 8, 4));
 		assert_eq!(group_off("joker_preview"), (9024, 20, 4));
 		assert_eq!(group_off("cons_preview"), (9104, 10, 4));
+		assert_eq!(group_off("bosses_seen"), (9144, 1, 31));
+		assert_eq!(group_off("shop_econ_ctx"), (9175, 1, 16));
+		assert_eq!(group_off("shop_econ_items"), (9191, 8, 6));
+		assert_eq!(group_off("booster_econ"), (9239, 4, 6));
+		assert_eq!(group_off("joker_econ"), (9263, 20, 4));
+	}
+
+	#[test]
+	fn shop_econ_encodes_interest_breaks_boosters_and_rentals() {
+		let mut gs = shop_game();
+		gs.run.dollars = 27.0;
+		gs.run.interest_cap = 25.0;
+		gs.shop.reroll_cost = 5.0;
+		gs.inject(Inject::joker(Joker::Joker));
+		gs.areas.jokers[0].ab.rental = true;
+		gs.areas.jokers[0].core.sell_cost = 3.0;
+		// Put a $5 joker in shop slot 0 (drops $27 -> $22, losing 1 interest bracket!)
+		if !gs.areas.shop_jokers.is_empty() {
+			match &mut gs.areas.shop_jokers[0] {
+				AnyCard::Card(c) => {
+					c.core.cost = 5.0;
+					c.ab.rental = true;
+				}
+				AnyCard::Playing(c) => c.core.cost = 5.0,
+			}
+		}
+
+		let mut env = BalEnv::new(BalConfig {
+			hide_face_down: true,
+			..BalConfig::default()
+		});
+		env.load_game(gs.clone(), false);
+		let mut obs = vec![0.0f32; OBS_SIZE];
+		let (mut sel, mut mask, mut sp, mut hc) =
+			([0.0f32; SEL_F], [0u8; N_ACTIONS], [0i32; N_SEL_VERBS * 3], [0i32; HS_CTX]);
+		env.write_all_obs(&mut obs, &mut sel, &mut mask, &mut sp, &mut hc);
+
+		let ctx = &obs[9175..9191];
+		assert_eq!(ctx[0], 1.0);
+		assert!((ctx[2] - 1.0).abs() < 1e-5, "at $27 bracket should be 5/5=1.0");
+		assert_eq!(ctx[4], 1.0, "$5 reroll drops $27 -> $22 -> breaks interest bracket");
+		assert_eq!(ctx[5], 0.0, "$22 < $25 cap");
+		assert!((ctx[13] - 0.2).abs() < 1e-5, "1 rental joker -> 1/5 = 0.2");
+
+		if !gs.areas.shop_jokers.is_empty() {
+			let s0 = &obs[9191..9197];
+			assert_eq!(s0[0], 1.0);
+			assert_eq!(s0[1], 1.0, "affordable");
+			assert!((s0[3] - (-0.2)).abs() < 1e-5, "buying drops 1 bracket -> -1/5");
+		}
+		if !gs.areas.shop_boosters.is_empty() {
+			let b0 = &obs[9239..9245];
+			assert_eq!(b0[0], 1.0);
+			assert_eq!(b0[1], 1.0, "booster affordable at $27");
+		}
+		let j0 = &obs[9263..9267];
+		assert_eq!(j0[0], 1.0);
+		assert_eq!(j0[2], 1.0, "owned joker 0 rental flag");
+
+		// Face-down joker zeros shop_econ under hide_face_down = true.
+		gs.areas.jokers[0].core.face_down = true;
+		env.load_game(gs, false);
+		env.write_all_obs(&mut obs, &mut sel, &mut mask, &mut sp, &mut hc);
+		assert!(obs[9175..OBS_SIZE].iter().all(|&v| v == 0.0));
 	}
 
 	#[test]

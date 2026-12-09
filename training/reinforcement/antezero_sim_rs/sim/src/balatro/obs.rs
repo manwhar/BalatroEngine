@@ -11,7 +11,10 @@ use super::ids::{
 	joker_live, tag_id, voucher_alpha,
 };
 use super::macro_ctx::{MACRO_CTX_F, write_macro_ctx};
-use super::shop_preview::{ITEM_PREVIEW_F, SHOP_CAP_CTX_F, write_shop_previews};
+use super::shop_preview::{
+	BOOSTER_ECON_F, ITEM_PREVIEW_F, JOKER_ECON_F, SHOP_CAP_CTX_F, SHOP_ECON_CTX_F,
+	SHOP_ECON_ITEM_F, SHOP_ECON_TOTAL_F, write_shop_econ, write_shop_previews,
+};
 use super::tactical_preview::{
 	N_HAND_TYPES, PLAY_MASKS_F, PLAY_PREVIEW_F, TACTICAL_CTX_F, write_tactical_preview,
 };
@@ -69,7 +72,7 @@ pub const SEL_F: usize = 8 + 12 + MAX_HAND;
 /// (cards selected) are 0 because no card is ever selected, see [`SEL_F`];
 /// scalar 32 (play blocked) is only set between the events of a draw, and
 /// scalar 46 (inflation) only in challenge runs, which are not simulated.
-pub const OBS_GROUPS: [(&str, usize, usize); 30] = [
+pub const OBS_GROUPS: [(&str, usize, usize); 34] = [
 	("scalars", 1, SCALAR_F),
 	("hand_levels", 12, HAND_LEVEL_F),
 	("hand", MAX_HAND, CARD_F),
@@ -100,6 +103,10 @@ pub const OBS_GROUPS: [(&str, usize, usize); 30] = [
 	("joker_preview", MAX_JOKERS, ITEM_PREVIEW_F),
 	("cons_preview", MAX_CONS, ITEM_PREVIEW_F),
 	("bosses_seen", 1, BOSSES_SEEN_F),
+	("shop_econ_ctx", 1, SHOP_ECON_CTX_F),
+	("shop_econ_items", MAX_SHOP, SHOP_ECON_ITEM_F),
+	("booster_econ", MAX_BOOST, BOOSTER_ECON_F),
+	("joker_econ", MAX_JOKERS, JOKER_ECON_F),
 ];
 
 /// The length of the observation: the sum of [`OBS_GROUPS`].
@@ -112,7 +119,7 @@ pub const OBS_SIZE: usize = {
 	}
 	total
 };
-const _: () = assert!(OBS_SIZE == 9175);
+const _: () = assert!(OBS_SIZE == 9343);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlayingZone {
@@ -215,6 +222,7 @@ fn playing_card_features(c: &PlayingCard, f: &mut [f32], x: &ObsCtx, zone: Playi
 		f[17] = 4.0;
 	}
 	f[19] = num::feat(f64::from(c.times_played));
+	f[20] = if c.played_this_ante { 1.0 } else { 0.0 };
 	let stone = c.is_stone();
 	let ranked = !stone || c.vampired;
 	let id = if ranked { c.rank.id() } else { 0 };
@@ -288,7 +296,7 @@ fn non_playing_card_features(g: &Game, c: &Card, f: &mut [f32], x: &ObsCtx) {
 	f[13] = if c.ab.rental { 1.0 } else { 0.0 };
 	f[14] = num::feat(c.ab.mult);
 	f[15] = num::feat(c.ab.x_mult);
-	let (e0, e1) = card_extras(c);
+	let (e0, e1) = card_extras(g, c);
 	f[17] = e0;
 	f[18] = e1;
 	if let Kind::Joker(j) = c.kind {
@@ -339,7 +347,15 @@ fn write_scalars(g: &Game, s: &mut [f32]) {
 	s[22] = num::feat(g.areas.limits.consumables.limit);
 	s[23] = num::feat(g.shop.reroll_cost);
 	s[24] = num::feat(g.run.interest_cap);
-	s[25] = 0.0;
+	let next_base = blind_amount(g.run.ante + 1, g.setup.modifiers.scaling);
+	let ante_scale = g.setup.starting_params.ante_scaling;
+	let next_boss = (next_base * 2.0 * ante_scale).max(0.0);
+	let next_small = (next_base * BlindKind::Small.def().mult * ante_scale).max(0.0);
+	s[25] = if next_boss.is_finite() {
+		num::feat(next_boss.ln_1p())
+	} else {
+		0.0
+	};
 	s[26] = g
 		.blind_select
 		.on_deck
@@ -349,7 +365,11 @@ fn write_scalars(g: &Game, s: &mut [f32]) {
 	s[29] = num::feat(num::float(g.areas.playing_card_count()));
 	s[30] = g.pack.choices.map_or(0.0, f32::from);
 	s[31] = num::feat(g.run.bankrupt_at);
-	s[32] = 0.0;
+	s[32] = if next_small.is_finite() {
+		num::feat(next_small.ln_1p())
+	} else {
+		0.0
+	};
 	s[33] = num::feat(g.run.skips);
 	s[34] = num::feat(g.round.hands_played);
 	s[35] = num::feat(g.round.discards_used);
@@ -497,9 +517,11 @@ pub(super) fn write_obs_with_cache(
 	let (play_out, rest) = out[preview_off..shop_pv_off].split_at_mut(tactical_off - preview_off);
 	let (ctx_out, masks_out) = rest.split_at_mut(masks_off - tactical_off);
 	write_tactical_preview(g, ox.hide, play_out, ctx_out, masks_out);
-	let bosses_off = OBS_SIZE - BOSSES_SEEN_F;
+	let bosses_off = OBS_SIZE - SHOP_ECON_TOTAL_F - BOSSES_SEEN_F;
+	let econ_off = OBS_SIZE - SHOP_ECON_TOTAL_F;
 	write_shop_previews(g, ox.hide, preview_cache, &mut out[shop_pv_off..bosses_off]);
-	write_bosses_seen(g, &mut out[bosses_off..OBS_SIZE]);
+	write_bosses_seen(g, &mut out[bosses_off..econ_off]);
+	write_shop_econ(g, ox.hide, &mut out[econ_off..OBS_SIZE]);
 }
 
 /// Writes binary `1.0` flags for every boss blind already seen in the current run.

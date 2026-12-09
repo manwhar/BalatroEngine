@@ -20,6 +20,7 @@ import torch
 
 from ..models.io import build_policy
 from ..sim.env import BalatroVecEnv, DECKS, obs_layout
+from .utility_swap import apply_tactical_assist_batch
 
 
 def wilson_ci(wins: int, n: int, z: float = 1.96) -> tuple[float, float, float]:
@@ -63,6 +64,7 @@ def run_eval_episodes(
     seed: int = 100_000,
     amp: bool = True,
     reorder_mask: bool = False,
+    tactical_assist: bool = False,
     progress: bool = True,
 ) -> EvalResult:
     """Runs `episodes` complete games across `decks` at `stake` in parallel `BalatroVecEnv`."""
@@ -91,6 +93,7 @@ def run_eval_episodes(
     model = net.model
     was_training = model.training
     model.eval()
+    gmap = dict(getattr(model, "g", {}))
     use_amp = bool(amp and device.type == "cuda")
 
     base_ep, rem_ep = divmod(int(episodes), len(decks_list))
@@ -160,6 +163,8 @@ def run_eval_episodes(
             apk = torch.cat([a[:, None], pk], dim=1).cpu().numpy()
             a_np = apk[:, 0]
             pk_np = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
+            if tactical_assist:
+                apply_tactical_assist_batch(vec.obs_buffer, info["action_mask"], info["hand_ctx"], a_np, pk_np, gmap)
 
             o, _, term, trunc, info = vec.step(a_np, pk_np)
             done = term | trunc
@@ -239,6 +244,7 @@ def evaluate_policy(
     seed: int = 100_000,
     amp: bool = True,
     reorder_mask: bool = False,
+    tactical_assist: bool = False,
     include_sampled: bool = True,
 ) -> dict[str, Any]:
     """Evaluates greedy (and optionally sampled) Gold-Stake performance across all 15 decks."""
@@ -252,6 +258,7 @@ def evaluate_policy(
         seed=seed,
         amp=amp,
         reorder_mask=reorder_mask,
+        tactical_assist=tactical_assist,
     )
     out: dict[str, Any] = {
         "greedy_win": greedy_res.win_rate,
@@ -275,6 +282,7 @@ def evaluate_policy(
             seed=seed + 50_000,
             amp=amp,
             reorder_mask=reorder_mask,
+            tactical_assist=tactical_assist,
         )
         out["sampled_win"] = samp_res.win_rate
         out["sampled_ci"] = (samp_res.ci_low, samp_res.ci_high)
@@ -334,6 +342,7 @@ def evaluate_all_stakes(
     model = net.model
     was_training = model.training
     model.eval()
+    gmap = dict(getattr(model, "g", {}))
     use_amp = bool(amp and device.type == "cuda")
 
     stats: dict[int, dict[str, dict[str, float]]] = {
@@ -379,6 +388,8 @@ def evaluate_all_stakes(
             apk = torch.cat([a[:, None], pk], dim=1).cpu().numpy()
             a_np = apk[:, 0]
             pk_np = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
+            if tactical_assist:
+                apply_tactical_assist_batch(vec.obs_buffer, info["action_mask"], info["hand_ctx"], a_np, pk_np, gmap)
 
             o, _, term, trunc, info = vec.step(a_np, pk_np)
             done = term | trunc
@@ -777,6 +788,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--seed", type=int, default=200_000)
     p.add_argument("--greedy-only", action="store_true")
     p.add_argument("--reorder-mask", action="store_true", help="Mask provably neutral joker reorders.")
+    p.add_argument("--tactical-assist", action="store_true", help="Enable zero-peeking Phase E0 Blueprint swaps and lethal execution guard.")
     p.add_argument("--search", action="store_true", help="Also benchmark Run95RoundSearch lookahead.")
     p.add_argument("--search-gate", type=int, default=16)
     p.add_argument("--search-final", type=int, default=32)
@@ -858,6 +870,7 @@ def main(argv: list[str] | None = None) -> None:
         seed=args.seed,
         amp=(dev.type == "cuda"),
         reorder_mask=args.reorder_mask,
+        tactical_assist=args.tactical_assist,
         include_sampled=not args.greedy_only,
     )
     lo, hi = res["greedy_ci"]

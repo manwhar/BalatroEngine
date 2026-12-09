@@ -57,6 +57,7 @@ def model_config(
     deck_emb: bool = True,
     critic_type: str = "scalar",
     aux_heads: bool = False,
+    aux_version: int = 1,
 ) -> dict[str, Any]:
     """Returns canonical model config dict stored alongside checkpoints."""
     base = dict(PRESETS[preset])
@@ -69,6 +70,7 @@ def model_config(
         "deck_emb": bool(deck_emb),
         "critic_type": str(critic_type),
         "aux_heads": bool(aux_heads),
+        "aux_version": int(aux_version),
     }
 
 
@@ -82,6 +84,7 @@ def make_policy_from_config(mc: dict[str, Any], groups) -> Policy:
         deck_emb=bool(mc.get("deck_emb", True)),
         critic_type=str(mc.get("critic_type", "scalar")),
         aux_heads=bool(mc.get("aux_heads", False)),
+        aux_version=int(mc.get("aux_version", 1)),
     )
 
 
@@ -154,14 +157,15 @@ def load_checkpoint(
     *,
     critic_type: str | None = None,
     aux_heads: bool | None = None,
+    aux_version: int | None = None,
 ) -> tuple[Policy, dict[str, Any], dict[str, Any]]:
     """Loads `Policy`, model config, and raw checkpoint payload from a `.pt` file or run dir.
 
-    Supports zero-disruption migration from older `8282` / `8512`-dim or `scalar`-critic
-    checkpoints into newer `8640`-dim / `hl_gauss` / `aux_heads` / `tactical` models:
-    - Missing `ZeroLinear` projections (`glob_deck_stats`, `glob_macro`, `tactical`) remain
-      exact zeros, preserving step-0 policy logits bit-for-bit.
-    - When migrating `scalar -> hl_gauss`, transfers the critic hidden layer `v.0` -> `v_dist.net.0`.
+    Supports zero-disruption migration from older `8282` / `8512` / `9175`-dim or `scalar`-critic
+    checkpoints into newer `9343`-dim / `hl_gauss_pwin` / `aux_version=2` / `shop_econ` models:
+    - Missing `ZeroLinear` projections (`glob_deck_stats`, `glob_macro`, `tactical`, `shop_econ`)
+      remain exact zeros, preserving step-0 policy logits bit-for-bit.
+    - When migrating `scalar -> hl_gauss*`, transfers the critic hidden layer `v.0` -> `v_dist.net.0`.
     """
     p = Path(path)
     if p.is_dir():
@@ -173,6 +177,7 @@ def load_checkpoint(
     mc = dict(ck["config"])
     src_critic = str(mc.get("critic_type", "scalar"))
     src_aux = bool(mc.get("aux_heads", False))
+    src_aux_ver = int(mc.get("aux_version", 1))
     if critic_type is not None:
         mc["critic_type"] = str(critic_type)
     else:
@@ -181,6 +186,10 @@ def load_checkpoint(
         mc["aux_heads"] = bool(aux_heads)
     else:
         mc.setdefault("aux_heads", src_aux)
+    if aux_version is not None:
+        mc["aux_version"] = int(aux_version)
+    else:
+        mc.setdefault("aux_version", src_aux_ver)
 
     model = make_policy_from_config(mc, groups).to(dev)
     src_sd = ck["model"]
@@ -193,7 +202,7 @@ def load_checkpoint(
             to_load[k] = v
 
     # Transfer scalar critic hidden layer into HL-Gauss critic hidden layer when upgrading
-    if src_critic == "scalar" and mc["critic_type"] == "hl_gauss":
+    if src_critic == "scalar" and mc["critic_type"].startswith("hl_gauss"):
         for suffix in ("weight", "bias"):
             sk, dk = f"v.0.{suffix}", f"v_dist.net.0.{suffix}"
             if sk in src_sd and dk in dst_sd and src_sd[sk].shape == dst_sd[dk].shape:
@@ -209,6 +218,7 @@ def load_checkpoint(
         "tactical.",
         "rust_mask.",
         "shop_preview.",
+        "shop_econ.",
         "v_dist.",
         "aux.",
         "v.",
@@ -248,6 +258,7 @@ def build_policy(
     deck_emb: bool = True,
     critic_type: str | None = None,
     aux_heads: bool | None = None,
+    aux_version: int | None = None,
     embed_from: str | Path | None = None,
     weights: str | Path | None = None,
     len_buckets: int = 4,
@@ -257,7 +268,9 @@ def build_policy(
     """Builds or loads a `Policy`, configures `len_buckets`, and optionally loads text embeddings."""
     device = torch.device(dev)
     if weights is not None:
-        model, mc, _ = load_checkpoint(weights, groups, device, critic_type=critic_type, aux_heads=aux_heads)
+        model, mc, _ = load_checkpoint(
+            weights, groups, device, critic_type=critic_type, aux_heads=aux_heads, aux_version=aux_version
+        )
         emb: list[nn.Parameter] = [
             m.weight
             for n, m in model.named_modules()
@@ -272,6 +285,7 @@ def build_policy(
             deck_emb=deck_emb,
             critic_type=critic_type or "scalar",
             aux_heads=bool(aux_heads),
+            aux_version=int(aux_version if aux_version is not None else 1),
         )
         model = make_policy_from_config(mc, groups).to(device)
         emb_path = embed_from if embed_from is not None else PRESETS[preset]["embed_from"]

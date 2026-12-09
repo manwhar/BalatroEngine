@@ -102,6 +102,7 @@ pub(crate) struct Rough {
 /// behind every other play.
 pub(crate) fn rough_score(
 	areas: &Areas, blind: &Blind, hands: &HandLevels, mask: CardMask, flags: EvalFlags,
+	plasma: bool,
 ) -> Rough {
 	// Stack arrays as long as the longest play: this runs for every subset.
 	let first = mask.lowest().expect("a play selects a card");
@@ -136,7 +137,12 @@ pub(crate) fn rough_score(
 	}
 	Rough {
 		mask,
-		estimate: chips * l.mult,
+		estimate: if plasma {
+			let avg = 0.5 * (chips + l.mult);
+			avg * avg
+		} else {
+			chips * l.mult
+		},
 		core: Some((top.hand, core)),
 	}
 }
@@ -329,7 +335,7 @@ fn plays_to_preview(g: &Game, view: &Game, n: usize) -> Vec<CardMask> {
 				}
 			})
 			.filter(|&m| m.fits(nh))
-			.map(|m| rough_score(&view.areas, &view.blind, &view.hands, m, flags))
+			.map(|m| rough_score(&view.areas, &view.blind, &view.hands, m, flags, view.setup.back == crate::data::Back::Plasma))
 			.collect(),
 		n,
 	);

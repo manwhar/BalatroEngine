@@ -267,3 +267,116 @@ class ShopPreviewEncoder(nn.Module):
         out[:, self.macro_shop_ids] = out[:, self.macro_shop_ids] + self.macro_shop_bias(sc_sym).to(dt) * has_pv
         out[:, self.reorder_action_id] = out[:, self.reorder_action_id] + self.shop_reorder_bias(sc_sym).squeeze(-1).to(dt) * has_pv[:, 0]
         return out
+
+
+SHOP_ECON_CTX_FEATURES = 16
+SHOP_ECON_ITEM_SLOTS = 8
+SHOP_ECON_ITEM_FEATURES = 6
+BOOSTER_ECON_SLOTS = 4
+BOOSTER_ECON_FEATURES = 6
+JOKER_ECON_SLOTS = 20
+JOKER_ECON_FEATURES = 4
+
+
+class ShopEconEncoder(nn.Module):
+    """Encodes Phase E1 shop interest-break, booster, and rental/perishable consequences via ZeroLinear."""
+
+    def __init__(self, d: int, actions: list[str]) -> None:
+        super().__init__()
+        self.d = int(d)
+        glob_in = (
+            SHOP_ECON_CTX_FEATURES
+            + SHOP_ECON_ITEM_SLOTS * SHOP_ECON_ITEM_FEATURES
+            + BOOSTER_ECON_SLOTS * BOOSTER_ECON_FEATURES
+            + JOKER_ECON_SLOTS * JOKER_ECON_FEATURES
+        )
+        self.glob_proj = ZeroLinear(glob_in, 2 * self.d)
+        self.shop_card_proj = ZeroLinear(SHOP_ECON_ITEM_FEATURES, self.d)
+        self.booster_card_proj = ZeroLinear(BOOSTER_ECON_FEATURES, self.d)
+        self.joker_card_proj = ZeroLinear(JOKER_ECON_FEATURES, self.d)
+
+        self.buy_bias = ZeroLinear(SHOP_ECON_ITEM_FEATURES + SHOP_ECON_CTX_FEATURES, 1)
+        self.buy_use_bias = ZeroLinear(SHOP_ECON_ITEM_FEATURES + SHOP_ECON_CTX_FEATURES, 1)
+        self.open_bias = ZeroLinear(BOOSTER_ECON_FEATURES + SHOP_ECON_CTX_FEATURES, 1)
+        self.sell_joker_bias = ZeroLinear(JOKER_ECON_FEATURES + SHOP_ECON_CTX_FEATURES, 1)
+        self.macro_econ_bias = ZeroLinear(SHOP_ECON_CTX_FEATURES, 2)
+
+        self.register_buffer("buy_ids", torch.tensor([actions.index(f"BUY_{i}") for i in range(SHOP_ECON_ITEM_SLOTS)], dtype=torch.long), persistent=False)
+        self.register_buffer("buy_use_ids", torch.tensor([actions.index(f"BUY_USE_{i}") for i in range(SHOP_ECON_ITEM_SLOTS)], dtype=torch.long), persistent=False)
+        self.register_buffer("open_ids", torch.tensor([actions.index(f"OPEN_{i}") for i in range(BOOSTER_ECON_SLOTS)], dtype=torch.long), persistent=False)
+        self.register_buffer("sell_joker_ids", torch.tensor([actions.index(f"SELL_JOKER_{i}") for i in range(JOKER_ECON_SLOTS)], dtype=torch.long), persistent=False)
+        self.register_buffer("macro_econ_ids", torch.tensor([actions.index("END_SHOP"), actions.index("REROLL")], dtype=torch.long), persistent=False)
+
+    def global_features(
+        self,
+        econ_ctx: torch.Tensor,
+        shop_econ: torch.Tensor,
+        boost_econ: torch.Tensor,
+        joker_econ: torch.Tensor,
+    ) -> torch.Tensor:
+        bsz = econ_ctx.shape[0]
+        active = (econ_ctx[:, 0:1] > 0.5).to(econ_ctx.dtype)
+        feats = torch.cat(
+            [
+                econ_ctx,
+                shop_econ.reshape(bsz, SHOP_ECON_ITEM_SLOTS * SHOP_ECON_ITEM_FEATURES),
+                boost_econ.reshape(bsz, BOOSTER_ECON_SLOTS * BOOSTER_ECON_FEATURES),
+                joker_econ.reshape(bsz, JOKER_ECON_SLOTS * JOKER_ECON_FEATURES),
+            ],
+            dim=1,
+        )
+        return self.glob_proj(feats) * active
+
+    @staticmethod
+    def _masked_proj(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
+        present = (x[..., 0:1] > 0.5).to(x.dtype)
+        return proj(x) * present
+
+    def card_token_biases(
+        self,
+        shop_econ: torch.Tensor,
+        boost_econ: torch.Tensor,
+        joker_econ: torch.Tensor,
+    ) -> torch.Tensor:
+        """Returns `(B, 78, d)` residual biases aligned with `CARD_GROUPS`."""
+        bsz, dev, dt = shop_econ.shape[0], shop_econ.device, shop_econ.dtype
+        z_hand = torch.zeros((bsz, 24, self.d), device=dev, dtype=dt)
+        z_cons = torch.zeros((bsz, 10, self.d), device=dev, dtype=dt)
+        z_vouch = torch.zeros((bsz, 4, self.d), device=dev, dtype=dt)
+        z_pack = torch.zeros((bsz, 8, self.d), device=dev, dtype=dt)
+        return torch.cat(
+            [
+                z_hand,
+                self._masked_proj(self.joker_card_proj, joker_econ),
+                z_cons,
+                self._masked_proj(self.shop_card_proj, shop_econ),
+                z_vouch,
+                self._masked_proj(self.booster_card_proj, boost_econ),
+                z_pack,
+            ],
+            dim=1,
+        )
+
+    @staticmethod
+    def _slot_bias(head: nn.Module, item: torch.Tensor, ctx: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        inp = torch.cat([item, ctx[:, None, :].expand(-1, item.shape[1], -1)], dim=-1)
+        present = (item[..., 0] > 0.5).to(dtype)
+        return head(inp).squeeze(-1).to(dtype) * present
+
+    def apply_action_bias(
+        self,
+        logits: torch.Tensor,
+        econ_ctx: torch.Tensor,
+        shop_econ: torch.Tensor,
+        boost_econ: torch.Tensor,
+        joker_econ: torch.Tensor,
+    ) -> torch.Tensor:
+        active = (econ_ctx[:, 0:1] > 0.5).to(logits.dtype)
+        dt = logits.dtype
+        out = logits.clone()
+        out[:, self.buy_ids] = out[:, self.buy_ids] + self._slot_bias(self.buy_bias, shop_econ, econ_ctx, dt)
+        out[:, self.buy_use_ids] = out[:, self.buy_use_ids] + self._slot_bias(self.buy_use_bias, shop_econ, econ_ctx, dt)
+        out[:, self.open_ids] = out[:, self.open_ids] + self._slot_bias(self.open_bias, boost_econ, econ_ctx, dt)
+        out[:, self.sell_joker_ids] = out[:, self.sell_joker_ids] + self._slot_bias(self.sell_joker_bias, joker_econ, econ_ctx, dt)
+        out[:, self.macro_econ_ids] = out[:, self.macro_econ_ids] + self.macro_econ_bias(econ_ctx).to(dt) * active
+        return out

@@ -17,7 +17,7 @@ from . import hand_select as HS
 from . import speed as SP
 from .critic import AuxiliaryHeads, HLGaussValueHead
 from .layers import FastEncoder, FastEncoderLayer, ZeroLinear, pad_inputs, symlog
-from .tactical import RustMaskGate, ShopPreviewEncoder, TacticalEncoder
+from .tactical import RustMaskGate, ShopEconEncoder, ShopPreviewEncoder, TacticalEncoder
 
 CARD_GROUPS = ["hand", "jokers", "consumables", "shop", "vouchers", "boosters", "pack"]
 MAX_HAND = 24
@@ -134,11 +134,13 @@ class Policy(nn.Module):
         deck_emb: bool = True,
         critic_type: str = "scalar",
         aux_heads: bool = False,
+        aux_version: int = 1,
     ):
         super().__init__()
         self.d = d
         self.critic_type = str(critic_type)
         self.has_aux_heads = bool(aux_heads)
+        self.aux_version = int(aux_version)
         self.actions, self.sel_verbs = ACTIONS, SEL_VERBS
         self.deck_emb = nn.Embedding(20, d) if deck_emb else None
         self.stake_emb = nn.Embedding(10, d) if deck_emb else None
@@ -184,12 +186,17 @@ class Policy(nn.Module):
         if self.critic_type == "hl_gauss":
             self.v = None
             self.v_dist: HLGaussValueHead | None = HLGaussValueHead(d)
+        elif self.critic_type == "hl_gauss_pwin":
+            self.v = None
+            self.v_dist = HLGaussValueHead(d, n_bins=51, v_min=-0.06, v_max=1.06, sigma_ratio=0.75, use_symlog=False)
         elif self.critic_type == "scalar":
             self.v = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
             self.v_dist = None
         else:
-            raise ValueError(f"Unknown critic_type: {self.critic_type!r} (expected 'scalar' or 'hl_gauss')")
-        self.aux: AuxiliaryHeads | None = AuxiliaryHeads(d) if self.has_aux_heads else None
+            raise ValueError(f"Unknown critic_type: {self.critic_type!r} (expected 'scalar', 'hl_gauss', or 'hl_gauss_pwin')")
+        self.aux: AuxiliaryHeads | None = (
+            AuxiliaryHeads(d, n_ante_survival=(7 if self.aux_version >= 2 else 0)) if self.has_aux_heads else None
+        )
 
         self.tok_off: dict[str, int] = {}
         off = 4
@@ -292,6 +299,9 @@ class Policy(nn.Module):
         self.shop_preview: ShopPreviewEncoder | None = (
             ShopPreviewEncoder(d, self.actions) if "shop_cap_ctx" in self.g else None
         )
+        self.shop_econ: ShopEconEncoder | None = (
+            ShopEconEncoder(d, self.actions) if "shop_econ_ctx" in self.g else None
+        )
 
     def _value_scalar(self, ro: torch.Tensor) -> torch.Tensor:
         if self.v_dist is not None:
@@ -391,6 +401,14 @@ class Policy(nn.Module):
             h0 = h0 + self.shop_preview.global_features(sc_pv, shop_pv, vouch_pv, pack_pv, joker_pv, cons_pv)
         else:
             sc_pv = shop_pv = vouch_pv = pack_pv = joker_pv = cons_pv = None
+        if self.shop_econ is not None:
+            ec_ctx = self.part(x, "shop_econ_ctx")[:, 0]
+            ec_shop = self.part(x, "shop_econ_items")
+            ec_boost = self.part(x, "booster_econ")
+            ec_joker = self.part(x, "joker_econ")
+            h0 = h0 + self.shop_econ.global_features(ec_ctx, ec_shop, ec_boost, ec_joker)
+        else:
+            ec_ctx = ec_shop = ec_boost = ec_joker = None
         glob = self.glob[2](self.glob[1](h0))
         bt = self.part(x, "blind_tags")[:, 0].long()
         blind = (
@@ -453,6 +471,10 @@ class Policy(nn.Module):
             sp_bias = self.shop_preview.card_token_biases(shop_pv, vouch_pv, pack_pv, joker_pv, cons_pv)
             is_card_tok = sub < self.card_rows
             ct = ct + sp_bias.gather(1, c_idx.clamp(max=self.card_rows - 1)[..., None].expand(-1, -1, self.d)) * is_card_tok[..., None]
+        if self.shop_econ is not None and ec_shop is not None:
+            ec_bias = self.shop_econ.card_token_biases(ec_shop, ec_boost, ec_joker)
+            is_card_tok = sub < self.card_rows
+            ct = ct + ec_bias.gather(1, c_idx.clamp(max=self.card_rows - 1)[..., None].expand(-1, -1, self.d)) * is_card_tok[..., None]
         t_idx = (sub - self.card_rows).clamp(0, tg.shape[1] - 1)
         tt = self.tag(tg.gather(1, t_idx).clamp(0, N_TAG)) + self.group.weight[len(CARD_GROUPS) + 1]
         ct = torch.where(is_tag[..., None], tt, ct)
@@ -469,6 +491,10 @@ class Policy(nn.Module):
         if self.shop_preview is not None and sc_pv is not None:
             logits = self.shop_preview.apply_action_bias(
                 logits, sc_pv, shop_pv, vouch_pv, pack_pv, joker_pv, cons_pv
+            )
+        if self.shop_econ is not None and ec_ctx is not None:
+            logits = self.shop_econ.apply_action_bias(
+                logits, ec_ctx, ec_shop, ec_boost, ec_joker
             )
         if not extra:
             return logits, self._value_scalar(ro)
@@ -902,7 +928,7 @@ class Policy(nn.Module):
             ro = out[3][:, 0]
             lp_all, ent_a = self.action_dist(logits, ro, mb_mask)
             v_logits = self.v_dist.forward_logits(ro) if (return_extras and self.v_dist is not None) else None
-            aux_preds = self.aux(ro) if (return_extras and self.aux is not None) else None
+            aux_preds = self.aux.forward_all(ro) if (return_extras and self.aux is not None) else None
         v = v.float()
         lp = lp_all.gather(1, mb_a[:, None]).squeeze(1)
         ent_sum = ent_a.sum()

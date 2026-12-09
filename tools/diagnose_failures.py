@@ -26,6 +26,7 @@ import torch
 
 from training.models import hand_select as HS
 from training.models.io import build_policy
+from training.reinforcement.utility_swap import apply_tactical_assist_batch
 from training.sim.env import ACTION_INDEX, ACTIONS, BalatroVecEnv, DECKS, HANDS, IDS, obs_layout
 
 _CENTER = IDS["center"]
@@ -137,6 +138,7 @@ def diagnose_checkpoint(
     threads: int = 16,
     device_str: str = "cuda",
     stochastic: bool = False,
+    tactical_assist: bool = False,
     progress: bool = True,
 ) -> dict[str, Any]:
     dev = torch.device(device_str if (device_str != "cuda" or torch.cuda.is_available()) else "cpu")
@@ -242,6 +244,8 @@ def diagnose_checkpoint(
             a_np = a_t.cpu().numpy()
             pk_np = pk_t.cpu().numpy()
             pm_np = pm_t.cpu().numpy()
+            if tactical_assist:
+                apply_tactical_assist_batch(buf, info["action_mask"], info["hand_ctx"], a_np, pk_np, gmap)
             pre_chosen_ht_lethal = np.zeros(n_envs, dtype=bool)
 
             # Pre-step observation audit on all slots still under quota
@@ -716,6 +720,7 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=400_000)
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--stochastic", action="store_true", help="Sample stochastically instead of greedy argmax.")
+    p.add_argument("--tactical-assist", action="store_true", help="Enable zero-peeking Phase E0 Blueprint swaps and lethal execution guard.")
     p.add_argument("--out-json", default="")
     args = p.parse_args()
 
@@ -726,6 +731,7 @@ def main() -> None:
         seed=args.seed,
         threads=args.threads,
         stochastic=args.stochastic,
+        tactical_assist=args.tactical_assist,
     )
     print_report(rep)
     if args.out_json:

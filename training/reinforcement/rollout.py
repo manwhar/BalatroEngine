@@ -26,6 +26,10 @@ class Batch(NamedTuple):
     ret_ante: torch.Tensor | None = None
     ret_dlr: torch.Tensor | None = None
     dlr_mask: torch.Tensor | None = None
+    behav_logp: torch.Tensor | None = None
+    ret_surv: torch.Tensor | None = None
+    group_id: torch.Tensor | None = None
+    ep_len: torch.Tensor | None = None
 
 
 def explained_variance(y_pred: torch.Tensor, y_true: torch.Tensor) -> float:
@@ -65,6 +69,7 @@ class RolloutBuffer:
         self.m = torch.zeros((self.T, self.E, n_actions), dtype=torch.bool, device=dev)
         self.a = torch.zeros((self.T, self.E), dtype=torch.long, device=dev)
         self.lp = torch.zeros((self.T, self.E), dtype=torch.float32, device=dev)
+        self.behav_lp = torch.zeros((self.T, self.E), dtype=torch.float32, device=dev)
         self.v = torch.zeros((self.T, self.E), dtype=torch.float32, device=dev)
         self.r = torch.zeros((self.T, self.E), dtype=torch.float32, device=dev)
         self.d = torch.zeros((self.T, self.E), dtype=torch.float32, device=dev)
@@ -81,11 +86,26 @@ class RolloutBuffer:
             self.d_ante = torch.zeros((self.T, self.E), dtype=torch.float32, device=dev)
             self.dlr_sym = torch.zeros((self.T, self.E), dtype=torch.float32, device=dev)
 
-    def store_step(self, t: int, x, mask, a, lp, v, pk, sp, pm, is_pool, ante) -> None:
+    def store_step(
+        self,
+        t: int,
+        x,
+        mask,
+        a,
+        lp,
+        v,
+        pk,
+        sp,
+        pm,
+        is_pool,
+        ante,
+        behav_lp: torch.Tensor | None = None,
+    ) -> None:
         self.x[t].copy_(x if self.buf_dev == x.device else x.to(self.buf_dev, non_blocking=True))
         self.m[t] = mask
         self.a[t] = a
         self.lp[t] = lp
+        self.behav_lp[t] = lp if behav_lp is None else behav_lp
         self.v[t] = v
         self.pk[t] = pk
         self.sp[t] = sp
@@ -179,4 +199,5 @@ class RolloutBuffer:
             ret_ante=ret_ante,
             ret_dlr=ret_dlr,
             dlr_mask=dlr_mask,
+            behav_logp=self.behav_lp.reshape(-1),
         )

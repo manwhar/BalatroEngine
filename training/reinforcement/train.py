@@ -26,6 +26,7 @@ from ..sim.pool_builder import DEFAULT_POOL_CACHE_DIR
 from .anchor import AnchorPolicy
 from .collector import RolloutCollector
 from .config import RLConfig, STAKE_NAMES, TRAINING_DIR, parse_stake_weights
+from .crn_collector import AsyncCRNCollector, build_rare_synergy_pool
 from .curriculum import TaskCurriculum
 from .eval import evaluate_policy
 from .ppo import PPOTrainer
@@ -59,6 +60,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         preset=cfg.preset,
         critic_type=cfg.critic_type,
         aux_heads=cfg.aux_heads,
+        aux_version=cfg.aux_version,
         weights=init_weights,
         len_buckets=cfg.len_buckets,
         compile_model=cfg.compile_model,
@@ -100,6 +102,20 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         print(f"[RL:{cfg.name}] Resumed from {ckpt_path} at update={start_update} steps={total_steps:,}", flush=True)
     else:
         (metrics_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
+    if resumed_payload is not None and (metrics_dir / "config.json").exists():
+        try:
+            prev_cfg = json.loads((metrics_dir / "config.json").read_text(encoding="utf-8"))
+            if (
+                float(prev_cfg.get("adam_max_grad_norm", prev_cfg.get("max_grad_norm", 0.5))) != float(cfg.adam_max_grad_norm)
+                or float(prev_cfg.get("muon_max_grad_norm", prev_cfg.get("max_grad_norm", 0.5))) != float(cfg.muon_max_grad_norm)
+            ):
+                print(
+                    "[PPO WARNING] `--resume` detected a changed gradient-clip threshold while loading old Adam exp_avg_sq; "
+                    "prefer a fresh optimizer (`--weights <ckpt>` without `--resume`) to avoid a transient Adam LR spike.",
+                    flush=True,
+                )
+        except Exception:
+            pass
 
     dyn_reward = cfg.uses_dynamic_reward_shaping()
     env = BalatroVecEnv(
@@ -138,30 +154,57 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         max_points_per_run=cfg.max_points_per_run,
         max_pool_runs=cfg.max_pool_runs,
     )
-    collector = RolloutCollector(
-        env,
-        net,
-        device,
-        curriculum,
-        amp=amp,
-        seed=cfg.seed + start_update,
-        log_dir=metrics_dir,
-        dynamic_reward_shaping=dyn_reward,
-        reward_blind=cfg.reward_blind_at(start_update),
-        reward_win=cfg.reward_win,
-        reward_lose=cfg.reward_lose,
-        toggle_cost=cfg.toggle_cost,
-        unneeded_reorder_penalty=cfg.unneeded_reorder_penalty,
-        lethal_generic_play_penalty=cfg.lethal_generic_play_penalty,
-        skip_explore_prob=cfg.skip_explore_prob,
-    )
-    collector.reset()
+    crn_collector: AsyncCRNCollector | None = None
+    collector: RolloutCollector | None = None
+    if cfg.crn_mode:
+        pool_b = build_rare_synergy_pool(stake=cfg.stake, seed=cfg.seed + 777) if cfg.pool_b_frac > 0.0 else None
+        crn_collector = AsyncCRNCollector(
+            env,
+            net,
+            device,
+            curriculum,
+            amp=amp,
+            seed=cfg.seed + start_update,
+            crn_k=cfg.crn_k,
+            crn_rloo_weight=cfg.crn_rloo_weight,
+            crn_phase_lambda=cfg.crn_phase_lambda,
+            max_ep_steps=cfg.crn_max_ep_steps,
+            pool_b=pool_b,
+            pool_b_frac=cfg.pool_b_frac,
+            skip_explore_prob=cfg.skip_explore_prob,
+            toggle_cost=cfg.toggle_cost,
+            unneeded_reorder_penalty=cfg.unneeded_reorder_penalty,
+            lethal_generic_play_penalty=cfg.lethal_generic_play_penalty,
+            reward_win=cfg.reward_win,
+            reward_lose=cfg.reward_lose,
+        )
+        crn_collector.reset()
+        batch_steps = max(cfg.num_envs * cfg.num_steps, int(cfg.crn_batch_steps))
+    else:
+        collector = RolloutCollector(
+            env,
+            net,
+            device,
+            curriculum,
+            amp=amp,
+            seed=cfg.seed + start_update,
+            log_dir=metrics_dir,
+            dynamic_reward_shaping=dyn_reward,
+            reward_blind=cfg.reward_blind_at(start_update),
+            reward_win=cfg.reward_win,
+            reward_lose=cfg.reward_lose,
+            toggle_cost=cfg.toggle_cost,
+            unneeded_reorder_penalty=cfg.unneeded_reorder_penalty,
+            lethal_generic_play_penalty=cfg.lethal_generic_play_penalty,
+            skip_explore_prob=cfg.skip_explore_prob,
+        )
+        collector.reset()
+        batch_steps = cfg.num_envs * cfg.num_steps
 
     logger = MetricsLogger(metrics_dir, resume=(resumed_payload is not None), resume_step=total_steps if resumed_payload else None)
     history: list[dict[str, Any]] = list(logger.rows)
     latest_eval_decks: dict[str, float] | None = None
 
-    batch_steps = cfg.num_envs * cfg.num_steps
     max_updates = max(start_update + 1, math.ceil(cfg.total_steps / batch_steps))
     lr0, lr_floor, _ = cfg.resolved_lr()
     if cfg.stake_only:
@@ -183,15 +226,24 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             t0 = time.perf_counter()
             curriculum.set_start_frac(cfg.start_frac_at(update - 1))
             r_blind_now = cfg.reward_blind_at(update - 1)
-            collector.set_reward_blind(r_blind_now)
             lr_now = trainer.begin_update(update - 1, total_steps)
 
-            roll = collector.collect(trainer.buffer, cfg.num_steps, update)  # type: ignore[arg-type]
-            total_steps += batch_steps
-            ppo_metrics = trainer.update(collector.last_x, update)
+            if crn_collector is not None:
+                batch_obj, roll = crn_collector.collect_batch(batch_steps, update)
+                step_inc = int(roll.get("env_steps", batch_steps))
+                total_steps += step_inc
+                ppo_metrics = trainer.update_from_batch(batch_obj, update)
+                del batch_obj
+            else:
+                assert collector is not None
+                collector.set_reward_blind(r_blind_now)
+                roll = collector.collect(trainer.buffer, cfg.num_steps, update)  # type: ignore[arg-type]
+                step_inc = batch_steps
+                total_steps += step_inc
+                ppo_metrics = trainer.update(collector.last_x, update)
 
             dt = max(1e-6, time.perf_counter() - t0)
-            sps = batch_steps / dt
+            sps = step_inc / dt
             cur = curriculum.rolling_stats()
 
             row: dict[str, Any] = {
@@ -223,6 +275,12 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                 "reorder_unneeded_share": roll["reorder_unneeded_share"],
                 "lethal_generic_misses": roll["lethal_generic_misses"],
                 "skip_rate": roll["skip_rate"],
+                "mc_rmse": roll.get("mc_rmse", float("nan")),
+                "mc_brier": roll.get("mc_brier", float("nan")),
+                "mc_r2": roll.get("mc_r2", float("nan")),
+                "crn_nonzero_std_frac": roll.get("crn_nonzero_std_frac", float("nan")),
+                "crn_rho_seed": roll.get("crn_rho_seed", float("nan")),
+                "pool_b_games": roll.get("pool_b_games", 0.0),
             }
 
             if cfg.eval_episodes > 0 and cfg.eval_every > 0 and (update % cfg.eval_every == 0 or update == max_updates):
@@ -355,10 +413,12 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                 wg = f"{cur['win_fresh_gold']:.1%}" if math.isfinite(cur["win_fresh_gold"]) else "n/a"
                 wp = f"{cur['win_pool']:.1%}" if math.isfinite(cur["win_pool"]) else "n/a"
                 af = f"{cur['ante_fresh']:.2f}" if math.isfinite(cur["ante_fresh"]) else "n/a"
+                mc_str = f" rmse={row['mc_rmse']:.3f}" if math.isfinite(row.get("mc_rmse", float("nan"))) else ""
                 print(
                     f"[RL:{cfg.name}] upd {update:04d} ({total_steps/1e6:.2f}M) | "
                     f"win_fresh={wf} gold={wg} (A{af}) win_pool={wp} | "
-                    f"EV={ppo_metrics['explained_var']:.3f} kl={ppo_metrics['kl']:.4f} ent={ppo_metrics['ent']:.3f} | "
+                    f"EV={ppo_metrics['explained_var']:.3f}{mc_str} kl={ppo_metrics['kl']:.4f} ent={ppo_metrics['ent']:.3f} "
+                    f"gn={ppo_metrics.get('grad_norm_muon', 0.0):.2f}/{ppo_metrics.get('grad_norm_adam', 0.0):.2f} | "
                     f"lr={lr_now:.1e} | {sps:,.0f} sps",
                     flush=True,
                 )
@@ -411,7 +471,11 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--lr", type=float, default=None)
     p.add_argument("--lr-floor", type=float, default=None)
     p.add_argument("--lr-decay-updates", type=int, default=800)
+    p.add_argument("--lr-warmup-updates", type=int, default=0)
     p.add_argument("--shop-preview-lr-mult", type=float, default=1.0, help="LR multiplier for shop_preview.* Adam group.")
+    p.add_argument("--max-grad-norm", type=float, default=None, help="Optional uniform grad-clip override.")
+    p.add_argument("--muon-max-grad-norm", type=float, default=None, help="Gradient norm clip for Muon trunk (default 2.0).")
+    p.add_argument("--adam-max-grad-norm", type=float, default=None, help="Gradient norm clip for Adam heads/embeds (default 1.0).")
     p.add_argument("--ent-coef", type=float, default=0.01)
     p.add_argument("--ent-target", type=float, default=0.0)
     p.add_argument("--ent-target-end", type=float, default=-1.0)
@@ -425,10 +489,22 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--unblock-skip-prob", type=float, default=0.0)
     p.add_argument("--skip-explore-prob", type=float, default=0.0, help="Tag-targeted SKIP_BLIND exploration probability on Ante 1-3 strong tags.")
     p.add_argument("--vf-coef", type=float, default=0.5)
-    p.add_argument("--critic-type", choices=("scalar", "hl_gauss"), default=None)
+    p.add_argument("--critic-type", choices=("scalar", "hl_gauss", "hl_gauss_pwin"), default=None)
     p.add_argument("--aux-heads", action="store_true", help="Enable unbiased P(win)/P(ante)/dollars aux heads.")
+    p.add_argument("--aux-version", type=int, default=None, help="Aux head version (1=legacy, 2=7-Ante survival).")
     p.add_argument("--aux-coef", type=float, default=0.25)
     p.add_argument("--critic-warmup-updates", type=int, default=None, help="Critic+aux-only updates before full PPO.")
+
+    # Phase E1: Async Full-Episode Stream-Keyed CRN Dr. GRPO + Pool B
+    p.add_argument("--crn-mode", action="store_true", help="Enable async full-episode Stream-Keyed CRN Dr. GRPO.")
+    p.add_argument("--crn-k", type=int, default=4, help="Siblings per shared-seed CRN group.")
+    p.add_argument("--crn-batch-steps", type=int, default=131_072, help="Completed steps per CRN PPO update.")
+    p.add_argument("--crn-rloo-weight", type=float, default=0.5, help="Blend weight on centered RLOO advantage vs Phase-TD.")
+    p.add_argument("--crn-phase-lambda", type=float, default=0.95, help="Blind-boundary lambda for Phase-TD(lambda).")
+    p.add_argument("--crn-max-ep-steps", type=int, default=750, help="Max steps per full episode before safety cap.")
+    p.add_argument("--no-dr-grpo", action="store_true", help="Disable constant-scale Dr. GRPO advantage scaling.")
+    p.add_argument("--dr-grpo-adv-scale", type=float, default=0.35, help="Constant divisor for Dr. GRPO advantages.")
+    p.add_argument("--pool-b-frac", type=float, default=0.15, help="Fraction of CRN groups drawn from Pool B rare-synergy starts.")
 
     # Phase 3: P(win) objective, reward annealing & anchor KL
     p.add_argument(
@@ -528,6 +604,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         critic_type = ns.critic_type
     if ns.aux_heads:
         aux_heads = True
+    aux_version = ns.aux_version if ns.aux_version is not None else (2 if ns.critic_type == "hl_gauss_pwin" else base.aux_version)
     if ns.critic_warmup_updates is not None:
         critic_warmup_updates = ns.critic_warmup_updates
     if ns.anchor_kl_coef is not None:
@@ -536,6 +613,17 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         anchor_kl_end = ns.anchor_kl_end
     if ns.anchor_kl_anneal_updates is not None:
         anchor_kl_anneal_updates = ns.anchor_kl_anneal_updates
+    muon_clip = (
+        ns.muon_max_grad_norm
+        if ns.muon_max_grad_norm is not None
+        else (ns.max_grad_norm if ns.max_grad_norm is not None else base.muon_max_grad_norm)
+    )
+    adam_clip = (
+        ns.adam_max_grad_norm
+        if ns.adam_max_grad_norm is not None
+        else (ns.max_grad_norm if ns.max_grad_norm is not None else base.adam_max_grad_norm)
+    )
+    uniform_clip = ns.max_grad_norm if ns.max_grad_norm is not None else base.max_grad_norm
 
     return RLConfig(
         name=ns.name,
@@ -575,7 +663,11 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         lr=ns.lr,
         lr_floor=ns.lr_floor,
         lr_decay_updates=ns.lr_decay_updates,
+        lr_warmup_updates=ns.lr_warmup_updates,
         shop_preview_lr_mult=ns.shop_preview_lr_mult,
+        max_grad_norm=uniform_clip,
+        muon_max_grad_norm=muon_clip,
+        adam_max_grad_norm=adam_clip,
         gamma=gamma,
         gae_lambda=gae_lambda,
         ent_coef=ns.ent_coef,
@@ -593,8 +685,18 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         vf_coef=ns.vf_coef,
         critic_type=critic_type,
         aux_heads=aux_heads,
+        aux_version=aux_version,
         aux_coef=ns.aux_coef,
         critic_warmup_updates=critic_warmup_updates,
+        crn_mode=bool(ns.crn_mode),
+        crn_k=ns.crn_k,
+        crn_batch_steps=ns.crn_batch_steps,
+        crn_rloo_weight=ns.crn_rloo_weight,
+        crn_phase_lambda=ns.crn_phase_lambda,
+        crn_max_ep_steps=ns.crn_max_ep_steps,
+        dr_grpo=not ns.no_dr_grpo,
+        dr_grpo_adv_scale=ns.dr_grpo_adv_scale,
+        pool_b_frac=ns.pool_b_frac,
         anchor_weights=ns.anchor_weights,
         anchor_kl_coef=anchor_kl_coef,
         anchor_kl_end=anchor_kl_end,

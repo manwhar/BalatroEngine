@@ -33,6 +33,7 @@ from .mcts import (
     sigma_transform,
     smooth_log_prior,
 )
+from .utility_swap import apply_blueprint_utility_swap_batch
 
 _REORDER_ID = ACTION_INDEX["REORDER_JOKERS"]
 _REROLL_BOSS_ID = ACTION_INDEX["REROLL_BOSS"]
@@ -827,6 +828,8 @@ class BatchedSearchEngine:
         probs_np = probs_t.float().cpu().numpy()
         lp_np = lp_a.float().cpu().numpy()
         pwin_np = pwin_t.float().cpu().numpy()
+        if self.shop_beam:
+            apply_blueprint_utility_swap_batch(raw_np, mask_np, greedy_a_np, g_pk_np, self.gmap)
 
         # Classify games: bypass vs round search vs flat shop search vs Stage D intra-shop beam search
         results: list[SearchResult | None] = [None] * bsz

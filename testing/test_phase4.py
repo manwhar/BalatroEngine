@@ -1243,6 +1243,379 @@ def test_online_dagger_distill_d384_to_d512_and_reload() -> None:
         )
 
 
+def test_phase_e0_kl_safety_toggle_exempt_utility_swap_and_rust_fixes() -> None:
+    """Verifies Phase E0: Dual-clip KL safety, utility_swap.py Blueprint/lethal guard, and Rust E0 obs/tactical fixes."""
+    from types import SimpleNamespace
+    from training.reinforcement.config import RLConfig
+    from training.reinforcement.ppo import PPOTrainer
+    from training.reinforcement.schedules import update_kl_controller
+    from training.reinforcement.utility_swap import apply_tactical_assist_batch
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, obs_size = obs_layout()
+    assert obs_size == 9343, f"Expected obs_size=9343, got {obs_size}"
+    gmap = {name: (off, r, c) for name, off, r, c in groups}
+
+    # 1. KL controller outlier clamp & min floor
+    kl_cfg = RLConfig(kl_start=0, target_kl=0.0012, kl_min_factor=0.25)
+    ctl = {"ema": None, "m": 1.0}
+    update_kl_controller(kl_cfg, 1, 1e6, ctl)
+    assert ctl["ema"] <= 5.0 * kl_cfg.target_kl + 1e-9, f"Outlier KL not clamped: {ctl['ema']}"
+    for u in range(2, 400):
+        update_kl_controller(kl_cfg, u, 1e6, ctl)
+    assert abs(ctl["m"] - 0.25) < 1e-9
+
+    # 2. Dual-clip PPO bounds extreme negative-advantage ratio explosions
+    net = build_policy(groups, dev, preset="run95", critic_type="hl_gauss", aux_heads=True)
+    trainer = PPOTrainer(RLConfig(device=str(dev), bf16=False), net, dev)
+    trainer.setup(obs_dim=obs_size + len(SEL_FEATURES), n_actions=len(ACTIONS), amp=False)
+
+    env = BalatroEnv(deck="b_red", stake=8, reorder_mask=True)
+    try:
+        o, inf = env.reset(seed=707)
+        x_np = np.concatenate([env.obs_buffer, o["selection"]]).astype(np.float32)
+        x_t = torch.from_numpy(x_np)[None].to(dev)
+        mask_t = torch.from_numpy(inf["action_mask"])[None].to(dev)
+        act_legal = int(np.flatnonzero(inf["action_mask"])[0])
+        spec_t = torch.from_numpy(inf["sel_spec"])[None].to(dev).long()
+        pk_t = torch.full((1, 5), -1, dtype=torch.long, device=dev)
+        pm_t = torch.zeros((1, 5), dtype=torch.int32, device=dev)
+        vi = int(net.model.sel_vmap[act_legal].item())
+        sp_row = torch.tensor([[vi, 0, -1, 0]], dtype=torch.long, device=dev)
+
+        with torch.no_grad():
+            lp_true, _, _ = net.model.evaluate_actions(
+                x_t, mask_t, torch.tensor([act_legal], device=dev), sp_row, pk_t, pm_t, amp=False
+            )
+        batch = SimpleNamespace(
+            x=x_t,
+            mask=mask_t,
+            actions=torch.tensor([act_legal], dtype=torch.long, device=dev),
+            specs=sp_row,
+            picks=pk_t,
+            pick_masks=pm_t,
+            logp=lp_true - 20.0,  # simulate extreme stale tail logp (ratio ~ e^20 without clamp)
+            ret=torch.tensor([0.5], dtype=torch.float32, device=dev),
+            ret_win=None,
+            ret_ante=None,
+            ret_dlr=None,
+            dlr_mask=None,
+        )
+        a_neg = torch.tensor([-5.0], dtype=torch.float32, device=dev)
+        pg, _, _, ratio, d, _, _, _ = trainer._forward_losses(batch, torch.tensor([0], device=dev), a_neg, 1)
+        assert torch.isfinite(pg) and float(pg.item()) <= 15.1, f"Dual-clip failed: pg={pg.item()}, ratio={ratio.item()}"
+        kl_val = ((ratio - 1.0) - d).clamp(min=0.0, max=0.5).item()
+        assert kl_val <= 0.5 + 1e-6
+
+        # 3. Rust E0 obs fixes: next_ante scalars (s[25], s[32]), played_this_ante (f[20]), Temperance, & 6-joker oracle
+        import json
+        sc_off = gmap["scalars"][0]
+        assert float(env.obs_buffer[sc_off + 25]) > 0.0 and float(env.obs_buffer[sc_off + 32]) > 0.0
+
+        # Beat Small Blind into Shop cleanly
+        env.step((ACTION_INDEX["SELECT_BLIND"], []))
+        st_b = json.loads(env.state_json())
+        st_b["blind"]["chips"] = 10.0
+        env.load_state_json(json.dumps(st_b), auto_advance=False)
+        env.step((ACTION_INDEX["PLAY"], [0]))
+        if env.status()[0] == "RoundEval":
+            env.step((ACTION_INDEX["CASH_OUT"], []))
+        assert env.status()[0] == "Shop"
+
+        st_shop = json.loads(env.state_json())
+        st_shop["dollars"] = 50
+        st_shop["jokers"] = [
+            {**_make_joker_json("j_blueprint", 1), "sell_cost": 5},
+            {**_make_joker_json("j_burglar", 2), "sell_cost": 4},
+            {**_make_joker_json("j_mail", 3), "sell_cost": 4},
+            {**_make_joker_json("j_perkeo", 4), "sell_cost": 10},
+            {**_make_joker_json("j_joker", 5), "sell_cost": 2},
+            {**_make_joker_json("j_joker", 6), "sell_cost": 2},
+        ]
+        st_shop["consumables"] = [{
+            **_make_joker_json("c_temperance", 99),
+            "ability": {"couponed": False, "eternal": False, "extra_value": 0, "hands_played_at_create": 0, "mult": 0, "queue_negative_removal": False, "rental": False, "set": "Tarot", "x_mult": 1},
+            "cost": 3,
+            "sell_cost": 1,
+        }]
+        _, inf_s = env.load_state_json(json.dumps(st_shop), auto_advance=False)
+        cn_off, cn_r, cn_c = gmap["consumables"]
+        cons_mat = env.obs_buffer[cn_off : cn_off + cn_r * cn_c].reshape(cn_r, cn_c)
+        assert abs(float(cons_mat[0, 17]) - 27.0) < 0.5, f"Temperance live value wrong: {cons_mat[0, 17]}"
+
+        # 4. utility_swap.py EndShop -> Perkeo, Play -> restore Polychrome Joker + Lethal Guard
+        a_np = np.array([ACTION_INDEX["END_SHOP"]], dtype=np.int32)
+        pk_np = np.full((1, 5), -1, dtype=np.int32)
+        st_u = apply_tactical_assist_batch(
+            env.obs_buffer[None], inf_s["action_mask"][None], inf_s["hand_ctx"][None], a_np, pk_np, gmap
+        )
+        assert st_u["utility_swaps"] == 1 and int(a_np[0]) == ACTION_INDEX["REORDER_JOKERS"]
+        _, _, _, _, step_inf = env.step((int(a_np[0]), [int(p) for p in pk_np[0] if p >= 0]))
+        assert int(step_inf["illegal"]) == 0
+
+        # SelectingHand with lethal available + Blueprint currently pointing to Burglar -> restore Joker then play lethal
+        env.step((ACTION_INDEX["END_SHOP"], []))
+        env.step((ACTION_INDEX["SELECT_BLIND"], []))
+        st_h = json.loads(env.state_json())
+        st_h["blind"]["chips"] = 50.0
+        st_h["hands_left"] = 1
+        st_h["discards_left"] = 2
+        st_h["jokers"] = [
+            _make_joker_json("j_blueprint", 11),
+            _make_joker_json("j_burglar", 12),
+            _make_joker_json("j_joker", 13),
+        ]
+        st_h["hand"][0]["rank"] = 14
+        st_h["hand"][0]["suit"] = "Spades"
+        st_h["hand"][0]["ability"]["played_this_ante"] = True
+        st_h["hand"][1]["rank"] = 14
+        st_h["hand"][1]["suit"] = "Hearts"
+        st_h["hand"][1]["ability"]["played_this_ante"] = False
+        _, inf_h = env.load_state_json(json.dumps(st_h), auto_advance=False)
+
+        hd_off, hd_r, hd_c = gmap["hand"]
+        hmat = env.obs_buffer[hd_off : hd_off + hd_r * hd_c].reshape(hd_r, hd_c)
+        assert float(hmat[0, 20]) == 1.0 and float(hmat[1, 20]) == 0.0, "played_this_ante f[20] check failed"
+
+        a_play = np.array([ACTION_INDEX["PLAY"]], dtype=np.int32)
+        pk_play = np.full((1, 5), -1, dtype=np.int32)
+        st_sw = apply_tactical_assist_batch(
+            env.obs_buffer[None], inf_h["action_mask"][None], inf_h["hand_ctx"][None], a_play, pk_play, gmap
+        )
+        assert st_sw["utility_swaps"] == 1 and int(a_play[0]) == ACTION_INDEX["REORDER_JOKERS"]
+        _, _, _, _, step_inf2 = env.step((int(a_play[0]), [int(p) for p in pk_play[0] if p >= 0]))
+        assert int(step_inf2["illegal"]) == 0
+
+        # Now Blueprint copies Joker; next lethal generic PLAY is guarded to a declared lethal PLAY_* verb
+        inf_h2 = step_inf2
+        a_play2 = np.array([ACTION_INDEX["PLAY"]], dtype=np.int32)
+        pk_play2 = np.full((1, 5), -1, dtype=np.int32)
+        st_lg = apply_tactical_assist_batch(
+            env.obs_buffer[None], inf_h2["action_mask"][None], inf_h2["hand_ctx"][None], a_play2, pk_play2, gmap
+        )
+        assert st_lg["verb_fixes"] == 1 and int(a_play2[0]) != ACTION_INDEX["PLAY"] and ACTIONS[int(a_play2[0])].startswith("PLAY_")
+    finally:
+        env.close()
+
+    print("PASS: test_phase_e0_kl_safety_toggle_exempt_utility_swap_and_rust_fixes")
+
+
+def test_phase_e0b_split_clip_behav_logp_and_critic_warmup_freeze() -> None:
+    import math
+    from training.reinforcement.config import RLConfig
+    from training.reinforcement.ppo import PPOTrainer
+    from training.reinforcement.rollout import Batch
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, obs_size = obs_layout()
+    net = build_policy(
+        groups, dev, preset="d256", critic_type="hl_gauss", aux_heads=True, embed_from="", len_buckets=1
+    )
+    cfg = RLConfig(
+        name="e0b_test",
+        preset="d256",
+        critic_type="hl_gauss",
+        aux_heads=True,
+        optimizer="muon",
+        clip=0.2,
+        muon_max_grad_norm=2.0,
+        adam_max_grad_norm=1.0,
+        max_grad_norm=0.5,
+        critic_warmup_updates=5,
+    )
+    trainer = PPOTrainer(cfg, net, dev)
+    assert len(trainer._muon_params) > 0 and len(trainer._adam_params) > 0
+
+    # 1. Split clipping: huge Muon trunk norm (10.0) must NOT shrink an under-budget Adam head grad (0.8)
+    trainer.opt.zero_grad(set_to_none=True)
+    m_p = trainer._muon_params[0]
+    a_p = net.model.verb_head.weight
+    m_p.grad = torch.full_like(m_p, 10.0 / math.sqrt(m_p.numel()))
+    a_p.grad = torch.full_like(a_p, 0.8 / math.sqrt(a_p.numel()))
+    tot_gn, gn_m, gn_a = trainer._clip_gradients()
+    assert abs(gn_m - 10.0) < 1e-3 and abs(gn_a - 0.8) < 1e-3
+    assert abs(float(m_p.grad.float().norm().item()) - 2.0) < 1e-3
+    assert abs(float(a_p.grad.float().norm().item()) - 0.8) < 1e-4, "Muon grad crushed Adam head grad!"
+    assert abs(tot_gn - math.hypot(10.0, 0.8)) < 1e-3
+
+    # 2. Behavior logp IS factor: forced skip (pi_old=-6.0, behav=-1.8) scales pg down cleanly with kl=0
+    net.model.eval()
+    bsz = 2
+    x = torch.zeros((bsz, obs_size + len(SEL_FEATURES)), dtype=torch.float32, device=dev)
+    mask = torch.zeros((bsz, len(ACTIONS)), dtype=torch.bool, device=dev)
+    mask[:, ACTION_INDEX["SELECT_BLIND"]] = True
+    mask[:, ACTION_INDEX["SKIP_BLIND"]] = True
+    acts = torch.tensor([ACTION_INDEX["SKIP_BLIND"], ACTION_INDEX["SKIP_BLIND"]], dtype=torch.long, device=dev)
+    with torch.no_grad():
+        cur_lp_on_x, _, _, _, _ = net.model.evaluate_actions(
+            x[:1], mask[:1], acts[:1], torch.zeros((1, 4), dtype=torch.long, device=dev),
+            torch.full((1, 5), -1, dtype=torch.long, device=dev),
+            torch.zeros((1, 5), dtype=torch.int32, device=dev),
+            return_extras=True,
+        )
+    # Force pi_old = current lp, row 0 on-policy (behav = cur_lp), row 1 off-policy forced skip (behav = cur_lp + 4.0)
+    lp_old = cur_lp_on_x.repeat(2).detach()
+    behav_on = lp_old.clone()
+    behav_off = lp_old.clone()
+    behav_off[1] = lp_old[1] + 4.0
+    common = dict(
+        x=x,
+        mask=mask,
+        actions=acts,
+        logp=lp_old,
+        adv=torch.zeros(bsz, device=dev),
+        ret=torch.tensor([0.0, 1.0], device=dev),
+        picks=torch.full((bsz, 5), -1, dtype=torch.long, device=dev),
+        specs=torch.zeros((bsz, 4), dtype=torch.long, device=dev),
+        pick_masks=torch.zeros((bsz, 5), dtype=torch.int32, device=dev),
+        values=torch.zeros(bsz, device=dev),
+        is_pool=torch.zeros(bsz, dtype=torch.bool, device=dev),
+        ante=torch.ones(bsz, dtype=torch.int32, device=dev),
+        ret_win=torch.tensor([0.0, 1.0], device=dev),
+        ret_ante=torch.tensor([0.0, 1.0], device=dev),
+        ret_dlr=torch.zeros(bsz, device=dev),
+        dlr_mask=torch.ones(bsz, device=dev),
+    )
+    a_adv = torch.tensor([0.0, -2.0], dtype=torch.float32, device=dev)
+    pg_on, _, _, _, _, _, _, _ = trainer._forward_losses(
+        Batch(**common, behav_logp=behav_on), torch.tensor([0, 1], device=dev), a_adv, 2
+    )
+    pg_off, _, _, ratio_off, d_off, _, _, _ = trainer._forward_losses(
+        Batch(**common, behav_logp=behav_off), torch.tensor([0, 1], device=dev), a_adv, 2
+    )
+    expected_ratio_pg = math.exp(-4.0)
+    assert abs(float(pg_off.item()) / float(pg_on.item()) - expected_ratio_pg) < 1e-3, (
+        f"Expected IS suppression {expected_ratio_pg:.4f}, got {float(pg_off.item())}/{float(pg_on.item())}"
+    )
+    assert float(((ratio_off - 1.0) - d_off).abs().max().item()) < 1e-5, "KL must stay ~0 on unmoved pi_old"
+
+    # 3. critic_warmup_updates trunk-freeze: critic_only=True yields zero grad on Muon trunk & actor heads
+    trainer.opt.zero_grad(set_to_none=True)
+    jb = torch.tensor([0, 1], device=dev)
+    b_full = Batch(**common, behav_logp=behav_on)
+    trainer._minibatch(jb, a_adv, b_full, ent_coef=0.01, vf_coef=0.5, critic_only=True)
+    assert all(p.grad is None for p in trainer._muon_params), "critic_only=True leaked grad into Muon trunk!"
+    assert net.model.verb_head.weight.grad is None, "critic_only=True leaked grad into verb_head!"
+    assert net.model.v_dist is not None and any(p.grad is not None for p in net.model.v_dist.parameters())
+    assert net.model.aux is not None and any(p.grad is not None for p in net.model.aux.parameters())
+
+    print("PASS: test_phase_e0b_split_clip_behav_logp_and_critic_warmup_freeze")
+
+
+def test_phase_e1_utility_swap_fix_9343_migration_and_crn_collector() -> None:
+    from pathlib import Path
+    from training.reinforcement.config import DEFAULT_STAKE_WEIGHTS, RLConfig
+    from training.reinforcement.crn_collector import AsyncCRNCollector, build_rare_synergy_pool
+    from training.reinforcement.curriculum import TaskCurriculum
+    from training.reinforcement.ppo import PPOTrainer
+    from training.reinforcement.utility_swap import apply_lethal_execution_guard_batch
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, obs_size = obs_layout()
+    assert obs_size == 9343 and len(groups) == 34
+    gmap = {n: (o, r, c) for n, o, r, c in groups}
+
+    # 1. utility_swap lethal guard regression: never touch DISCARD or lethal High Card (ACT_PLAY) on last hand
+    sc_off = gmap["scalars"][0]
+    tc_off = gmap["tactical_ctx"][0]
+    pp_off, pp_r, pp_c = gmap["play_preview"]
+    pm_off, pm_r, pm_c = gmap["play_masks"]
+
+    obs_np = np.zeros((3, obs_size), dtype=np.float32)
+    obs_np[:, sc_off + 1] = 1.0      # SelectingHand
+    obs_np[:, sc_off + 13] = 1.0     # hands_left = 1 (last hand)
+    obs_np[:, tc_off] = 1.0          # any lethal guaranteed
+    obs_np[:, tc_off + 6] = 7.0 / 12.0  # best_ht = 6 (Flush)
+    pp_view = obs_np[:, pp_off : pp_off + pp_r * pp_c].reshape(3, pp_r, pp_c)
+    pp_view[:, 6, 3] = 1.0           # Flush lethal
+    pp_view[1, 11, 3] = 1.0          # Row 1: High Card (ACT_PLAY) is ALSO lethal
+    pm_view = obs_np[:, pm_off : pm_off + pm_r * pm_c].reshape(3, pm_r, pm_c)
+    pm_view[:, 6, :5] = 1.0
+
+    mask_np = np.ones((3, len(ACTIONS)), dtype=bool)
+    hctx_np = np.zeros((3, 24), dtype=np.int32)
+    a_np = np.array([ACTION_INDEX["DISCARD"], ACTION_INDEX["PLAY"], ACTION_INDEX["PLAY"]], dtype=np.int32)
+    pk_np = np.full((3, 5), -1, dtype=np.int32)
+    pk_np[0, 0] = 2
+    pk_np[1, 0] = 0
+    lg = apply_lethal_execution_guard_batch(obs_np, mask_np, hctx_np, a_np, pk_np, gmap)
+    assert int(a_np[0]) == ACTION_INDEX["DISCARD"] and int(pk_np[0, 0]) == 2, "Must NEVER overwrite DISCARD!"
+    assert int(a_np[1]) == ACTION_INDEX["PLAY"] and int(pk_np[1, 0]) == 0, "Must NEVER overwrite lethal High Card!"
+    assert int(a_np[2]) == ACTION_INDEX["PLAY_FLUSH"] and lg["verb_fixes"] == 1, "Non-lethal PLAY on last hand must upgrade!"
+
+    # 2. Zero-disruption 9175 -> 9343 migration + hl_gauss_pwin + aux_version=2
+    ckpt = Path("training/weights/rl_d512_e0b_v1/best.pt")
+    if ckpt.exists():
+        net_old = build_policy(groups[:30], dev, weights=ckpt, len_buckets=1)
+        net_new = build_policy(groups, dev, weights=ckpt, critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, len_buckets=1)
+        net_old.model.eval()
+        net_new.model.eval()
+        assert net_new.model.v_dist is not None and net_new.model.v_dist.n_bins == 51 and not net_new.model.v_dist.use_symlog
+        assert net_new.model.aux is not None and net_new.model.aux.ante_surv is not None
+        torch.testing.assert_close(net_new.model.v_dist.net[0].weight, net_old.model.v_dist.net[0].weight)
+        torch.testing.assert_close(net_new.model.aux.net[2].weight, net_old.model.aux.net[2].weight)
+
+        x_full = torch.zeros((2, obs_size + len(SEL_FEATURES)), dtype=torch.float32, device=dev)
+        x_full[:, 9175:obs_size] = torch.randn((2, obs_size - 9175), device=dev)
+        x_old = torch.cat([x_full[:, :9175], x_full[:, -len(SEL_FEATURES):]], dim=1)
+        with torch.no_grad():
+            l_old, _ = net_old.model(x_old)
+            l_new, _ = net_new.model(x_full)
+        max_diff = float((l_old - l_new).abs().max().item())
+        assert max_diff < 1e-4, f"ZeroLinear ShopEconEncoder caused logit drift: {max_diff}"
+
+    # 3. Pool B rare synergies + AsyncCRNCollector + group-intact Dr. GRPO PPO + joint share_ctl
+    pool_b, pool_pts = build_rare_synergy_pool(stake=8, seed=11)
+    assert len(pool_pts) >= 16, f"Expected >=16 Pool B scenarios, got {len(pool_pts)}"
+    net = build_policy(
+        groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, embed_from="", len_buckets=1
+    )
+    cfg = RLConfig(
+        name="e1_crn_smoke",
+        preset="d256",
+        critic_type="hl_gauss_pwin",
+        aux_heads=True,
+        aux_version=2,
+        endless_ante=8,
+        crn_mode=True,
+        crn_k=2,
+        crn_batch_steps=256,
+        pool_b_frac=0.25,
+        share_ctl=True,
+        share_every=1,
+        critic_warmup_updates=1,
+        minibatch_size=128,
+        microbatch_size=64,
+        num_envs=8,
+        env_threads=4,
+    )
+    vec = BalatroVecEnv(8, stake=8, endless_ante=8, max_steps=120, reorder_mask=True, obs_hide_face_down=True, threads=4)
+    try:
+        curr = TaskCurriculum(vec, stake=8, stake_only=8, stake_weights=DEFAULT_STAKE_WEIGHTS, start_frac=0.0)
+        collector = AsyncCRNCollector(
+            vec, net, dev, curr, crn_k=2, max_ep_steps=90, pool_b=(pool_b, pool_pts), pool_b_frac=0.25, skip_explore_prob=0.10
+        )
+        collector.reset()
+        trainer = PPOTrainer(cfg, net, dev)
+        trainer.setup(obs_dim=obs_size + len(SEL_FEATURES), n_actions=len(ACTIONS), amp=(dev.type == "cuda"))
+
+        batch1, m1 = collector.collect_batch(256, 1)
+        assert batch1.ret_surv is not None and batch1.ret_surv.shape == (len(batch1.actions), 7)
+        assert batch1.group_id is not None and m1["games"] >= 2
+        res1 = trainer.update_from_batch(batch1, 1)
+        assert res1["grad_norm_muon"] == 0.0, "critic_warmup_updates=1 leaked grad into Muon trunk!"
+        assert "aux_surv_bce" in res1 and np.isfinite(res1["aux_surv_bce"])
+
+        batch2, m2 = collector.collect_batch(256, 2)
+        res2 = trainer.update_from_batch(batch2, 2)
+        assert np.isfinite(res2["pg"]) and np.isfinite(res2["kl"]) and np.isfinite(m2["mc_rmse"])
+    finally:
+        vec.close()
+        pool_b.close()
+
+    print(f"PASS: test_phase_e1_utility_swap_fix_9343_migration_and_crn_collector (pool_b={len(pool_pts)}, surv_bce={res1['aux_surv_bce']:.4f}, kl={res2['kl']:.5f})")
+
+
 if __name__ == "__main__":
     test_gumbel_mcts_operators()
     test_symbolic_macro_candidates_and_utility_reorders()
@@ -1252,6 +1625,9 @@ if __name__ == "__main__":
     test_stage_d_shop_beam_sell_buy_combo_and_zero_peeking()
     test_stage_d_hybrid_verify_reorder_prune_lethal_guard_and_d512()
     test_online_dagger_distill_d384_to_d512_and_reload()
+    test_phase_e0_kl_safety_toggle_exempt_utility_swap_and_rust_fixes()
+    test_phase_e0b_split_clip_behav_logp_and_critic_warmup_freeze()
+    test_phase_e1_utility_swap_fix_9343_migration_and_crn_collector()
     test_load_slots_and_determinization_hygiene()
     test_batched_search_engine_round_and_shop()
     test_replay_dataset_and_bf16_safety()

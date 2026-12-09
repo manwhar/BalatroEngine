@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,9 @@ _PLAY_HAND_IDS: tuple[int, ...] = tuple(ACTION_INDEX[n] for n in PLAY_HAND_ACTIO
 _DNA_CID: int = int(IDS["center"]["j_dna"]) + 1
 _SIXTH_CID: int = int(IDS["center"]["j_sixth_sense"]) + 1
 _STONE_CID: int = int(IDS["center"]["m_stone"]) + 1
+_BP_CID: int = int(IDS["center"]["j_blueprint"]) + 1
+_BS_CID: int = int(IDS["center"]["j_brainstorm"]) + 1
+_DOUBLE_TAG_ID: int = int(IDS["tag"]["tag_double"]) + 1
 _STRONG_SKIP_TAG_IDS: frozenset[int] = frozenset(
     int(IDS["tag"][k]) + 1
     for k in (
@@ -212,6 +216,7 @@ class RolloutCollector:
         bt_off = gmap["blind_tags"][0] if "blind_tags" in gmap else -1
         jk_info = gmap.get("jokers")
         hd_info = gmap.get("hand")
+        tags_info = gmap.get("tags")
 
         for t in range(T):
             finite_ok = finite_ok & torch.isfinite(x).all()
@@ -219,39 +224,101 @@ class RolloutCollector:
                 x, mask, spec_t, hctx_t, hctx_np, amp=self.amp, pick_fn=self.net.pick_roll
             )
 
-            # Optional tag-targeted SKIP_BLIND exploration on Ante 1-3 strong tags (exact model lp -> ratio=1.0)
+            # Optional tag-targeted SKIP_BLIND exploration on Ante 1-3 strong tags (and Ante 4-7 with Double Tags)
             pre_mask_np = self.info["action_mask"]
             pre_obs_np = self.env.obs_buffer
+            has_bp_bs = np.zeros(len(pre_obs_np), dtype=bool)
+            if jk_info is not None:
+                jk_off, jk_r, jk_c = jk_info
+                j_blk = pre_obs_np[:, jk_off : jk_off + jk_r * jk_c].reshape(len(pre_obs_np), jk_r, jk_c)
+                j_cids = np.rint(j_blk[:, :, 1]).astype(np.int32)
+                j_alive = (j_blk[:, :, 0] > 0.5) & (j_blk[:, :, 6] < 0.5)
+                has_bp_bs = (j_alive & ((j_cids == _BP_CID) | (j_cids == _BS_CID))).any(axis=1)
+
+            behav_lp = lp
             bs_can_skip = pre_mask_np[:, _SKIP_BLIND_ID] & pre_mask_np[:, _SELECT_BLIND_ID]
             if bs_can_skip.any():
                 skip_opps += int(bs_can_skip.sum())
                 if self.skip_explore_prob > 0.0 and bt_off >= 0 and sc_off >= 0:
                     a_cpu = a.detach().cpu().numpy()
-                    flip_idx: list[int] = []
+                    elig_rows: list[int] = []
                     for i in np.flatnonzero(bs_can_skip):
-                        if int(a_cpu[i]) != _SELECT_BLIND_ID or int(self.cur_ante[i]) > 3:
+                        aid_i = int(a_cpu[i])
+                        ante_i = int(self.cur_ante[i])
+                        if aid_i not in (_SELECT_BLIND_ID, _SKIP_BLIND_ID) or ante_i > 7:
                             continue
+                        if ante_i > 3:
+                            if tags_info is None:
+                                continue
+                            tg_off, tg_r, tg_c = tags_info
+                            t_blk = pre_obs_np[i, tg_off : tg_off + tg_r * tg_c].reshape(tg_r, tg_c)
+                            if not (np.rint(t_blk[:, 0]).astype(np.int32) == _DOUBLE_TAG_ID).any():
+                                continue
                         on_deck = int(round(float(pre_obs_np[i, sc_off + 26])))
                         tag_id = (
                             int(round(float(pre_obs_np[i, bt_off])))
                             if on_deck == 1
                             else (int(round(float(pre_obs_np[i, bt_off + 1]))) if on_deck == 2 else 0)
                         )
-                        if tag_id in _STRONG_SKIP_TAG_IDS and float(self.seed_rng.random()) < self.skip_explore_prob:
-                            flip_idx.append(int(i))
-                    if flip_idx:
-                        idx_t = torch.tensor(flip_idx, device=self.dev, dtype=torch.long)
+                        if tag_id in _STRONG_SKIP_TAG_IDS:
+                            elig_rows.append(int(i))
+                    if elig_rows:
+                        idx_t = torch.tensor(elig_rows, device=self.dev, dtype=torch.long)
                         raw_m = getattr(model, "_orig_mod", model)
                         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=self.amp):
                             fl_logits, _, _, fl_glob, _, _ = raw_m(x.index_select(0, idx_t), extra=True)
                             fl_lp_all, _ = raw_m.action_dist(fl_logits, fl_glob, mask.index_select(0, idx_t))
-                        a[idx_t] = _SKIP_BLIND_ID
-                        lp[idx_t] = fl_lp_all[:, _SKIP_BLIND_ID].to(lp.dtype)
-                        pk[idx_t] = -1
+                        skip_lps = fl_lp_all[:, _SKIP_BLIND_ID]
+                        sel_lps = fl_lp_all[:, _SELECT_BLIND_ID]
+                        safe_mask = skip_lps >= -6.5
+                        if bool(safe_mask.any().item()):
+                            behav_lp = lp.clone()
+                            q = min(1.0 - 1e-6, max(1e-6, float(self.skip_explore_prob)))
+                            log_q = math.log(q)
+                            log_1mq = math.log1p(-q)
+                            safe_pos = np.flatnonzero(safe_mask.detach().cpu().numpy())
+                            mu_skip = torch.logaddexp(skip_lps[safe_mask].float(), sel_lps[safe_mask].float() + log_q)
+                            mu_sel = sel_lps[safe_mask].float() + log_1mq
+                            safe_skip = skip_lps[safe_mask]
+
+                            flip_rows: list[int] = []
+                            flip_pos: list[int] = []
+                            keep_sel_rows: list[int] = []
+                            keep_sel_pos: list[int] = []
+                            keep_skip_rows: list[int] = []
+                            keep_skip_pos: list[int] = []
+                            for k_pos, orig_k in enumerate(safe_pos):
+                                env_i = elig_rows[int(orig_k)]
+                                if int(a_cpu[env_i]) == _SELECT_BLIND_ID:
+                                    if float(self.seed_rng.random()) < q:
+                                        flip_rows.append(env_i)
+                                        flip_pos.append(k_pos)
+                                    else:
+                                        keep_sel_rows.append(env_i)
+                                        keep_sel_pos.append(k_pos)
+                                else:
+                                    keep_skip_rows.append(env_i)
+                                    keep_skip_pos.append(k_pos)
+
+                            if flip_rows:
+                                f_idx = torch.tensor(flip_rows, device=self.dev, dtype=torch.long)
+                                f_pos = torch.tensor(flip_pos, device=self.dev, dtype=torch.long)
+                                a[f_idx] = _SKIP_BLIND_ID
+                                pk[f_idx] = -1
+                                lp[f_idx] = safe_skip[f_pos].to(lp.dtype)
+                                behav_lp[f_idx] = mu_skip[f_pos].to(lp.dtype)
+                            if keep_sel_rows:
+                                ks_idx = torch.tensor(keep_sel_rows, device=self.dev, dtype=torch.long)
+                                ks_pos = torch.tensor(keep_sel_pos, device=self.dev, dtype=torch.long)
+                                behav_lp[ks_idx] = mu_sel[ks_pos].to(lp.dtype)
+                            if keep_skip_rows:
+                                ksk_idx = torch.tensor(keep_skip_rows, device=self.dev, dtype=torch.long)
+                                ksk_pos = torch.tensor(keep_skip_pos, device=self.dev, dtype=torch.long)
+                                behav_lp[ksk_idx] = mu_skip[ksk_pos].to(lp.dtype)
 
             is_pool_t = torch.from_numpy(self.curriculum.cur_is_pool_mask).to(self.dev, non_blocking=True)
             ante_t = torch.from_numpy(self.cur_ante).to(self.dev, non_blocking=True)
-            buf.store_step(t, x, mask, a, lp, v, pk, sp, pm, is_pool_t, ante_t)
+            buf.store_step(t, x, mask, a, lp, v, pk, sp, pm, is_pool_t, ante_t, behav_lp=behav_lp)
 
             apk = torch.cat([a[:, None], pk], dim=1).cpu().numpy()
             a_np = apk[:, 0]
@@ -319,8 +386,14 @@ class RolloutCollector:
                     + now_lost.astype(np.float32) * np.float32(self.reward_lose)
                 ).astype(np.float32)
             if self.toggle_cost > 0.0:
-                is_ro = (a_np == _REORDER_JOKERS_ID).astype(np.float32)
-                r = (r - np.float32(self.toggle_cost) * is_ro).astype(np.float32)
+                is_ro = (a_np == _REORDER_JOKERS_ID)
+                if "reorder_unneeded" in info:
+                    ro_unneeded = info["reorder_unneeded"].astype(bool)
+                    # Exempt genuine (moved & meaningful) Blueprint/Brainstorm swaps from toggle_cost
+                    charge_ro = is_ro & (~(has_bp_bs & (~ro_unneeded)))
+                else:
+                    charge_ro = is_ro
+                r = (r - np.float32(self.toggle_cost) * charge_ro.astype(np.float32)).astype(np.float32)
             if self.unneeded_reorder_penalty > 0.0 and "reorder_unneeded" in info:
                 r = (
                     r - np.float32(self.unneeded_reorder_penalty) * info["reorder_unneeded"].astype(np.float32)

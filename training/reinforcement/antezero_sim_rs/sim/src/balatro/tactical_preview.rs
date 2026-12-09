@@ -13,7 +13,7 @@ use super::hand_eval::{CoreCtx, HS_ANY, MAX_HAND, core_ctx, core_rule};
 use super::order_mask::order_may_matter;
 use crate::actions::Action;
 use crate::card::{CardMask, Kind};
-use crate::data::{BlindKind, Enhancement, HandType, Joker, Rank, Seal};
+use crate::data::{Back, BlindKind, Edition, Enhancement, HandType, Joker, Rank, Seal};
 use crate::game::{Game, Scratch, State};
 use crate::num;
 use crate::obs::Scenarios;
@@ -29,13 +29,15 @@ pub const PLAY_MASKS_F: usize = MAX_HAND;
 pub const TACTICAL_CTX_F: usize = 8 + MAX_HAND;
 
 /// Number of scenarios evaluated when a play or state depends on chance/hidden cards.
-const TACTICAL_SAMPLES: usize = 4;
-/// Maximum total play simulations per step across all hand types.
-const MAX_TOTAL_SIM: usize = 12;
+const TACTICAL_SAMPLES: usize = 8;
+/// Maximum play simulations per step for `nh <= 9` kicker-deduped Tier-0 scan.
+const MAX_TIER0_SIM: usize = 48;
+/// Fallback maximum play simulations when `nh > 9` (e.g. Serpent/Bean).
+const MAX_FALLBACK_SIM: usize = 32;
 /// Minimum capped score ratio (each + 1) to report a joker reorder gain.
 const MIN_REORDER_GAIN: f64 = 1.01;
 /// Maximum jokers for which the exact single-move oracle runs.
-const MAX_ORACLE_JOKERS: usize = 5;
+const MAX_ORACLE_JOKERS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SideSummary {
@@ -62,10 +64,8 @@ fn nan_to_zero(x: f64) -> f64 {
 	if x.is_nan() { 0.0 } else { x }
 }
 
-/// Scores Econ/Planet/xMult value retained in hand outside `played_mask`
-/// (`Gold`, `Blue Seal`, `Steel`, `Baron` Kings, `Shoot the Moon` Queens,
-/// amplified by `Mime` and `Red Seal` retriggers).
-fn held_card_value(g: &Game, nh: usize, played_mask: CardMask) -> f64 {
+/// Precomputes per-card held Econ/Planet/xMult weights once per decision.
+fn card_held_values(g: &Game, nh: usize) -> [f64; MAX_HAND] {
 	let has_joker = |target: Joker| {
 		g.areas
 			.jokers
@@ -75,30 +75,52 @@ fn held_card_value(g: &Game, nh: usize, played_mask: CardMask) -> f64 {
 	let held_mult = if has_joker(Joker::Mime) { 2.0 } else { 1.0 };
 	let has_baron = has_joker(Joker::Baron);
 	let has_stm = has_joker(Joker::ShootTheMoon);
-	let mut score = 0.0f64;
+	let mut vals = [0.0f64; MAX_HAND];
 	for (i, c) in g.areas.hand.cards.iter().enumerate().take(nh) {
-		if played_mask.contains(i) || c.core.face_down || c.core.debuff {
+		if c.core.face_down || c.core.debuff {
 			continue;
 		}
 		let trig = held_mult + if c.seal == Some(Seal::Red) { 1.0 } else { 0.0 };
+		let mut v = 0.0f64;
 		if c.enhancement == Enhancement::Gold {
-			score += 1.0 * trig;
+			v += 1.0 * trig;
 		}
 		if c.seal == Some(Seal::Blue) {
-			score += 1.0 * held_mult;
+			v += 1.0 * held_mult;
 		}
 		if c.enhancement == Enhancement::Steel {
-			score += 0.5 * trig;
+			v += 0.5 * trig;
 		}
 		if !c.is_stone() {
 			if has_baron && c.rank == Rank::King {
-				score += 0.75 * trig;
+				v += 0.75 * trig;
 			} else if has_stm && c.rank == Rank::Queen {
-				score += 0.35 * trig;
+				v += 0.35 * trig;
 			}
+		}
+		vals[i] = v;
+	}
+	vals
+}
+
+#[inline]
+fn held_card_value_from(vals: &[f64; MAX_HAND], nh: usize, played_mask: CardMask) -> f64 {
+	let mut score = 0.0f64;
+	for (i, &v) in vals.iter().enumerate().take(nh) {
+		if !played_mask.contains(i) {
+			score += v;
 		}
 	}
 	(score / 5.0).clamp(0.0, 2.0)
+}
+
+#[cfg(test)]
+/// Scores Econ/Planet/xMult value retained in hand outside `played_mask`
+/// (`Gold`, `Blue Seal`, `Steel`, `Baron` Kings, `Shoot the Moon` Queens,
+/// amplified by `Mime` and `Red Seal` retriggers).
+fn held_card_value(g: &Game, nh: usize, played_mask: CardMask) -> f64 {
+	let vals = card_held_values(g, nh);
+	held_card_value_from(&vals, nh, played_mask)
 }
 
 /// Conservative check for whether playing a hand can change `$` during `preview_hand`,
@@ -191,19 +213,121 @@ fn is_mask_valid_for_verb(g: &Game, core: &CoreCtx, ht: usize, mask: CardMask) -
 	stop
 }
 
-/// Shortlists up to `MAX_TOTAL_SIM` plays grouped by `HandType`: up to 2 distinct
-/// scoring cores per present hand type (primary cores first, then secondary / kicker).
+/// Returns solo un-debuffed 6 mask on Hand 1 when Sixth Sense is active and legal for HighCard.
+fn sixth_sense_mask(
+	g: &Game,
+	view: &Game,
+	core: &CoreCtx,
+	legal: &[Action],
+	nh: usize,
+) -> Option<CardMask> {
+	if g.round.hands_played >= 0.5
+		|| !g
+			.areas
+			.jokers
+			.iter()
+			.any(|j| !j.core.debuff && !j.core.face_down && j.kind == Kind::Joker(Joker::SixthSense))
+	{
+		return None;
+	}
+	let hc_idx = HandType::HighCard as usize;
+	for (idx, c) in view.areas.hand.cards.iter().enumerate().take(nh) {
+		if !c.core.face_down && !c.core.debuff && !c.is_stone() && c.rank == Rank::Six {
+			let six_mask = CardMask::from_bits(1u32 << idx);
+			if legal.contains(&Action::Play(six_mask))
+				&& is_mask_valid_for_verb(g, core, hc_idx, six_mask)
+			{
+				return Some(six_mask);
+			}
+		}
+	}
+	None
+}
+
+/// Returns highest-value visible single-card copy target on Hand 1 when DNA is active.
+fn dna_target_mask(
+	g: &Game,
+	view: &Game,
+	core: &CoreCtx,
+	legal: &[Action],
+	nh: usize,
+) -> Option<CardMask> {
+	if g.round.hands_played >= 0.5
+		|| !g
+			.areas
+			.jokers
+			.iter()
+			.any(|j| !j.core.debuff && !j.core.face_down && j.kind == Kind::Joker(Joker::Dna))
+	{
+		return None;
+	}
+	let hc_idx = HandType::HighCard as usize;
+	let mut best: Option<(i32, CardMask)> = None;
+	for (idx, c) in view.areas.hand.cards.iter().enumerate().take(nh) {
+		if c.core.face_down || c.core.debuff {
+			continue;
+		}
+		let mask = CardMask::from_bits(1u32 << idx);
+		if !legal.contains(&Action::Play(mask)) || !is_mask_valid_for_verb(g, core, hc_idx, mask) {
+			continue;
+		}
+		let mut score: i32 = i32::from(c.rank.id());
+		if c.seal == Some(Seal::Red) {
+			score += 10;
+		} else if matches!(c.seal, Some(Seal::Gold | Seal::Blue | Seal::Purple)) {
+			score += 5;
+		}
+		if c.core.edition == Some(Edition::Polychrome) {
+			score += 8;
+		} else if matches!(c.core.edition, Some(Edition::Holo | Edition::Foil)) {
+			score += 3;
+		}
+		if matches!(c.enhancement, Enhancement::Glass | Enhancement::Steel) {
+			score += 6;
+		} else if c.enhancement != Enhancement::Base {
+			score += 2;
+		}
+		if best.is_none_or(|(bs, _)| score > bs) {
+			best = Some((score, mask));
+		}
+	}
+	best.map(|(_, m)| m)
+}
+
+/// Tier-0 kicker-deduped shortlist: evaluates every distinct `(HandType, scoring_core)`
+/// representative when `nh <= 9` (up to `MAX_TIER0_SIM`), conserving held economy/seals
+/// while avoiding redundant kicker rollouts. Falls back to `MAX_FALLBACK_SIM` for `nh > 9`.
 fn shortlist_per_hand_type(
 	g: &Game,
 	view: &Game,
 	core: &CoreCtx,
 	nh: usize,
-) -> Vec<(usize, CardMask)> {
+	scenarios_hidden: bool,
+	held_vals: &[f64; MAX_HAND],
+) -> (Vec<(usize, CardMask)>, Option<CardMask>) {
 	let flags = view.areas.eval_flags();
+	let plasma = view.setup.back == Back::Plasma;
 	let mut legal = Vec::new();
 	g.legal_actions(&mut legal);
 
-	let mut by_type: [Vec<Rough>; N_HAND_TYPES] = std::array::from_fn(|_| Vec::new());
+	let sim_cap = if nh <= 9 { MAX_TIER0_SIM } else { MAX_FALLBACK_SIM };
+	let has_active = |target: Joker| {
+		g.areas
+			.jokers
+			.iter()
+			.any(|j| !j.core.debuff && !j.core.face_down && j.kind == Kind::Joker(target))
+	};
+	let has_square = has_active(Joker::Square);
+	let kicker_sensitive = scenarios_hidden
+		|| view.blind.kind == Some(BlindKind::Psychic)
+		|| has_active(Joker::Blackboard)
+		|| has_active(Joker::RaisedFist)
+		|| has_active(Joker::Half)
+		|| has_square
+		|| has_active(Joker::Blueprint)
+		|| has_active(Joker::Brainstorm);
+
+	let mut by_type: [Vec<(Rough, f64)>; N_HAND_TYPES] = std::array::from_fn(|_| Vec::new());
 	for &a in &legal {
 		let Action::Play(mask) = a else {
 			continue;
@@ -211,99 +335,118 @@ fn shortlist_per_hand_type(
 		if !mask.fits(nh) {
 			continue;
 		}
-		let r = rough_score(&view.areas, &view.blind, &view.hands, mask, flags);
+		let r = rough_score(&view.areas, &view.blind, &view.hands, mask, flags, plasma);
 		if let Some((ht, _)) = r.core {
 			let hti = ht as usize;
 			if is_mask_valid_for_verb(g, core, hti, mask) {
-				by_type[hti].push(r);
+				let hv = held_card_value_from(held_vals, nh, mask);
+				by_type[hti].push((r, hv));
 			}
 		}
 	}
 
 	let mut tier1: Vec<(usize, CardMask)> = Vec::with_capacity(N_HAND_TYPES);
-	let mut tier2: Vec<(usize, CardMask)> = Vec::with_capacity(N_HAND_TYPES);
+	let mut tier2_scored: Vec<(f64, usize, CardMask)> = Vec::with_capacity(sim_cap);
 	let mut top_cores: Vec<CardMask> = Vec::with_capacity(N_HAND_TYPES);
-	let mut seen_masks: Vec<CardMask> = Vec::with_capacity(MAX_TOTAL_SIM * 2);
+	let mut seen_masks: Vec<CardMask> = Vec::with_capacity(sim_cap);
+	let mut sq_candidates: Vec<(usize, CardMask)> = Vec::new();
 
 	for (ht, group) in by_type.iter_mut().enumerate() {
 		if group.is_empty() {
 			continue;
 		}
-		group.sort_by(|a, b| {
+		// Within the same `(HandType, scoring_core)`, prefer max held-card value and fewest cards.
+		group.sort_by(|(a, hva), (b, hvb)| {
+			hvb.total_cmp(hva)
+				.then(a.mask.len().cmp(&b.mask.len()))
+				.then(b.estimate.total_cmp(&a.estimate))
+				.then(a.mask.cmp(&b.mask))
+		});
+
+		let mut seen_cores: Vec<CardMask> = Vec::new();
+		let mut deduped: Vec<(Rough, f64)> = Vec::new();
+		for &(r, hv) in group.iter() {
+			let (_, c_mask) = r.core.expect("core filtered above");
+			if !seen_cores.contains(&c_mask) {
+				seen_cores.push(c_mask);
+				deduped.push((r, hv));
+			}
+			if has_square && r.mask.len() == 4 && sq_candidates.len() < 4 && !sq_candidates.iter().any(|&(_, m)| m == r.mask) {
+				sq_candidates.push((ht, r.mask));
+			}
+		}
+
+		// Pick highest-estimate representative as tier1 for this HandType; put remaining cores in tier2.
+		deduped.sort_by(|(a, hva), (b, hvb)| {
 			b.estimate
 				.total_cmp(&a.estimate)
+				.then(hvb.total_cmp(hva))
 				.then(a.mask.len().cmp(&b.mask.len()))
 				.then(a.mask.cmp(&b.mask))
 		});
-		let mut first_core: Option<(crate::data::HandType, CardMask)> = None;
-		let mut picked = 0usize;
-		for r in group.iter() {
-			if r.core != first_core && !seen_masks.contains(&r.mask) {
-				seen_masks.push(r.mask);
-				if picked == 0 {
-					first_core = r.core;
-					tier1.push((ht, r.mask));
-					top_cores.push(r.mask);
-				} else {
-					tier2.push((ht, r.mask));
-				}
-				picked += 1;
-				if picked >= 2 {
-					break;
-				}
+		for (idx, (r, _)) in deduped.into_iter().enumerate() {
+			if seen_masks.contains(&r.mask) {
+				continue;
+			}
+			seen_masks.push(r.mask);
+			if idx == 0 {
+				tier1.push((ht, r.mask));
+				top_cores.push(r.mask);
+			} else {
+				tier2_scored.push((r.estimate, ht, r.mask));
 			}
 		}
 	}
 
-	// Ensure solo un-debuffed 6 enters tier2 on Hand 1 when Sixth Sense is active.
-	if g.round.hands_played < 0.5
-		&& g.areas
-			.jokers
-			.iter()
-			.any(|j| !j.core.debuff && !j.core.face_down && j.kind == Kind::Joker(Joker::SixthSense))
-		&& let Some((six_idx, _)) = view
-			.areas
-			.hand
-			.cards
-			.iter()
-			.enumerate()
-			.take(nh)
-			.find(|(_, c)| !c.core.face_down && !c.core.debuff && !c.is_stone() && c.rank == Rank::Six)
-	{
-		let six_mask = CardMask::from_bits(1u32 << six_idx);
-		let hc_idx = HandType::HighCard as usize;
-		if !seen_masks.contains(&six_mask)
-			&& legal.contains(&Action::Play(six_mask))
-			&& is_mask_valid_for_verb(g, core, hc_idx, six_mask)
-		{
-			seen_masks.push(six_mask);
-			tier2.insert(0, (hc_idx, six_mask));
+	// Prioritize higher rough-estimate cores in tier2 if sim_cap is ever reached (e.g. Splash, Five-of-a-Kind combos, or nh > 9).
+	tier2_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.2.len().cmp(&b.2.len())));
+	let mut tier2: Vec<(usize, CardMask)> = tier2_scored.into_iter().map(|(_, ht, m)| (ht, m)).collect();
+
+	// Ensure solo un-debuffed 6 (Sixth Sense) and DNA copy target are always at the front of tier2 on Hand 1.
+	let six_mask = sixth_sense_mask(g, view, core, &legal, nh);
+	let dna_mask = dna_target_mask(g, view, core, &legal, nh);
+	let special_hc_mask = six_mask.or(dna_mask);
+	let hc_idx = HandType::HighCard as usize;
+	for sp_m in [dna_mask, six_mask].into_iter().flatten() {
+		if let Some(pos) = tier1.iter().position(|&(_, m)| m == sp_m) {
+			let _ = pos;
+			continue;
 		}
+		tier2.retain(|&(_, m)| m != sp_m);
+		seen_masks.push(sp_m);
+		tier2.insert(0, (hc_idx, sp_m));
 	}
 
-	// Sort top cores descending by hand type importance / rough order so kicker plays align.
-	for km in kicker_plays(&view.areas, &top_cores[..top_cores.len().min(6)], nh) {
-		if !seen_masks.contains(&km) && legal.contains(&Action::Play(km)) {
-			let r = rough_score(&view.areas, &view.blind, &view.hands, km, flags);
-			if let Some((ht, _)) = r.core {
-				let hti = ht as usize;
-				if is_mask_valid_for_verb(g, core, hti, km) {
-					seen_masks.push(km);
-					tier2.push((hti, km));
+	if kicker_sensitive {
+		for km in kicker_plays(&view.areas, &top_cores[..top_cores.len().min(6)], nh) {
+			if !seen_masks.contains(&km) && legal.contains(&Action::Play(km)) {
+				let r = rough_score(&view.areas, &view.blind, &view.hands, km, flags, plasma);
+				if let Some((ht, _)) = r.core {
+					let hti = ht as usize;
+					if is_mask_valid_for_verb(g, core, hti, km) {
+						seen_masks.push(km);
+						tier2.insert(0, (hti, km));
+					}
 				}
+			}
+		}
+		for (hti, sqm) in sq_candidates {
+			if !seen_masks.contains(&sqm) {
+				seen_masks.push(sqm);
+				tier2.insert(0, (hti, sqm));
 			}
 		}
 	}
 
 	let mut out = tier1;
 	for item in tier2 {
-		if out.len() >= MAX_TOTAL_SIM {
+		if out.len() >= sim_cap {
 			break;
 		}
 		out.push(item);
 	}
-	out.truncate(MAX_TOTAL_SIM);
-	out
+	out.truncate(sim_cap);
+	(out, special_hc_mask)
 }
 
 /// Evaluates `best_mask` under single joker move `(from, to)` across `Scenarios`.
@@ -367,13 +510,16 @@ pub(super) fn write_tactical_preview(
 
 	let scenarios = Scenarios::new(g, TACTICAL_SAMPLES);
 	let core = core_ctx(g, hide_face_down);
-	let shortlist = shortlist_per_hand_type(g, scenarios.view(0), &core, nh);
+	let held_vals = card_held_values(g, nh);
+	let (shortlist, special_hc_mask) =
+		shortlist_per_hand_type(g, scenarios.view(0), &core, nh, scenarios.hidden(), &held_vals);
 	if shortlist.is_empty() {
 		return;
 	}
 
 	let need = nan_to_zero(g.blind.chips - g.round.chips).max(0.0);
 	let mut scratch = Scratch::default();
+	let hc_ht = HandType::HighCard as usize;
 
 	// Scenario 0 evaluation for every shortlisted play; keep best candidate per HandType.
 	let mut best_s0: [Option<(CardMask, f64, bool)>; N_HAND_TYPES] = [None; N_HAND_TYPES];
@@ -386,13 +532,23 @@ pub(super) fn write_tactical_preview(
 		let replace = match best_s0[ht] {
 			None => true,
 			Some((prev_mask, prev_s0, prev_chance)) => {
-				if need > 0.0 && !chance && !prev_chance && s0 >= need && prev_s0 >= need {
-					let hv = held_card_value(g, nh, mask);
-					let prev_hv = held_card_value(g, nh, prev_mask);
+				let cur_leth = need > 0.0 && !chance && s0 >= need;
+				let prev_leth = need > 0.0 && !prev_chance && prev_s0 >= need;
+				if cur_leth && prev_leth {
+					let hv = held_card_value_from(&held_vals, nh, mask);
+					let prev_hv = held_card_value_from(&held_vals, nh, prev_mask);
 					if (hv - prev_hv).abs() > 1e-9 {
 						hv > prev_hv
 					} else {
 						mask.len() < prev_mask.len() || (mask.len() == prev_mask.len() && s0 > prev_s0)
+					}
+				} else if ht == hc_ht && !cur_leth && !prev_leth && let Some(sp_m) = special_hc_mask {
+					if mask == sp_m {
+						true
+					} else if prev_mask == sp_m {
+						false
+					} else {
+						s0 > prev_s0
 					}
 				} else {
 					s0 > prev_s0
@@ -438,7 +594,7 @@ pub(super) fn write_tactical_preview(
 		} else {
 			0.0
 		};
-		let held_value = held_card_value(g, nh, mask);
+		let held_value = held_card_value_from(&held_vals, nh, mask);
 
 		let row = &mut play_out[ht * PLAY_PREVIEW_F..(ht + 1) * PLAY_PREVIEW_F];
 		row[0] = 1.0;
@@ -746,14 +902,23 @@ mod tests {
 		g.areas.hand.cards[3].rank = Rank::Six;
 		let nh = g.areas.hand.cards.len().min(MAX_HAND);
 		let core = core_ctx(&g, true);
-		let sl = shortlist_per_hand_type(&g, &g, &core, nh);
+		let held_vals = card_held_values(&g, nh);
+		let (sl, sp_m) = shortlist_per_hand_type(&g, &g, &core, nh, false, &held_vals);
 		let has_solo_six = sl.iter().any(|&(_, m)| m == CardMask::from_bits(1u32 << 3));
 		assert!(has_solo_six, "Sixth Sense shortlist should include solo 6 on Hand 1");
+		assert_eq!(sp_m, Some(CardMask::from_bits(1u32 << 3)));
+		let mut play_out = vec![0.0f32; N_HAND_TYPES * PLAY_PREVIEW_F];
+		let mut ctx_out = vec![0.0f32; TACTICAL_CTX_F];
+		let mut masks_out = vec![0.0f32; N_HAND_TYPES * PLAY_MASKS_F];
+		write_tactical_preview(&g, true, &mut play_out, &mut ctx_out, &mut masks_out);
+		let hc_row = &masks_out[(HandType::HighCard as usize) * PLAY_MASKS_F..(HandType::HighCard as usize + 1) * PLAY_MASKS_F];
+		assert_eq!(hc_row[3], 1.0, "HighCard play_mask must preserve solo 6 for Sixth Sense");
+		assert_eq!(hc_row[0], 0.0, "Higher HighCard (Ace) must not overwrite solo 6");
 	}
 
 	#[test]
 	fn play_masks_match_best_and_respect_boss_blinds() {
-		assert_eq!(OBS_SIZE, 9144);
+		assert_eq!(OBS_SIZE, 9343);
 		let masks_end = OBS_GROUPS
 			.iter()
 			.take_while(|(n, ..)| *n != "shop_cap_ctx")
@@ -858,7 +1023,7 @@ mod tests {
 		let mut sp = vec![0i32; N_SEL_VERBS * 3];
 		let mut hc = vec![0i32; super::super::HS_CTX];
 		env_c.write_all_obs(&mut obs, &mut sel, &mut m, &mut sp, &mut hc);
-		let pm_c = &obs[masks_off..OBS_SIZE];
+		let pm_c = &obs[masks_off..masks_end];
 		assert!(pm_c.iter().any(|&v| v > 0.5));
 		for ht in 0..N_HAND_TYPES {
 			let row = &pm_c[ht * PLAY_MASKS_F..(ht + 1) * PLAY_MASKS_F];
@@ -928,5 +1093,74 @@ mod tests {
 			let info = env_step.step_select(play_action_for_ht(ht) as i32, &cards);
 			assert_eq!(info.illegal, 0, "Face-down play_masks[{ht}] ({cards:?}) must not be illegal");
 		}
+	}
+
+	#[test]
+	fn tier0_dedup_finds_low_rank_glass_lethal_and_conserves_blue_seal() {
+		// Case 1: HighCard of a Polychrome Glass Two outscores Ace/King/Queen under Photograph/Glass
+		// even though its joker-free rough_score ranks dead last among 8 singletons.
+		let mut g = Game::new_run("TAC_TIER0_GLASS", Back::Red, Stake::White);
+		g.step(Action::SelectBlind).unwrap();
+		let ranks = [
+			Rank::Ace,
+			Rank::King,
+			Rank::Queen,
+			Rank::Jack,
+			Rank::Ten,
+			Rank::Nine,
+			Rank::Eight,
+			Rank::Two,
+		];
+		let suits = [
+			Suit::Spades,
+			Suit::Hearts,
+			Suit::Clubs,
+			Suit::Diamonds,
+			Suit::Spades,
+			Suit::Hearts,
+			Suit::Clubs,
+			Suit::Diamonds,
+		];
+		for i in 0..8 {
+			g.areas.hand.cards[i].rank = ranks[i];
+			g.areas.hand.cards[i].suit = suits[i];
+			g.areas.hand.cards[i].enhancement = Enhancement::Base;
+			g.areas.hand.cards[i].core.edition = None;
+			g.areas.hand.cards[i].seal = None;
+		}
+		g.areas.hand.cards[7].enhancement = Enhancement::Glass;
+		g.areas.hand.cards[7].core.edition = Some(Edition::Polychrome);
+		// Base High Card L1 = 5x1; Ace = 16x1 = 16; Poly Glass 2 = (5+2+10?) -> Glass x2, Poly x1.5 = 7 * 3 = 21.
+		g.blind.chips = 20.0;
+		let (mut pp, mut tc, mut pm) = zero_bufs();
+		write_tactical_preview(&g, true, &mut pp, &mut tc, &mut pm);
+		assert_eq!(tc[0], 1.0, "Tier-0 must detect lethal Polychrome Glass 2");
+		let hc_row = &pm[(HandType::HighCard as usize) * PLAY_MASKS_F..(HandType::HighCard as usize + 1) * PLAY_MASKS_F];
+		assert_eq!(hc_row[7], 1.0, "HighCard mask must select Polychrome Glass 2 at idx 7");
+		assert_eq!(hc_row[0], 0.0);
+
+		// Case 2: Multiple lethal Pairs -> choose the Pair of 2s so the Blue-Seal King stays in hand.
+		let mut g2 = Game::new_run("TAC_TIER0_SEAL", Back::Red, Stake::White);
+		g2.step(Action::SelectBlind).unwrap();
+		g2.areas.hand.cards[0].rank = Rank::King;
+		g2.areas.hand.cards[0].suit = Suit::Spades;
+		g2.areas.hand.cards[0].seal = Some(Seal::Blue);
+		g2.areas.hand.cards[1].rank = Rank::King;
+		g2.areas.hand.cards[1].suit = Suit::Hearts;
+		g2.areas.hand.cards[2].rank = Rank::Two;
+		g2.areas.hand.cards[2].suit = Suit::Clubs;
+		g2.areas.hand.cards[3].rank = Rank::Two;
+		g2.areas.hand.cards[3].suit = Suit::Diamonds;
+		for i in 4..8 {
+			g2.areas.hand.cards[i].rank = [Rank::Four, Rank::Six, Rank::Eight, Rank::Ten][i - 4];
+			g2.areas.hand.cards[i].suit = suits[i];
+			g2.areas.hand.cards[i].seal = None;
+		}
+		g2.blind.chips = 20.0; // Both Pair of Kings and Pair of 2s are lethal.
+		write_tactical_preview(&g2, true, &mut pp, &mut tc, &mut pm);
+		let pair_row = &pm[(HandType::Pair as usize) * PLAY_MASKS_F..(HandType::Pair as usize + 1) * PLAY_MASKS_F];
+		assert_eq!(pair_row[2], 1.0, "Pair of 2s should be chosen as lethal play");
+		assert_eq!(pair_row[3], 1.0);
+		assert_eq!(pair_row[0], 0.0, "Blue Seal King must remain held in hand");
 	}
 }

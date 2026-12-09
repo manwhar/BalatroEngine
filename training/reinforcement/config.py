@@ -208,12 +208,26 @@ class RLConfig:
     ent_coef: float = 0.01
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
+    muon_max_grad_norm: float = 2.0
+    adam_max_grad_norm: float = 1.0
 
-    # Phase 1: Distributional critic (`hl_gauss`) & unbiased auxiliary heads
-    critic_type: str = "scalar"      # "scalar" | "hl_gauss"
+    # Phase 1 / E1: Distributional critic (`hl_gauss` | `hl_gauss_pwin`) & auxiliary heads
+    critic_type: str = "scalar"      # "scalar" | "hl_gauss" | "hl_gauss_pwin"
     aux_heads: bool = False
+    aux_version: int = 1             # 1 = legacy 3-head; 2 = 3-head + masked 7-Ante survival
     aux_coef: float = 0.25
-    critic_warmup_updates: int = 0   # Optional critic+aux-only calibration updates on migration
+    critic_warmup_updates: int = 0   # Critic+aux-only calibration updates (trunk frozen)
+
+    # Phase E1: Async Full-Episode Stream-Keyed CRN Dr. GRPO + Pool B
+    crn_mode: bool = False
+    crn_k: int = 4
+    crn_batch_steps: int = 131_072
+    crn_rloo_weight: float = 0.5
+    crn_phase_lambda: float = 0.95
+    crn_max_ep_steps: int = 750
+    dr_grpo: bool = True
+    dr_grpo_adv_scale: float = 0.35
+    pool_b_frac: float = 0.15
 
     # Phase 3: Frozen Phase-2 anchor KL guardrail during shaped -> P(win) reward transition
     anchor_weights: str | None = None
