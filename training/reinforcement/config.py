@@ -217,6 +217,7 @@ class RLConfig:
     aux_version: int = 1             # 1 = legacy 3-head; 2 = 3-head + masked 7-Ante survival
     aux_coef: float = 0.25
     critic_warmup_updates: int = 0   # Critic+aux-only calibration updates (trunk frozen)
+    critic_warmup_lr: float = 0.0    # Optional higher LR during trunk-frozen critic warmup (0 = use lr schedule)
 
     # Phase E1: Async Full-Episode Stream-Keyed CRN Dr. GRPO + Pool B
     crn_mode: bool = False
@@ -239,7 +240,7 @@ class RLConfig:
     share_ctl: bool = False
     share_vf_target: float = 0.5
     share_ent_target: float = 0.018
-    share_every: int = 4
+    share_every: int = 8
     share_ema: float = 0.1
     share_max_step: float = 0.05
     share_vf_min: float = 0.005

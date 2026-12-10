@@ -111,7 +111,12 @@ class PPOTrainer:
 
     def begin_update(self, update: int, steps: int) -> float:
         c = self.cfg
-        lr = compute_lr(c, update, steps, self.state["kl_ctl"])
+        critic_only = bool(getattr(c, "critic_warmup_updates", 0) > 0 and (update + 1) <= c.critic_warmup_updates)
+        cw_lr = float(getattr(c, "critic_warmup_lr", 0.0))
+        if critic_only and cw_lr > 0.0:
+            lr = cw_lr
+        else:
+            lr = compute_lr(c, update, steps, self.state["kl_ctl"])
         frozen = bool(self.net.emb_params) and (c.embed_freeze_updates < 0 or update < c.embed_freeze_updates)
         sp_mult = float(getattr(c, "shop_preview_lr_mult", 1.0))
         for gp in self.opt.param_groups:
@@ -470,9 +475,8 @@ class PPOTrainer:
         for term in range(3):
             self.opt.zero_grad(set_to_none=True)
             for c0 in range(0, nb, cs):
-                pg, vl, ent, _, _, aux_loss, _, _ = self._forward_losses(b, jb[c0 : c0 + cs], a_mb[c0 : c0 + cs], nb)
-                val_obj = vl + (aux_coef * aux_loss if (aux_loss is not None and aux_coef > 0.0) else 0.0)
-                (pg if term == 0 else ent if term == 1 else val_obj).backward()
+                pg, vl, ent, _, _, _, _, _ = self._forward_losses(b, jb[c0 : c0 + cs], a_mb[c0 : c0 + cs], nb)
+                (pg if term == 0 else ent if term == 1 else vl).backward()
             gs = [q.grad.float().norm() for q in self.trunk if q.grad is not None]
             norms.append(float(torch.stack(gs).norm().item()) if gs else 0.0)
         self.opt.zero_grad(set_to_none=True)

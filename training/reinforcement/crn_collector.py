@@ -162,38 +162,49 @@ class CRNTicket:
 @dataclass(slots=True)
 class CompletedEpisode:
     ticket: CRNTicket
-    x: np.ndarray            # (L, D) float32
-    mask: np.ndarray         # (L, A) bool
-    a: np.ndarray            # (L,) int64
-    lp: np.ndarray           # (L,) float32
-    behav_lp: np.ndarray     # (L,) float32
-    v: np.ndarray            # (L,) float32
-    pk: np.ndarray           # (L, 5) int64
-    sp: np.ndarray           # (L, 4) int64
-    pm: np.ndarray           # (L, 5) int32
-    ante: np.ndarray         # (L,) int32
-    round_num: np.ndarray    # (L,) int32
-    dlr_sym: np.ndarray      # (L,) float32
-    r_win: float             # 0.0 or 1.0
-    max_ante_cleared: int    # 0..8
+    x_blocks: list[np.ndarray]  # Chunked (k, D) float32 views summing to L
+    mask: np.ndarray            # (L, A) bool
+    a: np.ndarray               # (L,) int64
+    lp: np.ndarray              # (L,) float32
+    behav_lp: np.ndarray        # (L,) float32
+    v: np.ndarray               # (L,) float32
+    pk: np.ndarray              # (L, 5) int64
+    sp: np.ndarray              # (L, 4) int64
+    pm: np.ndarray              # (L, 5) int32
+    ante: np.ndarray            # (L,) int32
+    round_num: np.ndarray       # (L,) int32
+    dlr_sym: np.ndarray         # (L,) float32
+    ro_unneeded: np.ndarray     # (L,) float32
+    r_win: float                # 0.0 or 1.0
+    max_ante_cleared: int       # 0..8
     blinds: int
     ep_return: float
     truncated_len: bool
 
+    @property
+    def x(self) -> np.ndarray:
+        """Concatenates chunked observation blocks on demand for callers inspecting `ep.x`."""
+        if not self.x_blocks:
+            return np.empty((0, 0), dtype=np.float32)
+        if len(self.x_blocks) == 1:
+            return self.x_blocks[0]
+        return np.concatenate(self.x_blocks, axis=0)
+
 
 class _SlotTrajectory:
-    """Dynamically growing float32 host-RAM storage for one in-flight episode."""
+    """Zero-copy chunked float32 observation storage + contiguous metadata for one in-flight episode."""
 
-    def __init__(self, obs_dim: int, n_actions: int, init_cap: int = 256) -> None:
+    def __init__(self, obs_dim: int, n_actions: int, init_cap: int = 256, block_size: int = 64) -> None:
         self.obs_dim = obs_dim
         self.n_actions = n_actions
         self.init_cap = init_cap
+        self._block_size = block_size
         self.n = 0
+        self._x_blocks: list[np.ndarray] = [np.empty((block_size, obs_dim), dtype=np.float32)]
         self._alloc(init_cap)
 
     def _alloc(self, cap: int) -> None:
         self.cap = cap
-        self.x = np.empty((cap, self.obs_dim), dtype=np.float32)
         self.mask = np.empty((cap, self.n_actions), dtype=bool)
         self.a = np.empty(cap, dtype=np.int64)
         self.lp = np.empty(cap, dtype=np.float32)
@@ -205,15 +216,57 @@ class _SlotTrajectory:
         self.ante = np.empty(cap, dtype=np.int32)
         self.round_num = np.empty(cap, dtype=np.int32)
         self.dlr_sym = np.empty(cap, dtype=np.float32)
+        self.ro_unneeded = np.zeros(cap, dtype=np.float32)
 
-    def _grow(self) -> None:
-        new_cap = self.cap + 128
-        for attr in ("x", "mask", "a", "lp", "behav_lp", "v", "pk", "sp", "pm", "ante", "round_num", "dlr_sym"):
+    def _grow_meta(self) -> None:
+        new_cap = self.cap + 256
+        for attr in ("mask", "a", "lp", "behav_lp", "v", "pk", "sp", "pm", "ante", "round_num", "dlr_sym", "ro_unneeded"):
             old = getattr(self, attr)
             new = np.empty((new_cap, *old.shape[1:]), dtype=old.dtype)
             new[: self.n] = old[: self.n]
             setattr(self, attr, new)
         self.cap = new_cap
+
+    def reset(self) -> None:
+        self.n = 0
+        self._x_blocks = [np.empty((self._block_size, self.obs_dim), dtype=np.float32)]
+
+    def append_split(
+        self,
+        obs_row: np.ndarray,
+        sel_row: np.ndarray,
+        obs_len: int,
+        mask_row: np.ndarray,
+        a: Any,
+        lp: Any,
+        behav_lp: Any,
+        v: Any,
+        pk_row: np.ndarray,
+        sp_row: np.ndarray,
+        pm_row: np.ndarray,
+        ante: Any,
+        round_num: Any,
+    ) -> None:
+        idx = self.n
+        if idx >= self.cap:
+            self._grow_meta()
+        blk_i, blk_off = divmod(idx, self._block_size)
+        if blk_i >= len(self._x_blocks):
+            self._x_blocks.append(np.empty((self._block_size, self.obs_dim), dtype=np.float32))
+        blk = self._x_blocks[blk_i]
+        blk[blk_off, :obs_len] = obs_row
+        blk[blk_off, obs_len:] = sel_row
+        self.mask[idx] = mask_row
+        self.a[idx] = a
+        self.lp[idx] = lp
+        self.behav_lp[idx] = behav_lp
+        self.v[idx] = v
+        self.pk[idx] = pk_row
+        self.sp[idx] = sp_row
+        self.pm[idx] = pm_row
+        self.ante[idx] = ante
+        self.round_num[idx] = round_num
+        self.n = idx + 1
 
     def append(
         self,
@@ -229,10 +282,14 @@ class _SlotTrajectory:
         ante: int,
         round_num: int,
     ) -> None:
-        if self.n >= self.cap:
-            self._grow()
+        obs_len = x_row.shape[0]
         idx = self.n
-        self.x[idx] = x_row
+        if idx >= self.cap:
+            self._grow_meta()
+        blk_i, blk_off = divmod(idx, self._block_size)
+        if blk_i >= len(self._x_blocks):
+            self._x_blocks.append(np.empty((self._block_size, self.obs_dim), dtype=np.float32))
+        self._x_blocks[blk_i][blk_off, :obs_len] = x_row
         self.mask[idx] = mask_row
         self.a[idx] = a
         self.lp[idx] = lp
@@ -243,7 +300,7 @@ class _SlotTrajectory:
         self.pm[idx] = pm_row
         self.ante[idx] = ante
         self.round_num[idx] = round_num
-        self.n += 1
+        self.n = idx + 1
 
     def finalize(
         self,
@@ -256,9 +313,16 @@ class _SlotTrajectory:
         truncated_len: bool,
     ) -> CompletedEpisode:
         n = self.n
+        if n > 0:
+            bs = self._block_size
+            last_b = (n - 1) // bs
+            last_n = n - last_b * bs
+            x_blocks = [self._x_blocks[j] if j < last_b else self._x_blocks[j][:last_n] for j in range(last_b + 1)]
+        else:
+            x_blocks = []
         ep = CompletedEpisode(
             ticket=ticket,
-            x=self.x[:n].copy(),
+            x_blocks=x_blocks,
             mask=self.mask[:n].copy(),
             a=self.a[:n].copy(),
             lp=self.lp[:n].copy(),
@@ -270,14 +334,15 @@ class _SlotTrajectory:
             ante=self.ante[:n].copy(),
             round_num=self.round_num[:n].copy(),
             dlr_sym=self.dlr_sym[:n].copy(),
+            ro_unneeded=self.ro_unneeded[:n].copy(),
             r_win=float(r_win),
             max_ante_cleared=int(max_ante_cleared),
             blinds=int(blinds),
             ep_return=float(ep_return),
             truncated_len=bool(truncated_len),
         )
-        self.n = 0
-        if self.cap > 384:
+        self.reset()
+        if self.cap > 512:
             self._alloc(self.init_cap)
         return ep
 
@@ -327,15 +392,28 @@ class AsyncCRNCollector:
         self.reward_lose = float(reward_lose)
         self._gmap: dict[str, tuple[int, int, int]] = dict(getattr(net.model, "g", {}))
 
+        self.obs_len = int(env.obs_size)
         self.obs_dim = int(env.obs_size + len(SEL_FEATURES))
         self.n_actions = int(env.n_actions)
-        self.slots: list[_SlotTrajectory] = [_SlotTrajectory(self.obs_dim, self.n_actions) for _ in range(env.n)]
+        self.slots: list[_SlotTrajectory] = [_SlotTrajectory(self.obs_dim, self.n_actions, init_cap=256) for _ in range(env.n)]
+        self.slot_lens = np.zeros(env.n, dtype=np.int32)
 
-        self._next_group_id = 1
-        self._ticket_q: deque[CRNTicket] = deque()
-        self._pending_groups: dict[int, list[CompletedEpisode]] = {}
-        self._ready_groups: deque[list[CompletedEpisode]] = deque()
-        self._ready_steps = 0
+        self.obs_pin: torch.Tensor | None = None
+        self.sel_pin: torch.Tensor | None = None
+        self.mask_pin: torch.Tensor | None = None
+        self.spec_pin: torch.Tensor | None = None
+        self.hctx_pin: torch.Tensor | None = None
+        if dev.type == "cuda":
+            self.obs_pin = torch.zeros(env._obs.shape, dtype=torch.float32, pin_memory=True)
+            self.sel_pin = torch.zeros(env._sel.shape, dtype=torch.float32, pin_memory=True)
+            self.mask_pin = torch.zeros(env._masks.shape, dtype=torch.uint8, pin_memory=True)
+            self.spec_pin = torch.zeros(env._specs.shape, dtype=torch.int32, pin_memory=True)
+            self.hctx_pin = torch.zeros(env._hctx.shape, dtype=torch.int32, pin_memory=True)
+            env._obs = self.obs_pin.numpy()
+            env._sel = self.sel_pin.numpy()
+            env._masks = self.mask_pin.numpy()
+            env._specs = self.spec_pin.numpy()
+            env._hctx = self.hctx_pin.numpy()
 
         self.cur_tickets: list[CRNTicket] = []
         self.nxt_tickets: list[CRNTicket] = []
@@ -344,10 +422,14 @@ class AsyncCRNCollector:
         self.ep_blinds = np.zeros(env.n, dtype=np.int32)
         self.ep_ret = np.zeros(env.n, dtype=np.float32)
         self.cur_ante = np.ones(env.n, dtype=np.int32)
-        self.o: dict[str, np.ndarray] = {}
-        self.info: dict[str, Any] = {}
+        self._o: dict[str, np.ndarray] = {}
+        self._info: dict[str, Any] = {}
 
-        # Avoid relying on TaskCurriculum internal pool_override unless Pool A exists
+        self._next_group_id = 1
+        self._ticket_q: deque[CRNTicket] = deque()
+        self._pending_groups: dict[int, list[CompletedEpisode]] = {}
+        self._ready_groups: deque[list[CompletedEpisode]] = deque()
+        self._ready_steps = 0
         self.total_pool_b_games = 0
 
     def _enqueue_group(self) -> None:
@@ -402,7 +484,7 @@ class AsyncCRNCollector:
             self._enqueue_group()
         return self._ticket_q.popleft()
 
-    def _apply_ticket_to_env(self, i: int, t: CRNTicket) -> None:
+    def _apply_ticket(self, i: int, t: CRNTicket) -> None:
         if t.is_pool:
             pool_obj = self.pool_b_obj if t.use_pool_b else self.curriculum.pool
             self.env.set_start(i, pool_obj, t.pool_sid, True)
@@ -411,31 +493,47 @@ class AsyncCRNCollector:
             self.env.set_deck(i, t.deck, t.stake)
 
     def reset(self) -> None:
-        self.cur_tickets = [self._pop_ticket() for _ in range(self.env.n)]
+        n = self.env.n
+        self.cur_tickets = [self._pop_ticket() for _ in range(n)]
         for i, t in enumerate(self.cur_tickets):
-            self._apply_ticket_to_env(i, t)
+            self._apply_ticket(i, t)
         seeds0 = np.array([t.seed for t in self.cur_tickets], dtype=np.uint64)
-        self.o, self.info = self.env.reset(seeds=seeds0)
+        self._o, self._info = self.env.reset(seeds=seeds0)
 
-        self.nxt_tickets = [self._pop_ticket() for _ in range(self.env.n)]
+        self.nxt_tickets = [self._pop_ticket() for _ in range(n)]
         for i, t in enumerate(self.nxt_tickets):
-            self._apply_ticket_to_env(i, t)
+            self._apply_ticket(i, t)
 
         self.prev_round.fill(0)
         self.ep_won_seen.fill(False)
         self.ep_blinds.fill(0)
         self.ep_ret.fill(0.0)
-        self.cur_ante = np.array([t.start_ante for t in self.cur_tickets], dtype=np.int32)
+        self.cur_ante[:] = np.array([t.start_ante for t in self.cur_tickets], dtype=np.int32)
         for sl in self.slots:
-            sl.n = 0
+            sl.reset()
+        self.slot_lens.fill(0)
 
     def _build_dev_inputs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray]:
-        b = torch.from_numpy(self.env.obs_buffer).to(self.dev, non_blocking=True)
-        sel = torch.from_numpy(self.o["selection"]).to(self.dev, non_blocking=True)
-        mask = torch.from_numpy(self.info["action_mask"]).to(self.dev, non_blocking=True).bool()
-        spec_t = torch.from_numpy(self.info["sel_spec"]).to(self.dev, non_blocking=True).long()
-        hctx_np = self.info["hand_ctx"]
-        hctx_t = torch.from_numpy(hctx_np).to(self.dev, non_blocking=True)
+        if self.obs_pin is not None:
+            assert (
+                self.sel_pin is not None
+                and self.mask_pin is not None
+                and self.spec_pin is not None
+                and self.hctx_pin is not None
+            )
+            b = self.obs_pin.to(self.dev, non_blocking=True)
+            sel = self.sel_pin.to(self.dev, non_blocking=True)
+            mask = self.mask_pin.to(self.dev, non_blocking=True).bool()
+            spec_t = self.spec_pin.to(self.dev, non_blocking=True).long()
+            hctx_t = self.hctx_pin.to(self.dev, non_blocking=True)
+            hctx_np = self.hctx_pin.numpy()
+        else:
+            b = torch.from_numpy(self.env.obs_buffer).to(self.dev, non_blocking=True)
+            sel = torch.from_numpy(self._o["selection"]).to(self.dev, non_blocking=True)
+            mask = torch.from_numpy(self._info["action_mask"]).to(self.dev, non_blocking=True).bool()
+            spec_t = torch.from_numpy(self._info["sel_spec"]).to(self.dev, non_blocking=True).long()
+            hctx_np = self._info["hand_ctx"]
+            hctx_t = torch.from_numpy(hctx_np).to(self.dev, non_blocking=True)
         x = torch.cat([b, sel], dim=1)
         return x, mask, spec_t, hctx_t, hctx_np
 
@@ -483,39 +581,41 @@ class AsyncCRNCollector:
 
         self.cur_tickets[i] = self.nxt_tickets[i]
         self.nxt_tickets[i] = self._pop_ticket()
-        self._apply_ticket_to_env(i, self.nxt_tickets[i])
+        self._apply_ticket(i, self.nxt_tickets[i])
         self.ep_blinds[i] = 0
         self.ep_ret[i] = 0.0
         self.ep_won_seen[i] = False
         self.prev_round[i] = 0
         self.cur_ante[i] = self.cur_tickets[i].start_ante
+        self.slot_lens[i] = 0
 
     def collect_batch(self, target_steps: int, update: int) -> tuple[Batch, dict[str, float]]:
+        self.net.model.eval()
         model = self.net.model
-        model.eval()
         gmap = self._gmap
         sc_off = gmap["scalars"][0] if "scalars" in gmap else -1
         bt_off = gmap["blind_tags"][0] if "blind_tags" in gmap else -1
         tags_info = gmap.get("tags")
+        n = self.env.n
+        obs_len = self.obs_len
+        slots = self.slots
+        slot_lens = self.slot_lens
+        antes_np = self.cur_ante
 
         total_env_steps = 0
-        illegal = 0
-        dead_ends = 0
-        softlocks = 0
-        reorder_unneeded = 0
-        skip_blinds = 0
-        skip_opps = 0
-        act_play = act_disc = act_shop = act_jmove = 0
+        illegal = dead_ends = softlocks = reorder_unneeded = 0
+        skip_blinds = skip_opps = 0
+        act_play = act_disc = act_jmove = act_shop = 0
 
         while self._ready_steps < target_steps:
-            x, mask, spec_t, hctx_t, _ = self._build_dev_inputs()
+            x, mask, spec_t, hctx_t, hctx_np = self._build_dev_inputs()
             with torch.no_grad():
                 a, lp, v, pk, sp, pm = model.act(
-                    x, mask, spec_t, hctx_t, self.info["hand_ctx"], amp=self.amp, pick_fn=self.net.pick_roll
+                    x, mask, spec_t, hctx_t, hctx_np, amp=self.amp, pick_fn=self.net.pick_roll
                 )
 
             behav_lp = lp
-            pre_mask_np = self.info["action_mask"]
+            pre_mask_np = self._info["action_mask"]
             pre_obs_np = self.env.obs_buffer
             bs_can_skip = pre_mask_np[:, _SKIP_BLIND_ID] & pre_mask_np[:, _SELECT_BLIND_ID]
             if bs_can_skip.any():
@@ -593,16 +693,15 @@ class AsyncCRNCollector:
                                 ksk_pos = torch.tensor(keep_skip_pos, device=self.dev, dtype=torch.long)
                                 behav_lp[ksk_idx] = mu_skip[ksk_pos].to(lp.dtype)
 
-            # Copy GPU tensors once to CPU host memory before stepping Rust
-            x_cpu = np.concatenate([self.env.obs_buffer, self.o["selection"]], axis=1)
+            obs_np = self.env.obs_buffer
+            sel_np = self._o["selection"]
             mask_cpu = pre_mask_np
-            a_np = a.detach().cpu().numpy()
-            lp_np = lp.detach().cpu().numpy().astype(np.float32)
-            blp_np = behav_lp.detach().cpu().numpy().astype(np.float32)
-            v_np = v.detach().cpu().numpy().astype(np.float32)
-            pk_np = pk.detach().cpu().numpy().astype(np.int32)
-            sp_np = sp.detach().cpu().numpy().astype(np.int64)
-            pm_np = pm.detach().cpu().numpy().astype(np.int32)
+            f_np = torch.stack([lp, behav_lp, v], dim=1).float().detach().cpu().numpy()
+            i_np = torch.cat([a[:, None].int(), pk.int(), sp.int(), pm.int()], dim=1).detach().cpu().numpy()
+            a_np = np.ascontiguousarray(i_np[:, 0], dtype=np.int32)
+            pk_np = np.ascontiguousarray(i_np[:, 1:6], dtype=np.int32)
+            sp_np = i_np[:, 6:10]
+            pm_np = i_np[:, 10:15]
             if bs_can_skip.any():
                 skip_blinds += int((a_np == _SKIP_BLIND_ID).sum())
             cats = np.bincount(_ACTION_CAT[a_np], minlength=5)
@@ -611,24 +710,28 @@ class AsyncCRNCollector:
             act_jmove += int(cats[3])
             act_shop += int(cats[4])
 
-            for i in range(self.env.n):
-                self.slots[i].append(
-                    x_cpu[i],
+            rounds_np = self.prev_round
+            for i in range(n):
+                slots[i].append_split(
+                    obs_np[i],
+                    sel_np[i],
+                    obs_len,
                     mask_cpu[i],
-                    int(a_np[i]),
-                    float(lp_np[i]),
-                    float(blp_np[i]),
-                    float(v_np[i]),
+                    a_np[i],
+                    f_np[i, 0],
+                    f_np[i, 1],
+                    f_np[i, 2],
                     pk_np[i],
                     sp_np[i],
                     pm_np[i],
-                    int(self.cur_ante[i]),
-                    int(self.prev_round[i]),
+                    antes_np[i],
+                    rounds_np[i],
                 )
+            slot_lens += 1
 
             reset_seeds = np.array([t.seed for t in self.nxt_tickets], dtype=np.uint64)
             o, r, term, trunc, info = self.env.step(a_np, pk_np, reset_seeds=reset_seeds)
-            total_env_steps += self.env.n
+            total_env_steps += n
             done = term | trunc
 
             illegal += int(info["illegal"].sum())
@@ -639,9 +742,10 @@ class AsyncCRNCollector:
 
             dlr_f = info["dollars"].astype(np.float32)
             dlr_sym = np.sign(dlr_f) * np.log1p(np.abs(dlr_f))
-            for i in range(self.env.n):
-                sl = self.slots[i]
-                sl.dlr_sym[sl.n - 1] = float(dlr_sym[i])
+            ro_u = info["reorder_unneeded"].astype(np.float32) if "reorder_unneeded" in info else None
+            for i in range(n):
+                slots[i].dlr_sym[slot_lens[i] - 1] = dlr_sym[i]
+                slots[i].ro_unneeded[slot_lens[i] - 1] = float(ro_u[i]) if ro_u is not None else 0.0
 
             now_won = (info["won"].astype(bool) | (info["ante"] > 8)) & (~self.ep_won_seen)
             delta_b = np.maximum(0, info["round"] - self.prev_round)
@@ -650,20 +754,16 @@ class AsyncCRNCollector:
             self.prev_round = np.where(done, 0, info["round"])
             self.ep_won_seen = np.where(done, False, self.ep_won_seen | now_won)
 
-            for i in range(self.env.n):
-                len_cap_hit = (not bool(done[i])) and (self.slots[i].n >= self.max_ep_steps)
-                if bool(done[i]) or len_cap_hit:
+            len_cap = (~done) & (slot_lens >= self.max_ep_steps)
+            fin = done | len_cap
+            if fin.any():
+                for i in np.flatnonzero(fin):
                     won_ep = bool(info["won"][i] or self.ep_won_seen[i] or (info["ante"][i] > 8))
-                    if len_cap_hit:
-                        # Reset stalled env on next cycle cleanly; rare guard at 750+ steps
-                        end_a = int(self.cur_ante[i])
-                    else:
-                        end_a = int(info["ante"][i])
-                    self._finalize_slot(i, won=won_ep, end_ante=end_a, truncated_len=len_cap_hit)
-                else:
-                    self.cur_ante[i] = max(1, int(info["ante"][i]))
-
-            self.o, self.info = o, info
+                    end_a = int(self.cur_ante[i]) if bool(len_cap[i]) else int(info["ante"][i])
+                    self._finalize_slot(int(i), won=won_ep, end_ante=end_a, truncated_len=bool(len_cap[i]))
+            alive = ~fin
+            self.cur_ante[alive] = np.maximum(1, info["ante"][alive])
+            self._o, self._info = o, info
 
         # Pack ready groups up to >= target_steps
         chosen_groups: list[list[CompletedEpisode]] = []
@@ -751,8 +851,12 @@ class AsyncCRNCollector:
             for ep in grp:
                 L = len(ep.a)
                 end = cursor + L
-                x_all[cursor:end] = ep.x
-                ep.x = np.empty((0, 0), dtype=np.float32)  # Free episode obs immediately to avoid ~5 GB double copy
+                c_x = cursor
+                for blk in ep.x_blocks:
+                    bl = blk.shape[0]
+                    x_all[c_x : c_x + bl] = blk
+                    c_x += bl
+                ep.x_blocks.clear()  # Free episode obs immediately to avoid ~5 GB double copy
                 mask_all[cursor:end] = ep.mask
                 a_all[cursor:end] = ep.a
                 lp_all[cursor:end] = ep.lp
@@ -778,9 +882,13 @@ class AsyncCRNCollector:
                 if k_n > 1:
                     b_minus = (r_sum - ep.r_win) / float(k_n - 1)
                     a_rloo = ep.r_win - b_minus
-                    adv_all[cursor:end] = w_rloo * a_rloo + (1.0 - w_rloo) * (g_ret - ep.v)
+                    adv_ep = w_rloo * a_rloo + (1.0 - w_rloo) * (g_ret - ep.v)
                 else:
-                    adv_all[cursor:end] = g_ret - ep.v
+                    adv_ep = g_ret - ep.v
+                ro_pen = max(self.toggle_cost, self.unneeded_reorder_penalty)
+                if ro_pen > 0.0:
+                    adv_ep = adv_ep - np.float32(ro_pen) * ep.ro_unneeded
+                adv_all[cursor:end] = adv_ep
 
                 # Full-episode unbiased auxiliary targets
                 rwin_all[cursor:end] = ep.r_win
