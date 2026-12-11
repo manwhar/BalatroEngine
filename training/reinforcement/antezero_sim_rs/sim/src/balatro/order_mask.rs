@@ -25,7 +25,7 @@ const FULL_REACH: usize = MAX_PICKS + 1;
 
 /// Whether the order of `g`'s jokers may change what the next action does,
 /// in a state where a reorder can be offered.
-pub(super) fn order_may_matter(g: &Game) -> bool {
+pub(crate) fn order_may_matter(g: &Game) -> bool {
 	let jokers = &g.areas.jokers;
 	if order_matters_anywhere(jokers, g.areas.limits.jokers.limit) {
 		return true;

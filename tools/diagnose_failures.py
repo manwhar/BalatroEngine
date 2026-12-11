@@ -139,6 +139,7 @@ def diagnose_checkpoint(
     device_str: str = "cuda",
     stochastic: bool = False,
     tactical_assist: bool = False,
+    combat_solver: bool = False,
     progress: bool = True,
 ) -> dict[str, Any]:
     dev = torch.device(device_str if (device_str != "cuda" or torch.cuda.is_available()) else "cpu")
@@ -241,10 +242,21 @@ def diagnose_checkpoint(
                 pick_fn=net.pick_roll,
                 greedy=not stochastic,
             )
-            a_np = a_t.cpu().numpy()
-            pk_np = pk_t.cpu().numpy()
+            a_np = np.ascontiguousarray(a_t.cpu().numpy(), dtype=np.int32)
+            pk_np = np.ascontiguousarray(pk_t.cpu().numpy(), dtype=np.int32)
             pm_np = pm_t.cpu().numpy()
-            if tactical_assist:
+            if combat_solver:
+                active_u8 = np.fromiter(
+                    (1 if slot_done[i] < slot_target[i] else 0 for i in range(n_envs)),
+                    dtype=np.uint8,
+                    count=n_envs,
+                )
+                sw, pl, di, re = vec.apply_combat_solver(a_np, pk_np, active_u8)
+                m["solver_utility_swaps"] += sw
+                m["solver_plays"] += pl
+                m["solver_discards"] += di
+                m["solver_reorders"] += re
+            elif tactical_assist:
                 apply_tactical_assist_batch(buf, info["action_mask"], info["hand_ctx"], a_np, pk_np, gmap)
             pre_chosen_ht_lethal = np.zeros(n_envs, dtype=bool)
 
@@ -701,6 +713,11 @@ def print_report(rep: dict[str, Any]) -> None:
         f"sub5_nonlethal={_pct(m['rust_mask_sub5_nonlethal_used'], m['rust_mask_sub5_nonlethal_opp'])}"
     )
     print(f"  Lethal avail but didn't play:   {m['lethal_avail_but_not_play']} | Round losses after lethal seen: {m['lethal_throw_round_losses']}")
+    if m["solver_plays"] + m["solver_discards"] + m["solver_utility_swaps"] + m["solver_reorders"] > 0:
+        print(
+            f"  CombatSolver actions: plays={m['solver_plays']} | discards={m['solver_discards']} | "
+            f"utility_swaps={m['solver_utility_swaps']} | combat_reorders={m['solver_reorders']}"
+        )
     print(f"  Illegal={m['illegal']} | DeadEnds={m['dead_ends']} | SoftlocksAvoided={m['softlocks_avoided']} | UnneededReorders={m['reorder_unneeded']}")
 
     print("\n6. Top Blind Skip Tags (offered vs skipped):")
@@ -721,6 +738,7 @@ def main() -> None:
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--stochastic", action="store_true", help="Sample stochastically instead of greedy argmax.")
     p.add_argument("--tactical-assist", action="store_true", help="Enable zero-peeking Phase E0 Blueprint swaps and lethal execution guard.")
+    p.add_argument("--combat-solver", action="store_true", help="Enable zero-peeking Phase E1.5 Rust combat solver.")
     p.add_argument("--out-json", default="")
     args = p.parse_args()
 
@@ -732,6 +750,7 @@ def main() -> None:
         threads=args.threads,
         stochastic=args.stochastic,
         tactical_assist=args.tactical_assist,
+        combat_solver=args.combat_solver,
     )
     print_report(rep)
     if args.out_json:

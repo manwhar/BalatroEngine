@@ -18,7 +18,8 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 pub use self::deckfix::{DeckMetrics, deck_metrics};
-use self::hand_eval::{CoreCtx, HS_ANY, MAX_HAND, N_HANDS, core_ctx, core_rule, sel_ctx, sel_eval};
+pub(crate) use self::hand_eval::{CoreCtx, HS_ANY, MAX_HAND, N_HANDS, core_ctx, core_rule};
+use self::hand_eval::{sel_ctx, sel_eval};
 pub use self::hand_eval::{HS_CTX, straight_lut};
 pub use self::ids::{jokers_by_key, vouchers_by_key};
 #[cfg(test)]
@@ -28,7 +29,7 @@ use self::obs::{
 	write_obs_selection, write_obs_with_cache,
 };
 pub use self::obs::{OBS_GROUPS, OBS_SIZE, SEL_F};
-use self::order_mask::order_may_matter;
+pub(crate) use self::order_mask::order_may_matter;
 use self::script::{Header, Step, skip_refused};
 pub use self::script::{ScriptError, StartPoint, load_starts};
 use crate::actions::Action;
@@ -36,6 +37,7 @@ use crate::card::{AnyCard, Card, CardLike, CardMask, Kind, PlayingCard};
 use crate::data::{Back, Edition, Seal, Spectral, Tarot};
 use crate::game::{Area, BlindSlot, Game, Phase, State};
 use crate::obs::BuildPreview;
+use crate::solver::{CombatDecision, CombatEconWeights, solve_combat_step};
 use crate::{SEED_CHARS, Stake, consumables, num};
 
 /// The number of actions: the length of the mask that
@@ -1597,5 +1599,23 @@ impl BalEnv {
 		let dollars = self.g.run.dollars as i32;
 		info.dollars = dollars;
 		info.steps = self.steps;
+	}
+
+	/// Runs the Phase E1.5 zero-peeking combat solver for the current environment
+	/// state given the neural policy's `policy_action` and optional econ weights.
+	#[must_use]
+	pub fn solve_combat(
+		&self, policy_action: i32, weights: Option<CombatEconWeights>,
+	) -> Option<CombatDecision> {
+		let mut m = [0u8; N_ACTIONS];
+		self.mask(&mut m);
+		solve_combat_step(
+			&self.g,
+			self.cfg.hide_face_down,
+			self.jokers_reordered,
+			&m,
+			policy_action,
+			weights,
+		)
 	}
 }

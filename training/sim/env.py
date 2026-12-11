@@ -306,6 +306,14 @@ class BalatroEnv:
         """Returns `(state_name, ante, round, chips, blind_chips, run_won, is_terminal)`."""
         return tuple(self._core.status())  # type: ignore[return-value]
 
+    def solve_combat(self, policy_action: int) -> tuple[int, tuple[int, ...], int] | None:
+        """Runs Phase E1.5 combat solver for this env given `policy_action`."""
+        res = self._core.solve_combat(int(policy_action))
+        if res is None:
+            return None
+        act, picks, kind = res
+        return int(act), tuple(int(p) for p in picks), int(kind)
+
     def clone_env(self, resample_seed: int | None = None) -> "BalatroEnv":
         """Returns a lightweight deep clone of this `BalatroEnv`, optionally resampling hidden state."""
         cloned = object.__new__(BalatroEnv)
@@ -585,6 +593,23 @@ class BalatroVecEnv:
     def game_statuses(self) -> list[tuple[str, int, int, float, float, bool, bool]]:
         """Returns `(state_name, ante, round, chips, blind_chips, run_won, is_terminal)` per slot."""
         return [tuple(s) for s in self._core.game_statuses()]
+
+    def apply_combat_solver(
+        self,
+        actions: np.ndarray,
+        picks: np.ndarray,
+        active_slots: np.ndarray | None = None,
+    ) -> tuple[int, int, int, int]:
+        """Runs Phase E1.5 Rust combat solver in parallel across slots, mutating `actions`/`picks` in place."""
+        a = np.ascontiguousarray(actions, dtype=np.int32)
+        p = np.ascontiguousarray(picks, dtype=np.int32)
+        act_u8 = None if active_slots is None else np.ascontiguousarray(active_slots, dtype=np.uint8)
+        counts = self._core.apply_combat_solver(a, p, act_u8)
+        if a is not actions:
+            actions[:] = a
+        if p is not picks:
+            picks[:] = p
+        return int(counts[0]), int(counts[1]), int(counts[2]), int(counts[3])
 
 
 def env_kwargs(cfg: dict[str, Any]) -> dict[str, Any]:

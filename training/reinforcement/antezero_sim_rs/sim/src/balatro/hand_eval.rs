@@ -11,10 +11,10 @@ use crate::num;
 
 /// The hand cards an observation has rows for; cards past them cannot be
 /// picked.
-pub(super) const MAX_HAND: usize = 24;
-pub(super) const N_HANDS: usize = 12;
+pub(crate) const MAX_HAND: usize = 24;
+pub(crate) const N_HANDS: usize = 12;
 /// The declared "hand" of a plain play: any one to five cards.
-pub(super) const HS_ANY: usize = N_HANDS;
+pub(crate) const HS_ANY: usize = N_HANDS;
 /// The length of the hand context that [`BalEnv::write_all_obs`] writes, from
 /// which a policy computes the pick masks of the declared-hand plays itself.
 ///
@@ -266,18 +266,18 @@ pub(super) fn sel_eval(ctx: &SelCtx, bits: u32, count: usize) -> u32 {
 
 /// What the per-pick rule reads of the hand.
 #[derive(Clone, Copy)]
-pub(super) struct CoreCtx {
-	pub(super) nh: usize,
+pub(crate) struct CoreCtx {
+	pub(crate) nh: usize,
 	/// A card's rank id less 2, or -1 for a card without a rank.
-	pub(super) rank: [i8; MAX_HAND],
+	pub(crate) rank: [i8; MAX_HAND],
 	/// The suits a card counts as for a flush, bit `q` for `Suit::ALL[q]`.
-	pub(super) suit: [u8; MAX_HAND],
-	pub(super) forced: u32,
-	pub(super) ff: bool,
-	pub(super) sc: bool,
+	pub(crate) suit: [u8; MAX_HAND],
+	pub(crate) forced: u32,
+	pub(crate) ff: bool,
+	pub(crate) sc: bool,
 	/// The fewest and the most cards the boss lets a play have.
-	pub(super) lo: usize,
-	pub(super) hi: usize,
+	pub(crate) lo: usize,
+	pub(crate) hi: usize,
 	/// The hand's cards of each rank: `cnt[0]` of any suit, `cnt[1 + q]` of
 	/// suit `q`.
 	cnt: [[u8; 13]; 5],
@@ -303,7 +303,7 @@ impl Default for CoreCtx {
 
 /// The context of the hand being selected in `g`. With `hide`, a face-down
 /// card has no rank and no suit.
-pub(super) fn core_ctx(g: &Game, hide: bool) -> CoreCtx {
+pub(crate) fn core_ctx(g: &Game, hide: bool) -> CoreCtx {
 	let mut x = CoreCtx::default();
 	if g.flow.state != State::SelectingHand || g.is_terminal() {
 		return x;
@@ -504,7 +504,7 @@ fn count(set: u16) -> i32 {
 
 /// Returns `(legal_next_cards_mask, can_stop)` for declared hand `hand` (`0..=11`,
 /// or `HS_ANY = 12`) and current selection bitmask `prefix` (forced cards included).
-pub(super) fn core_rule(ctx: &CoreCtx, hand: usize, prefix: u32) -> (u32, bool) {
+pub(crate) fn core_rule(ctx: &CoreCtx, hand: usize, prefix: u32) -> (u32, bool) {
 	let budget = num::id(ctx.hi);
 	let lo = num::id(ctx.lo);
 	let num_sel = prefix.count_ones().cast_signed();

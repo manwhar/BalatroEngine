@@ -32,6 +32,7 @@ pub mod rng;
 mod round;
 mod run;
 mod shop;
+pub mod solver;
 
 pub use actions::{Action, ActionError, ParseError};
 pub use card::mask::CardMask;

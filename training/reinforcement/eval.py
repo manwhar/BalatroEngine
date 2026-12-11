@@ -47,6 +47,7 @@ class EvalResult:
     per_deck: dict[str, dict[str, float]]
     ante_hist: dict[str, list[int]] = field(default_factory=dict)
     loss_ante_hist: dict[str, list[int]] = field(default_factory=dict)
+    solver_stats: dict[str, int] = field(default_factory=dict)
 
 
 @torch.no_grad()
@@ -65,6 +66,7 @@ def run_eval_episodes(
     amp: bool = True,
     reorder_mask: bool = False,
     tactical_assist: bool = False,
+    combat_solver: bool = False,
     progress: bool = True,
 ) -> EvalResult:
     """Runs `episodes` complete games across `decks` at `stake` in parallel `BalatroVecEnv`."""
@@ -136,6 +138,7 @@ def run_eval_episodes(
         except ImportError:
             pbar = None
 
+    solver_counts = [0, 0, 0, 0]
     try:
         while done_games < total_target and step_i < max_loop_steps:
             step_i += 1
@@ -161,9 +164,20 @@ def run_eval_episodes(
                 greedy=greedy,
             )
             apk = torch.cat([a[:, None], pk], dim=1).cpu().numpy()
-            a_np = apk[:, 0]
+            a_np = np.ascontiguousarray(apk[:, 0], dtype=np.int32)
             pk_np = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
-            if tactical_assist:
+            if combat_solver:
+                active_u8 = np.fromiter(
+                    (1 if slot_done[i] < slot_target[i] else 0 for i in range(n_envs)),
+                    dtype=np.uint8,
+                    count=n_envs,
+                )
+                c_sw, c_pl, c_di, c_re = vec.apply_combat_solver(a_np, pk_np, active_u8)
+                solver_counts[0] += c_sw
+                solver_counts[1] += c_pl
+                solver_counts[2] += c_di
+                solver_counts[3] += c_re
+            elif tactical_assist:
                 apply_tactical_assist_batch(vec.obs_buffer, info["action_mask"], info["hand_ctx"], a_np, pk_np, gmap)
 
             o, _, term, trunc, info = vec.step(a_np, pk_np)
@@ -219,6 +233,16 @@ def run_eval_episodes(
             "mean_blinds": (v["blinds_sum"] / g) if v["games"] > 0 else 0.0,
         }
 
+    solver_stats = (
+        {
+            "utility_swaps": solver_counts[0],
+            "plays": solver_counts[1],
+            "discards": solver_counts[2],
+            "combat_reorders": solver_counts[3],
+        }
+        if combat_solver
+        else {}
+    )
     return EvalResult(
         episodes=games,
         wins=wins,
@@ -231,6 +255,7 @@ def run_eval_episodes(
         per_deck=per_deck,
         ante_hist=ante_hist,
         loss_ante_hist=loss_ante_hist,
+        solver_stats=solver_stats,
     )
 
 
@@ -245,6 +270,7 @@ def evaluate_policy(
     amp: bool = True,
     reorder_mask: bool = False,
     tactical_assist: bool = False,
+    combat_solver: bool = False,
     include_sampled: bool = True,
 ) -> dict[str, Any]:
     """Evaluates greedy (and optionally sampled) Gold-Stake performance across all 15 decks."""
@@ -259,6 +285,7 @@ def evaluate_policy(
         amp=amp,
         reorder_mask=reorder_mask,
         tactical_assist=tactical_assist,
+        combat_solver=combat_solver,
     )
     out: dict[str, Any] = {
         "greedy_win": greedy_res.win_rate,
@@ -271,6 +298,8 @@ def evaluate_policy(
         "greedy_loss_ante_hist": greedy_res.loss_ante_hist,
         "eval_sec": greedy_res.elapsed_sec,
     }
+    if greedy_res.solver_stats:
+        out["greedy_solver_stats"] = greedy_res.solver_stats
     if include_sampled:
         samp_res = run_eval_episodes(
             net,
@@ -283,6 +312,7 @@ def evaluate_policy(
             amp=amp,
             reorder_mask=reorder_mask,
             tactical_assist=tactical_assist,
+            combat_solver=combat_solver,
         )
         out["sampled_win"] = samp_res.win_rate
         out["sampled_ci"] = (samp_res.ci_low, samp_res.ci_high)
@@ -305,6 +335,8 @@ def evaluate_all_stakes(
     seed: int = 200_000,
     amp: bool = True,
     reorder_mask: bool = True,
+    tactical_assist: bool = False,
+    combat_solver: bool = False,
     progress: bool = True,
 ) -> dict[str, Any]:
     """Evaluates greedy win rate across all 8 Balatro stakes in a single batched `BalatroVecEnv`."""
@@ -386,9 +418,11 @@ def evaluate_all_stakes(
                 greedy=True,
             )
             apk = torch.cat([a[:, None], pk], dim=1).cpu().numpy()
-            a_np = apk[:, 0]
+            a_np = np.ascontiguousarray(apk[:, 0], dtype=np.int32)
             pk_np = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
-            if tactical_assist:
+            if combat_solver:
+                vec.apply_combat_solver(a_np, pk_np)
+            elif tactical_assist:
                 apply_tactical_assist_batch(vec.obs_buffer, info["action_mask"], info["hand_ctx"], a_np, pk_np, gmap)
 
             o, _, term, trunc, info = vec.step(a_np, pk_np)
@@ -789,6 +823,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--greedy-only", action="store_true")
     p.add_argument("--reorder-mask", action="store_true", help="Mask provably neutral joker reorders.")
     p.add_argument("--tactical-assist", action="store_true", help="Enable zero-peeking Phase E0 Blueprint swaps and lethal execution guard.")
+    p.add_argument("--combat-solver", action="store_true", help="Enable zero-peeking Phase E1.5 Rust combat solver.")
     p.add_argument("--search", action="store_true", help="Also benchmark Run95RoundSearch lookahead.")
     p.add_argument("--search-gate", type=int, default=16)
     p.add_argument("--search-final", type=int, default=32)
@@ -826,6 +861,8 @@ def main(argv: list[str] | None = None) -> None:
             seed=args.seed,
             amp=(dev.type == "cuda"),
             reorder_mask=args.reorder_mask,
+            tactical_assist=args.tactical_assist,
+            combat_solver=args.combat_solver,
         )
         lo, hi = ares["overall_ci"]
         print(
@@ -871,6 +908,7 @@ def main(argv: list[str] | None = None) -> None:
         amp=(dev.type == "cuda"),
         reorder_mask=args.reorder_mask,
         tactical_assist=args.tactical_assist,
+        combat_solver=args.combat_solver,
         include_sampled=not args.greedy_only,
     )
     lo, hi = res["greedy_ci"]
@@ -879,6 +917,12 @@ def main(argv: list[str] | None = None) -> None:
         f"win={res['greedy_win']:.2%} [95% CI {lo:.2%}..{hi:.2%}] "
         f"mean_ante={res['greedy_ante']:.2f} blinds={res['greedy_blinds']:.2f}"
     )
+    if "greedy_solver_stats" in res:
+        ss = res["greedy_solver_stats"]
+        print(
+            f"Solver  (E1.5): plays={ss['plays']} | discards={ss['discards']} | "
+            f"utility_swaps={ss['utility_swaps']} | combat_reorders={ss['combat_reorders']}"
+        )
     if "sampled_win" in res:
         slo, shi = res["sampled_ci"]
         print(

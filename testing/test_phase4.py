@@ -1616,6 +1616,83 @@ def test_phase_e1_utility_swap_fix_9343_migration_and_crn_collector() -> None:
     print(f"PASS: test_phase_e1_utility_swap_fix_9343_migration_and_crn_collector (pool_b={len(pool_pts)}, surv_bce={res1['aux_surv_bce']:.4f}, kl={res2['kl']:.5f})")
 
 
+def test_phase_e1_5_combat_solver() -> None:
+    """Verifies Phase E1.5 Rust combat solver PyO3 bindings, invariance, and vectorized rollout integration."""
+    import json
+    from training.sim.env import ACTION_INDEX, BalatroEnv, BalatroVecEnv, obs_layout
+    from training.models.io import build_policy
+    from training.reinforcement.eval import run_eval_episodes
+
+    # 1. Single-env Cerulean Bell & policy-deferral check (`USE_CONS_0` is never overridden)
+    env = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True)
+    try:
+        obs, info = env.reset(seed="E15PY")
+        assert env.solve_combat(ACTION_INDEX["USE_CONS_0"]) is None, "Must never override consumable usage!"
+        # Enter round and step using solver until blind clears or ends cleanly with 0 illegal moves.
+        dec_blind = env.solve_combat(ACTION_INDEX["SELECT_BLIND"])
+        if dec_blind is not None:
+            a_sw, pk_sw, _ = dec_blind
+            _, _, _, _, info = env.step((a_sw, pk_sw))
+            assert info["illegal"] == 0
+        _, _, _, _, info = env.step(ACTION_INDEX["SELECT_BLIND"])
+        assert info["illegal"] == 0
+
+        steps = 0
+        while not bool(env.status()[6]) and env.status()[0] == "SelectingHand" and steps < 20:
+            dec = env.solve_combat(ACTION_INDEX["PLAY"])
+            assert dec is not None
+            act_id, picks_t, _ = dec
+            _, _, _, _, step_info = env.step((act_id, picks_t))
+            assert step_info["illegal"] == 0, f"Illegal solver step: act={act_id}, picks={picks_t}"
+            steps += 1
+    finally:
+        env.close()
+
+    # 2. Vectorized `apply_combat_solver` active_slots mask & in-place overwrite
+    vec = BalatroVecEnv(4, stake=8, reorder_mask=True, obs_hide_face_down=True, threads=2)
+    try:
+        o, info = vec.reset()
+        a_np = np.full(4, ACTION_INDEX["SELECT_BLIND"], dtype=np.int32)
+        vec.step(a_np, np.full((4, 5), -1, dtype=np.int32))
+        a_play = np.full(4, ACTION_INDEX["PLAY"], dtype=np.int32)
+        pk_play = np.full((4, 5), -1, dtype=np.int32)
+        active = np.array([1, 0, 1, 0], dtype=np.uint8)
+        sw, pl, di, re = vec.apply_combat_solver(a_play, pk_play, active)
+        assert sw + pl + di + re == 2, f"Expected exactly 2 active slots solved, got {(sw, pl, di, re)}"
+        assert int(a_play[1]) == ACTION_INDEX["PLAY"] and int(pk_play[1, 0]) == -1, "Inactive slot was touched!"
+        assert int(pk_play[0, 0]) >= 0 and int(pk_play[2, 0]) >= 0, "Active slots missing solver picks!"
+    finally:
+        vec.close()
+
+    # 3. End-to-end eval harness integration with `--combat-solver`
+    groups, _ = obs_layout()
+    dev = torch.device("cpu")
+    net = build_policy(groups, dev, d_model=128, layers=2, heads=4, embed_from="", len_buckets=4)
+    er = run_eval_episodes(
+        net,
+        dev,
+        episodes=15,
+        stake=8,
+        num_envs=15,
+        threads=4,
+        seed=12345,
+        amp=False,
+        reorder_mask=True,
+        combat_solver=True,
+        progress=False,
+    )
+    assert er.episodes == 15
+    assert er.solver_stats.get("plays", 0) > 0
+    assert er.solver_stats.get("discards", 0) >= 0
+    assert json.loads(json.dumps(er.solver_stats)) == er.solver_stats
+
+    print(
+        f"PASS: test_phase_e1_5_combat_solver "
+        f"(plays={er.solver_stats['plays']}, discards={er.solver_stats['discards']}, "
+        f"swaps={er.solver_stats['utility_swaps']}, reorders={er.solver_stats['combat_reorders']})"
+    )
+
+
 if __name__ == "__main__":
     test_gumbel_mcts_operators()
     test_symbolic_macro_candidates_and_utility_reorders()
@@ -1628,6 +1705,7 @@ if __name__ == "__main__":
     test_phase_e0_kl_safety_toggle_exempt_utility_swap_and_rust_fixes()
     test_phase_e0b_split_clip_behav_logp_and_critic_warmup_freeze()
     test_phase_e1_utility_swap_fix_9343_migration_and_crn_collector()
+    test_phase_e1_5_combat_solver()
     test_load_slots_and_determinization_hygiene()
     test_batched_search_engine_round_and_shop()
     test_replay_dataset_and_bf16_safety()
