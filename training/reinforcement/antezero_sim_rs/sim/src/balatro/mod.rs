@@ -37,7 +37,9 @@ use crate::card::{AnyCard, Card, CardLike, CardMask, Kind, PlayingCard};
 use crate::data::{Back, Edition, Seal, Spectral, Tarot};
 use crate::game::{Area, BlindSlot, Game, Phase, State};
 use crate::obs::BuildPreview;
-use crate::solver::{CombatDecision, CombatEconWeights, solve_combat_step};
+use crate::solver::{
+	CombatDecision, CombatEconWeights, solve_combat_step, solve_combat_step_with_picks,
+};
 use crate::{SEED_CHARS, Stake, consumables, num};
 
 /// The number of actions: the length of the mask that
@@ -1615,6 +1617,27 @@ impl BalEnv {
 			self.jokers_reordered,
 			&m,
 			policy_action,
+			weights,
+		)
+	}
+
+	/// Runs Phase E1.5 combat solver given `(policy_action, policy_picks)` and
+	/// `full_combat` (`false` = surgical policy-guarded mode, `true` = full oracle).
+	#[must_use]
+	pub fn solve_combat_with_picks(
+		&self, policy_action: i32, policy_picks: Option<[i32; MAX_PICKS]>, full_combat: bool,
+		weights: Option<CombatEconWeights>,
+	) -> Option<CombatDecision> {
+		let mut m = [0u8; N_ACTIONS];
+		self.mask(&mut m);
+		solve_combat_step_with_picks(
+			&self.g,
+			self.cfg.hide_face_down,
+			self.jokers_reordered,
+			&m,
+			policy_action,
+			policy_picks,
+			full_combat,
 			weights,
 		)
 	}

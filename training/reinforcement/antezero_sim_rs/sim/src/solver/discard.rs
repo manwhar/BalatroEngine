@@ -524,10 +524,12 @@ pub fn find_safe_farm_discard_when_lethal(
 				keep_cards.push(c.clone());
 			}
 		}
-		// Add worst-case neutral non-black debuffed filler cards representing `draw_n` drawn cards.
+		// Add worst-case debuffed filler cards (only break Blackboard if unseen deck actually contains non-black cards).
+		let all_unseen_black = kd.cards.iter().all(|c| c.is_black(senv.has_smeared));
+		let filler_suit = if all_unseen_black { Suit::Spades } else { Suit::Hearts };
 		let draw_n = KnownDeck::next_draw_count(g, nh, dm.len(), true);
 		for d_i in 0..draw_n {
-			let mut junk = PlayingCard::new(999_000 + u32::try_from(d_i).unwrap_or(0), Suit::Hearts, Rank::Two);
+			let mut junk = PlayingCard::new(999_000 + u32::try_from(d_i).unwrap_or(0), filler_suit, Rank::Two);
 			junk.core.debuff = true;
 			keep_cards.push(junk);
 		}

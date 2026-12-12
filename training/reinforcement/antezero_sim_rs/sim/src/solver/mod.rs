@@ -28,7 +28,7 @@ use discard::{evaluate_best_discard, find_safe_farm_discard_when_lethal};
 use fast_score::ScoreEnv;
 use play::{
 	PlayCand, apply_play_order_in_scratch, best_play_joker_reorder, encode_play_action_picks,
-	evaluate_plays, phase_utility_swap_picks,
+	eval_play_picks, evaluate_plays, phase_utility_swap_picks, picks_to_ordered,
 };
 
 /// Marginal post-blind continuation weights for `$J_{\text{combat}}$`.
@@ -123,17 +123,110 @@ pub struct CombatDecision {
 	pub kind: OverrideKind,
 }
 
+fn is_play_policy_action(act: i32) -> bool {
+	let Ok(u) = usize::try_from(act) else {
+		return false;
+	};
+	u == ACT_PLAY || (ACT_PLAY_HAND..ACT_PLAY_HAND + N_HANDS - 1).contains(&u)
+}
+
 fn is_combat_policy_action(act: i32) -> bool {
 	let Ok(u) = usize::try_from(act) else {
 		return false;
 	};
-	u == ACT_PLAY
-		|| u == ACT_DISCARD
-		|| u == ACT_REORDER_JOKERS
-		|| (ACT_PLAY_HAND..ACT_PLAY_HAND + N_HANDS - 1).contains(&u)
+	u == ACT_DISCARD || u == ACT_REORDER_JOKERS || is_play_policy_action(act)
 }
 
-/// Solves a single step for `g` when `--combat-solver` is active.
+/// Selects the strongest guaranteed-lethal play (preferring `policy_action`'s `HandType`
+/// within 0.015 utility to respect scaling/Telescope alignment) and reports `has_1hand_lethal`.
+fn select_lethal_aligned_play(
+	plays: &[PlayCand], w: &CombatEconWeights, policy_action: i32, hands_left: f64, need: f64,
+) -> (PlayCand, bool) {
+	let mut best_play = plays[0].clone();
+	let pol_ht_opt = usize::try_from(policy_action)
+		.ok()
+		.and_then(|u| (ACT_PLAY_HAND..ACT_PLAY_HAND + N_HANDS - 1).contains(&u).then(|| HandType::ALL[u - ACT_PLAY_HAND]));
+	if need > 0.0
+		&& best_play.min_score >= need
+		&& let Some(pol_ht) = pol_ht_opt
+		&& best_play.hand_type != pol_ht
+	{
+		let best_u = best_play.combat_utility(w, hands_left, need);
+		if let Some(aligned) = plays.iter().find(|p| {
+			p.hand_type == pol_ht
+				&& p.min_score >= need
+				&& !p.resets_bus
+				&& !p.resets_obelisk
+				&& p.combat_utility(w, hands_left, need) >= best_u - 0.015
+		}) {
+			best_play = aligned.clone();
+		}
+	}
+	let has_1hand_lethal = need <= 0.0 || best_play.min_score >= need;
+	(best_play, has_1hand_lethal)
+}
+
+/// Checks whether a single joker reorder unlocks a guaranteed 1-hand lethal among the top 3 plays.
+fn try_unlock_lethal_reorder(
+	g: &Game, senv: &ScoreEnv, plays: &[PlayCand], need: f64, hide_face_down: bool,
+) -> Option<CombatDecision> {
+	for p in plays.iter().take(3) {
+		if let Some(rp) = best_play_joker_reorder(g, senv, p, need, hide_face_down) {
+			let scenarios = Scenarios::new(g, 1);
+			let mut scratch = Scratch::default();
+			let copy = scratch.copy(scenarios.view(0), scenarios.alt(0));
+			play::apply_joker_picks_in_scratch(copy, &rp);
+			let rm = apply_play_order_in_scratch(copy, &p.ordered);
+			if let Some(pr) = preview_in(copy, rm)
+				&& !pr.score.is_nan()
+				&& pr.score >= need
+			{
+				return Some(CombatDecision {
+					action: num::id(ACT_REORDER_JOKERS),
+					picks: rp,
+					kind: OverrideKind::CombatReorder,
+				});
+			}
+		}
+	}
+	None
+}
+
+/// Finalizes a chosen [`PlayCand`]: optionally runs `best_play_joker_reorder` first, else encodes `(ACT_PLAY*, picks)`.
+fn finalize_play(
+	g: &Game, senv: &ScoreEnv, cand: &PlayCand, need: f64, hide_face_down: bool,
+	mask: &[u8; N_ACTIONS], can_reorder: bool,
+) -> CombatDecision {
+	if can_reorder
+		&& let Some(rp) = best_play_joker_reorder(g, senv, cand, need, hide_face_down)
+	{
+		return CombatDecision {
+			action: num::id(ACT_REORDER_JOKERS),
+			picks: rp,
+			kind: OverrideKind::CombatReorder,
+		};
+	}
+	let (act, picks) = encode_play_action_picks(g, mask, cand.hand_type, &cand.ordered);
+	CombatDecision {
+		action: act,
+		picks,
+		kind: OverrideKind::Play,
+	}
+}
+
+fn has_dna_or_sixth_opp(g: &Game, senv: &ScoreEnv, hide_face_down: bool) -> bool {
+	if g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::Dna)) {
+		return true;
+	}
+	senv.cons_room
+		&& g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::SixthSense))
+		&& g.areas.hand.cards.iter().any(|c| {
+			let visible = !(hide_face_down && c.core.face_down);
+			visible && !c.core.debuff && !c.is_stone() && c.rank == Rank::Six
+		})
+}
+
+/// Solves a single step for `g` in **full combat oracle mode** (Phase E2 teacher / offline solver).
 ///
 /// - On `ACT_SELECT_BLIND` and `ACT_END_SHOP`, inserts safe phase-aligned
 ///   `Blueprint` / `Brainstorm` utility swaps when `!jokers_reordered`.
@@ -202,32 +295,17 @@ pub fn solve_combat_step(
 		return None;
 	}
 
-	// 3. Identify best guaranteed 1-hand lethal play (checking if a joker reorder flips a near-lethal!).
-	let mut best_play = plays[0].clone();
-	let mut has_1hand_lethal = need <= 0.0 || best_play.min_score >= need;
+	// 3. Identify best guaranteed 1-hand lethal play (respecting policy's HandType on ties to keep scaling/Telescope alignment).
+	let (best_play, has_1hand_lethal) =
+		select_lethal_aligned_play(&plays, &w, policy_action, hands_left, need);
 
 	// Even when current best isn't lethal yet, check whether a single joker reorder turns
 	// the strongest candidate into guaranteed 1-hand lethal!
-	if !has_1hand_lethal && can_reorder {
-		for p in plays.iter().take(3) {
-			if let Some(rp) = best_play_joker_reorder(g, &senv, p, need, hide_face_down) {
-				let scenarios = Scenarios::new(g, 1);
-				let mut scratch = Scratch::default();
-				let copy = scratch.copy(scenarios.view(0), scenarios.alt(0));
-				play::apply_joker_picks_in_scratch(copy, &rp);
-				let rm = apply_play_order_in_scratch(copy, &p.ordered);
-				if let Some(pr) = preview_in(copy, rm)
-					&& !pr.score.is_nan()
-					&& pr.score >= need
-				{
-					return Some(CombatDecision {
-						action: num::id(ACT_REORDER_JOKERS),
-						picks: rp,
-						kind: OverrideKind::CombatReorder,
-					});
-				}
-			}
-		}
+	if !has_1hand_lethal
+		&& can_reorder
+		&& let Some(dec) = try_unlock_lethal_reorder(g, &senv, &plays, need, hide_face_down)
+	{
+		return Some(dec);
 	}
 
 	// 4. Hand 1 special trigger check: DNA / Sixth Sense when hands_left >= 2 and remaining hand safely clears!
@@ -236,22 +314,7 @@ pub fn solve_combat_step(
 		&& !senv.has_hidden_joker
 		&& let Some(sp_play) = try_hand1_dna_or_sixth(g, &senv, &plays, need, &w, hide_face_down)
 	{
-		if can_reorder
-			&& let Some(rp) = best_play_joker_reorder(g, &senv, &sp_play, need, hide_face_down)
-		{
-			return Some(CombatDecision {
-				action: num::id(ACT_REORDER_JOKERS),
-				picks: rp,
-				kind: OverrideKind::CombatReorder,
-			});
-		}
-		let (act, picks) =
-			encode_play_action_picks(g, mask, sp_play.hand_type, &sp_play.ordered);
-		return Some(CombatDecision {
-			action: act,
-			picks,
-			kind: OverrideKind::Play,
-		});
+		return Some(finalize_play(g, &senv, &sp_play, need, hide_face_down, mask, can_reorder));
 	}
 
 	// 5. Regime A: Guaranteed 1-hand lethal ALREADY in hand!
@@ -271,36 +334,41 @@ pub fn solve_combat_step(
 				farm.mask,
 			));
 		}
-
-		if can_reorder
-			&& let Some(rp) = best_play_joker_reorder(g, &senv, &best_play, need, hide_face_down)
-		{
-			return Some(CombatDecision {
-				action: num::id(ACT_REORDER_JOKERS),
-				picks: rp,
-				kind: OverrideKind::CombatReorder,
-			});
-		}
-		let (act, picks) =
-			encode_play_action_picks(g, mask, best_play.hand_type, &best_play.ordered);
-		return Some(CombatDecision {
-			action: act,
-			picks,
-			kind: OverrideKind::Play,
-		});
+		return Some(finalize_play(g, &senv, &best_play, need, hide_face_down, mask, can_reorder));
 	}
 
-	// 6. Regime B: No 1-hand lethal yet -> compare top PLAY vs best hypergeometric/CRN DISCARD!
+	solve_regime_b(
+		g,
+		&senv,
+		&kd,
+		&plays,
+		best_play,
+		mask,
+		jokers_reordered,
+		can_reorder,
+		hide_face_down,
+		&w,
+	)
+}
+
+/// Regime B: No 1-hand lethal yet -> compare top PLAY vs best hypergeometric/CRN DISCARD.
+#[expect(clippy::too_many_arguments, reason = "regime B multi-hand vs discard comparison")]
+fn solve_regime_b(
+	g: &Game, senv: &ScoreEnv, kd: &KnownDeck, plays: &[PlayCand], mut best_play: PlayCand,
+	mask: &[u8; N_ACTIONS], jokers_reordered: bool, can_reorder: bool, hide_face_down: bool,
+	w: &CombatEconWeights,
+) -> Option<CombatDecision> {
+	let need = (g.blind.chips - g.round.chips).max(0.0);
+	let hands_left = g.round.hands_left.max(1.0);
+	let discards_left = g.round.discards_left.max(0.0);
 	let disc_opt = if discards_left > 0.0 && mask[ACT_DISCARD] != 0 {
-		evaluate_best_discard(g, &senv, &kd, hide_face_down, &w)
+		evaluate_best_discard(g, senv, kd, hide_face_down, w)
 	} else {
 		None
 	};
 
 	if hands_left <= 1.0 {
 		if let Some(dc) = disc_opt {
-			// Last hand & discards remain: discard whenever best play cannot guarantee clear
-			// and discard gives strictly better clear odds (or best play is 0% clear).
 			let play_p = best_play.p_clear.clamp(0.0, 1.0);
 			let disc_wins = if play_p < 1e-6 {
 				dc.p_clear_1hand > 0.0 || dc.expected_best_score > best_play.mean_score
@@ -308,78 +376,227 @@ pub fn solve_combat_step(
 				dc.p_clear_1hand > play_p + 0.015
 			};
 			if disc_wins {
-				return Some(finalize_discard(
-					g,
-					hide_face_down,
-					jokers_reordered,
-					can_reorder,
-					dc.mask,
-				));
+				return Some(finalize_discard(g, hide_face_down, jokers_reordered, can_reorder, dc.mask));
 			}
 		}
-		if can_reorder
-			&& let Some(rp) = best_play_joker_reorder(g, &senv, &best_play, need, hide_face_down)
-		{
-			return Some(CombatDecision {
-				action: num::id(ACT_REORDER_JOKERS),
-				picks: rp,
-				kind: OverrideKind::CombatReorder,
-			});
-		}
-		let (act, picks) =
-			encode_play_action_picks(g, mask, best_play.hand_type, &best_play.ordered);
-		return Some(CombatDecision {
-			action: act,
-			picks,
-			kind: OverrideKind::Play,
-		});
+		return Some(finalize_play(g, senv, &best_play, need, hide_face_down, mask, can_reorder));
 	}
 
-	// hands_left >= 2.0: compare best multi-hand PLAY vs DISCARD on shared CRN footing!
 	let (best_p_idx, play_multi_p, play_multi_u) =
-		best_multi_hand_play(g, &senv, &kd, &plays, need, hands_left, discards_left, hide_face_down, &w);
+		best_multi_hand_play(g, senv, kd, plays, need, hands_left, discards_left, hide_face_down, w);
 	best_play = plays[best_p_idx].clone();
-	let _ = &mut has_1hand_lethal;
 
 	if let Some(dc) = disc_opt {
-		let safety_violation = dc.p_clear_multi + w.safety_delta_p < play_multi_p;
-		if !safety_violation && dc.j_combat > play_multi_u + 1e-4 {
-			return Some(finalize_discard(
-				g,
-				hide_face_down,
-				jokers_reordered,
-				can_reorder,
-				dc.mask,
-			));
+		let has_green = !senv.has_hidden_joker
+			&& g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::GreenJoker));
+		let per_hand_pace = need / hands_left.max(1.0);
+		let weak_pace_discard = best_play.mean_score < 0.50 * per_hand_pace
+			&& dc.expected_best_score >= (best_play.mean_score * 1.35).max(best_play.mean_score + 20.0)
+			&& !has_green;
+		let tol = if weak_pace_discard { 0.12 } else { w.safety_delta_p };
+		let safety_violation = dc.p_clear_multi + tol < play_multi_p;
+		if !safety_violation && (weak_pace_discard || dc.j_combat > play_multi_u + 1e-4) {
+			return Some(finalize_discard(g, hide_face_down, jokers_reordered, can_reorder, dc.mask));
 		}
-		// If best play fails blind-rule sanity (e.g. Mouth locking into junk while discard searches cleanly):
 		if dc.p_clear_multi > play_multi_p + 0.03 {
-			return Some(finalize_discard(
-				g,
-				hide_face_down,
-				jokers_reordered,
-				can_reorder,
-				dc.mask,
-			));
+			return Some(finalize_discard(g, hide_face_down, jokers_reordered, can_reorder, dc.mask));
 		}
 	}
 
-	if can_reorder
-		&& let Some(rp) = best_play_joker_reorder(g, &senv, &best_play, need, hide_face_down)
-	{
-		return Some(CombatDecision {
-			action: num::id(ACT_REORDER_JOKERS),
-			picks: rp,
-			kind: OverrideKind::CombatReorder,
-		});
+	Some(finalize_play(g, senv, &best_play, need, hide_face_down, mask, can_reorder))
+}
+
+#[expect(clippy::too_many_arguments, reason = "last-hand surgical rescue helper")]
+fn solve_guarded_last_hand(
+	g: &Game, senv: &ScoreEnv, plays: &[PlayCand], mask: &[u8; N_ACTIONS], policy_action: i32,
+	pol_picks: &[i32; MAX_PICKS], pol_mask: CardMask, jokers_reordered: bool, can_reorder: bool,
+	hide_face_down: bool, w: &CombatEconWeights,
+) -> Option<CombatDecision> {
+	let need = (g.blind.chips - g.round.chips).max(0.0);
+	let hands_left = g.round.hands_left.max(1.0);
+	let discards_left = g.round.discards_left.max(0.0);
+	let (pol_min, pol_mean, pol_p) = eval_play_picks(g, senv, pol_picks, need, hide_face_down)
+		.map_or((0.0, 0.0, 0.0), |(_, mn, me, pc)| (mn, me, pc));
+	if pol_min >= need {
+		return None;
 	}
-	let (act, picks) =
-		encode_play_action_picks(g, mask, best_play.hand_type, &best_play.ordered);
-	Some(CombatDecision {
-		action: act,
-		picks,
-		kind: OverrideKind::Play,
-	})
+	if !plays.is_empty() {
+		let (best_play, has_1hand_lethal) =
+			select_lethal_aligned_play(plays, w, policy_action, hands_left, need);
+		if has_1hand_lethal {
+			return Some(finalize_play(g, senv, &best_play, need, hide_face_down, mask, can_reorder));
+		}
+		if can_reorder && let Some(dec) = try_unlock_lethal_reorder(g, senv, plays, need, hide_face_down) {
+			return Some(dec);
+		}
+	}
+	if discards_left > 0.0 && mask[ACT_DISCARD] != 0 {
+		let kd = KnownDeck::from_game(g, hide_face_down);
+		if let Some(dc) = evaluate_best_discard(g, senv, &kd, hide_face_down, w) {
+			let disc_wins = if pol_p < 1e-6 {
+				dc.p_clear_1hand > 0.0 || dc.expected_best_score > pol_mean
+			} else {
+				dc.p_clear_1hand > pol_p + 0.015
+			};
+			if disc_wins {
+				return Some(finalize_discard(g, hide_face_down, jokers_reordered, can_reorder, dc.mask));
+			}
+		}
+	}
+	if discards_left <= 0.0
+		&& !plays.is_empty()
+		&& (plays[0].p_clear > pol_p + 0.02
+			|| (pol_p < 1e-6 && plays[0].mean_score > pol_mean * 1.15 && plays[0].mask != pol_mask))
+	{
+		return Some(finalize_play(g, senv, &plays[0], need, hide_face_down, mask, can_reorder));
+	}
+	None
+}
+
+/// Phase E1.5 policy-aligned combat solver entry point for live evaluation & self-play.
+///
+/// - When `full_combat` is `true`, OR outside `SelectingHand` (`BlindSelect`/`Shop` utility swaps),
+///   OR when no concrete `policy_picks` are provided (`None` or `picks[0] < 0`), delegates directly
+///   to full [`solve_combat_step`].
+/// - When `full_combat` is `false` and the policy provides concrete `SelectingHand` picks,
+///   applies strictly policy-synergistic surgical tactical upgrades without disturbing learned
+///   multi-hand economy/scaling/shop rhythms:
+///   1. Hand-1 `DNA` / `Sixth Sense` solo activation when remaining hand safely clears.
+///   2. Last-hand (`hands_left <= 1`) missed lethal fix (or discard rescue / last-ditch upgrade if not clearing).
+///   3. Early-ante (`ante <= 2`) or `Trading Card` Discard-1 non-lethal discard refinement.
+#[must_use]
+#[expect(clippy::too_many_arguments, reason = "policy action+picks+full_combat override entrypoint")]
+pub fn solve_combat_step_with_picks(
+	g: &Game, hide_face_down: bool, jokers_reordered: bool, mask: &[u8; N_ACTIONS],
+	policy_action: i32, policy_picks: Option<[i32; MAX_PICKS]>, full_combat: bool,
+	weights_opt: Option<CombatEconWeights>,
+) -> Option<CombatDecision> {
+	if g.is_terminal() {
+		return None;
+	}
+	let pol_picks = match policy_picks {
+		Some(pk) if !full_combat && pk[0] >= 0 && g.flow.state == State::SelectingHand => pk,
+		_ => {
+			return solve_combat_step(
+				g,
+				hide_face_down,
+				jokers_reordered,
+				mask,
+				policy_action,
+				weights_opt,
+			);
+		}
+	};
+
+	if !is_combat_policy_action(policy_action) || policy_action == num::id(ACT_REORDER_JOKERS) {
+		return None;
+	}
+	let nh = g.areas.hand.cards.len().min(MAX_HAND);
+	if nh == 0 {
+		return None;
+	}
+
+	let pol_is_play = is_play_policy_action(policy_action);
+	let pol_is_disc = policy_action == num::id(ACT_DISCARD);
+	let need = (g.blind.chips - g.round.chips).max(0.0);
+	let hands_left = g.round.hands_left.max(1.0);
+	let discards_left = g.round.discards_left.max(0.0);
+	let can_reorder = !jokers_reordered && mask[ACT_REORDER_JOKERS] != 0;
+	let senv = ScoreEnv::from_game(g, hide_face_down);
+
+	let want_dna_sixth = g.round.hands_played < 0.5
+		&& hands_left >= 2.0
+		&& !senv.has_hidden_joker
+		&& has_dna_or_sixth_opp(g, &senv, hide_face_down);
+	let want_last_hand = pol_is_play && hands_left <= 1.0 && need > 0.0;
+	let has_trading_disc1 = discards_left > 0.0
+		&& mask[ACT_DISCARD] != 0
+		&& g.round.discards_used < 0.5
+		&& !senv.has_hidden_joker
+		&& g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::Trading));
+	let want_disc_refine =
+		pol_is_disc && discards_left > 0.0 && mask[ACT_DISCARD] != 0 && (g.run.ante <= 2 || has_trading_disc1);
+
+	if !want_dna_sixth && !want_last_hand && !want_disc_refine {
+		return None;
+	}
+
+	let w = weights_opt.unwrap_or_else(|| CombatEconWeights::from_game(g));
+	let (pol_mask, _) = picks_to_ordered(g, &pol_picks);
+	let plays = evaluate_plays(g, &senv, &w, hide_face_down);
+
+	// 1. Hand 1 DNA / Sixth Sense solo trigger (safe pace or disjoint lethal remaining).
+	if want_dna_sixth
+		&& let Some(sp_play) = try_hand1_dna_or_sixth(g, &senv, &plays, need, &w, hide_face_down)
+		&& (!pol_is_play || pol_mask != sp_play.mask)
+	{
+		return Some(finalize_play(g, &senv, &sp_play, need, hide_face_down, mask, can_reorder));
+	}
+
+	// 2. Last hand (`hands_left <= 1`) safety net: fix missed lethal or hopeless-play discard rescue.
+	if want_last_hand
+		&& let Some(dec) = solve_guarded_last_hand(
+			g,
+			&senv,
+			&plays,
+			mask,
+			policy_action,
+			&pol_picks,
+			pol_mask,
+			jokers_reordered,
+			can_reorder,
+			hide_face_down,
+			&w,
+		)
+	{
+		return Some(dec);
+	}
+
+	// 3. Early-ante (`<= 2`) & Trading Card Discard-1 non-lethal discard refinement.
+	if want_disc_refine {
+		let has_1hand_lethal = need <= 0.0 || plays.first().is_some_and(|p| p.min_score >= need);
+		let kd = KnownDeck::from_game(g, hide_face_down);
+		if g.run.ante <= 2 && !has_1hand_lethal && !plays.is_empty() {
+			let (best_play, _) =
+				select_lethal_aligned_play(&plays, &w, policy_action, hands_left, need);
+			if let Some(dec) = solve_regime_b(
+				g,
+				&senv,
+				&kd,
+				&plays,
+				best_play,
+				mask,
+				jokers_reordered,
+				can_reorder,
+				hide_face_down,
+				&w,
+			) && dec.kind == OverrideKind::Discard
+				&& picks_to_ordered(g, &dec.picks).0 != pol_mask
+			{
+				return Some(dec);
+			}
+		}
+		if has_trading_disc1 {
+			if has_1hand_lethal && !plays.is_empty() {
+				let (best_play, _) =
+					select_lethal_aligned_play(&plays, &w, policy_action, hands_left, need);
+				if let Some(farm) =
+					find_safe_farm_discard_when_lethal(g, &senv, &kd, &best_play, hide_face_down, &w)
+					&& farm.mask.len() == 1
+					&& farm.mask != pol_mask
+				{
+					return Some(finalize_discard(g, hide_face_down, jokers_reordered, can_reorder, farm.mask));
+				}
+			} else if let Some(dc) = evaluate_best_discard(g, &senv, &kd, hide_face_down, &w)
+				&& dc.mask.len() == 1
+				&& dc.mask != pol_mask
+			{
+				return Some(finalize_discard(g, hide_face_down, jokers_reordered, can_reorder, dc.mask));
+			}
+		}
+	}
+
+	None
 }
 
 /// Wraps a chosen `discard_mask`: inserts a `Mail` / `Burnt` / `Faceless` copier
@@ -546,15 +763,11 @@ fn best_multi_hand_play(
 	let seed_base = rng::FNV_OFFSET_BASIS
 		^ u64::try_from(g.run.round).unwrap_or(0).wrapping_mul(0x9e37_79b9_7f4a_7c15);
 
-	// Select up to 8 diverse candidates so redundant kicker variants of one 3oaK/Pair never crowd out Flush/Straight/2Pair.
-	let mut cand_indices: Vec<usize> = Vec::with_capacity(8);
+	// Select up to 10 diverse candidates: top shortest + max-cycle (up to 5-card) per distinct (HandType, score).
+	let mut cand_indices: Vec<usize> = Vec::with_capacity(10);
 	for (pi, p) in plays.iter().enumerate() {
-		if cand_indices.len() >= 8 {
+		if cand_indices.len() >= 10 {
 			break;
-		}
-		if pi == 0 {
-			cand_indices.push(pi);
-			continue;
 		}
 		let score_key = num::trunc(p.mean_score.max(0.0));
 		let duplicate = cand_indices.iter().any(|&ci| {
@@ -567,6 +780,25 @@ fn best_multi_hand_play(
 		});
 		if !duplicate {
 			cand_indices.push(pi);
+			// Also enqueue the longest safe kicker-cycle variant (e.g. 5-card cycle) of this exact hand!
+			if cand_indices.len() < 10
+				&& need > p.mean_score
+				&& let Some((cyc_i, _)) = plays
+					.iter()
+					.enumerate()
+					.filter(|&(qi, q)| {
+						qi != pi
+							&& q.hand_type == p.hand_type
+							&& num::trunc(q.mean_score.max(0.0)) == score_key
+							&& q.mask.len() > p.mask.len()
+							&& q.held_value + 0.05 >= p.held_value
+							&& q.econ_delta + 0.05 >= p.econ_delta
+							&& !cand_indices.contains(&qi)
+					})
+					.max_by(|&(_, a), &(_, b)| a.mask.len().cmp(&b.mask.len()).then(a.mean_score.total_cmp(&b.mean_score)))
+			{
+				cand_indices.push(cyc_i);
+			}
 		}
 	}
 
@@ -662,8 +894,12 @@ fn best_multi_hand_play(
 		let mean_next = sum_next / num::float(n_samples);
 		let p_surv = multi_hand_survival(p_next_1h, mean_next, rem_need, rem_h, discards_left);
 
-		// Apples-to-apples expected remaining hands at end of round.
-		let extra_after_miss = (rem_need / mean_next.max(1.0)).clamp(1.0, rem_h);
+		// Apples-to-apples expected remaining hands using identical 0.65 subsequent-hand decay.
+		let extra_after_miss = if rem_need <= mean_next {
+			1.0
+		} else {
+			1.0 + ((rem_need - mean_next) / (0.65 * mean_next).max(1.0)).clamp(0.0, (rem_h - 1.0).max(0.0))
+		};
 		let exp_saved_hands =
 			((hands_left - 2.0).max(0.0) * p_next_1h + (hands_left - 1.0 - extra_after_miss).max(0.0) * (1.0 - p_next_1h))
 				.max(0.0);
@@ -685,11 +921,14 @@ fn best_multi_hand_play(
 		let cand_extra = p.econ_delta * w.w_dollar
 			+ p.scale_delta * w.w_scale_tick
 			+ p.held_value * w.w_blue_seal * 0.5;
-		// Prevent small CRN sample variance from replacing a much stronger top play with junk.
+		// Never sacrifice a strong paced hand (>= 75% per-hand pace) for a much weaker Pair/HighCard
+		// off 10-sample CRN variance; only allow big sacrifices when desperate or hugely higher survival.
+		let base_on_pace = base_mean_ref >= 0.75 * (need / hands_left.max(1.0));
+		let req_dp = if base_on_pace { 0.14 } else { 0.09 };
 		let much_weaker = pi > 0
 			&& p.mean_score < base_mean_ref * 0.70
 			&& cand_extra <= base_extra_ref + 1e-4
-			&& p_surv <= base_p_surv + 0.025;
+			&& p_surv <= base_p_surv + req_dp;
 
 		if (best_idx == 0 && best_p_surv < 0.0) || (!much_weaker && u > best_u + 1e-5) {
 			best_p_surv = p_surv;
@@ -1275,5 +1514,107 @@ mod tests {
 			!picked.contains(&0),
 			"must conserve Blue Seal card (index 0) on lethal play even when consumables are full, picked={picked:?}"
 		);
+	}
+
+	#[test]
+	fn policy_guarded_preserves_multi_hand_and_fixes_last_hand_lethal_and_discards() {
+		let mut g = Game::new_run("E15_GUARD", Back::Red, Stake::Gold);
+		g.flow.phase = Phase::Round;
+		g.flow.state = State::SelectingHand;
+		g.run.ante = 4; // Late ante: multi-hand farm plays and late discards stay under policy control.
+		g.blind.chips = 150.0;
+		g.round.chips = 0.0;
+		g.round.hands_left = 3.0;
+		g.round.discards_left = 2.0;
+		add_joker(&mut g, Joker::Joker); // +4 Mult -> Flush easily clears 150.
+		g.areas.hand.cards = vec![
+			PlayingCard::new(400, Suit::Spades, Rank::Ace),
+			PlayingCard::new(401, Suit::Spades, Rank::King),
+			PlayingCard::new(402, Suit::Spades, Rank::Ten),
+			PlayingCard::new(403, Suit::Spades, Rank::Seven),
+			PlayingCard::new(404, Suit::Spades, Rank::Four),
+			PlayingCard::new(405, Suit::Hearts, Rank::Two),
+			PlayingCard::new(406, Suit::Diamonds, Rank::Three),
+		];
+		let mask = [1u8; N_ACTIONS];
+		let pol_picks = [5, -1, -1, -1, -1]; // Policy intentionally farms High Card 2 of Hearts on hands_left=3.
+		assert!(
+			solve_combat_step_with_picks(&g, true, false, &mask, num::id(ACT_PLAY), Some(pol_picks), false, None).is_none(),
+			"multi-hand guarded mode must preserve policy's intentional non-lethal h>=2 play"
+		);
+
+		// Same hand on last hand (`hands_left = 1`): must catch missed lethal and override to Spades Flush!
+		g.round.hands_left = 1.0;
+		let dec = solve_combat_step_with_picks(&g, true, false, &mask, num::id(ACT_PLAY), Some(pol_picks), false, None)
+			.expect("last-hand guard must rescue missed 1-hand lethal");
+		assert_eq!(dec.kind, OverrideKind::Play);
+		let flush_act = ACT_PLAY_HAND + HandType::ALL.iter().position(|&h| h == HandType::Flush).unwrap();
+		assert_eq!(dec.action, num::id(flush_act));
+
+		// On Ante 1 non-lethal discard, guarded mode upgrades a weak discard keeping four Hearts!
+		g.run.ante = 1;
+		g.blind.chips = 10_000.0; // No 1-hand lethal available
+		g.round.hands_left = 3.0;
+		g.areas.hand.cards = vec![
+			PlayingCard::new(410, Suit::Hearts, Rank::Ace),
+			PlayingCard::new(411, Suit::Hearts, Rank::King),
+			PlayingCard::new(412, Suit::Hearts, Rank::Queen),
+			PlayingCard::new(413, Suit::Hearts, Rank::Ten),
+			PlayingCard::new(414, Suit::Clubs, Rank::Three),
+			PlayingCard::new(415, Suit::Spades, Rank::Four),
+			PlayingCard::new(416, Suit::Diamonds, Rank::Five),
+		];
+		let bad_disc = [0, 1, -1, -1, -1]; // Brokenly discarding Hearts Ace & King!
+		let dc = solve_combat_step_with_picks(&g, true, false, &mask, num::id(ACT_DISCARD), Some(bad_disc), false, None)
+			.expect("Ante 1 guarded mode should refine broken discard");
+		assert_eq!(dc.action, num::id(ACT_DISCARD));
+		let dp: Vec<i32> = dc.picks.into_iter().take_while(|&p| p >= 0).collect();
+		assert!(!dp.contains(&0) && !dp.contains(&1), "refined discard must keep Hearts, got {dp:?}");
+	}
+
+	#[test]
+	fn policy_guarded_triggers_hand1_dna_and_trading_card_disc1() {
+		let mut g = Game::new_run("E15_DNA_TC", Back::Red, Stake::Gold);
+		g.flow.phase = Phase::Round;
+		g.flow.state = State::SelectingHand;
+		g.run.ante = 5;
+		g.blind.chips = 600.0;
+		g.round.chips = 0.0;
+		g.round.hands_left = 4.0;
+		g.round.hands_played = 0.0;
+		g.round.discards_left = 2.0;
+		g.round.discards_used = 0.0;
+		add_joker(&mut g, Joker::Dna);
+		add_joker(&mut g, Joker::Trading);
+		add_joker(&mut g, Joker::Joker);
+		let mut c0 = PlayingCard::new(420, Suit::Spades, Rank::King);
+		c0.enhancement = Enhancement::Steel;
+		c0.seal = Some(crate::data::Seal::Red);
+		g.areas.hand.cards = vec![
+			c0,
+			PlayingCard::new(421, Suit::Hearts, Rank::Ace),
+			PlayingCard::new(422, Suit::Hearts, Rank::King),
+			PlayingCard::new(423, Suit::Hearts, Rank::Queen),
+			PlayingCard::new(424, Suit::Hearts, Rank::Jack),
+			PlayingCard::new(425, Suit::Hearts, Rank::Ten),
+			PlayingCard::new(426, Suit::Clubs, Rank::Two),
+			PlayingCard::new(427, Suit::Diamonds, Rank::Three),
+		];
+		let mask = [1u8; N_ACTIONS];
+		let pol_flush = [1, 2, 3, 4, 5]; // Policy wants to slam lethal Flush without DNA copy!
+		let dna_dec = solve_combat_step_with_picks(&g, true, false, &mask, num::id(ACT_PLAY), Some(pol_flush), false, None)
+			.expect("guarded mode must trigger Hand-1 DNA solo copy");
+		assert_eq!(dna_dec.action, num::id(ACT_PLAY));
+		assert_eq!(dna_dec.picks, [0, -1, -1, -1, -1]);
+
+		// Now advance past Hand 1 (DNA no longer eligible), raise chips target so no 1-hand lethal, check Trading Card Disc 1.
+		g.round.hands_played = 1.0;
+		g.blind.chips = 1_000_000.0;
+		let pol_multi_disc = [6, 7, -1, -1, -1]; // Policy tries 2-card discard on Discard 1 -> Trading Card prefers 1-card discard!
+		let tc_dec = solve_combat_step_with_picks(&g, true, false, &mask, num::id(ACT_DISCARD), Some(pol_multi_disc), false, None)
+			.expect("guarded mode must refine Discard-1 to single card for Trading Card");
+		assert_eq!(tc_dec.action, num::id(ACT_DISCARD));
+		let dp: Vec<i32> = tc_dec.picks.into_iter().take_while(|&p| p >= 0).collect();
+		assert_eq!(dp.len(), 1, "Trading Card Discard 1 must discard exactly 1 card, got {dp:?}");
 	}
 }

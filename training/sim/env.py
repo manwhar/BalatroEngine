@@ -306,9 +306,22 @@ class BalatroEnv:
         """Returns `(state_name, ante, round, chips, blind_chips, run_won, is_terminal)`."""
         return tuple(self._core.status())  # type: ignore[return-value]
 
-    def solve_combat(self, policy_action: int) -> tuple[int, tuple[int, ...], int] | None:
-        """Runs Phase E1.5 combat solver for this env given `policy_action`."""
-        res = self._core.solve_combat(int(policy_action))
+    def solve_combat(
+        self,
+        policy_action: int,
+        policy_picks: Sequence[int] | None = None,
+        *,
+        full_combat: bool = True,
+    ) -> tuple[int, tuple[int, ...], int] | None:
+        """Runs Phase E1.5 combat solver for this env given `policy_action` and optional picks."""
+        pk5: list[int] | None = None
+        if policy_picks is not None:
+            pk5 = [-1, -1, -1, -1, -1]
+            for i, p in enumerate(policy_picks):
+                if i >= 5:
+                    break
+                pk5[i] = int(p)
+        res = self._core.solve_combat(int(policy_action), pk5, bool(full_combat))
         if res is None:
             return None
         act, picks, kind = res
@@ -599,12 +612,14 @@ class BalatroVecEnv:
         actions: np.ndarray,
         picks: np.ndarray,
         active_slots: np.ndarray | None = None,
+        *,
+        full_combat: bool = False,
     ) -> tuple[int, int, int, int]:
         """Runs Phase E1.5 Rust combat solver in parallel across slots, mutating `actions`/`picks` in place."""
         a = np.ascontiguousarray(actions, dtype=np.int32)
         p = np.ascontiguousarray(picks, dtype=np.int32)
         act_u8 = None if active_slots is None else np.ascontiguousarray(active_slots, dtype=np.uint8)
-        counts = self._core.apply_combat_solver(a, p, act_u8)
+        counts = self._core.apply_combat_solver(a, p, act_u8, bool(full_combat))
         if a is not actions:
             actions[:] = a
         if p is not picks:

@@ -702,10 +702,16 @@ impl PyBalatroEnv {
 		self.env.status_tuple()
 	}
 
-	/// Evaluates Phase E1.5 combat solver for a single env given `policy_action`.
+	/// Evaluates Phase E1.5 combat solver for a single env given `policy_action`
+	/// and optional `(policy_picks, full_combat)`.
 	/// Returns `None` if no intervention applies, else `(action_id, picks, kind_id)`.
-	fn solve_combat(&self, policy_action: i32) -> Option<(i32, [i32; MAX_PICKS], u8)> {
-		let dec = self.env.solve_combat(policy_action, None)?;
+	#[pyo3(signature = (policy_action, policy_picks = None, full_combat = true))]
+	fn solve_combat(
+		&self, policy_action: i32, policy_picks: Option<[i32; MAX_PICKS]>, full_combat: bool,
+	) -> Option<(i32, [i32; MAX_PICKS], u8)> {
+		let dec = self
+			.env
+			.solve_combat_with_picks(policy_action, policy_picks, full_combat, None)?;
 		let kid = match dec.kind {
 			OverrideKind::UtilitySwap => 0,
 			OverrideKind::Play => 1,
@@ -1073,14 +1079,17 @@ impl PyBalatroVecEnv {
 	}
 
 	/// Runs the Phase E1.5 zero-peeking Rust combat solver in parallel across all slots,
-	/// overriding `actions` (`(num_envs,)`) and `picks` (`(num_envs, 5)`) in-place when active.
+	/// overriding `actions` (`(num_envs,)`) and `picks` (`(num_envs, 5)`) in-place when active
+	/// and `(action, picks)` genuinely changes. Set `full_combat=True` for full Regime A+B oracle
+	/// mode (Phase E2 teacher); default `False` uses policy-aligned surgical guards.
 	///
 	/// If `active_slots` (`(num_envs,)` uint8/bool as u8) is supplied, skips slots whose
 	/// entry is `0` (already finished quota). Returns `(utility_swaps, plays, discards, reorders)`.
-	#[pyo3(signature = (actions, picks, active_slots = None))]
+	#[pyo3(signature = (actions, picks, active_slots = None, full_combat = false))]
 	fn apply_combat_solver<'py>(
 		&self, py: Python<'py>, actions: &Bound<'py, PyArray1<i32>>,
 		picks: &Bound<'py, PyArray2<i32>>, active_slots: Option<PyReadonlyArray1<'py, u8>>,
+		full_combat: bool,
 	) -> PyResult<(usize, usize, usize, usize)> {
 		let n = self.envs.len();
 		let active_slice = active_slots
@@ -1103,7 +1112,11 @@ impl PyBalatroVecEnv {
 						if active_slice.is_some_and(|s| s[i] == 0) {
 							return 0u8;
 						}
-						if let Some(dec) = env.solve_combat(*a_slot, None) {
+						let mut pol_pk = [-1i32; MAX_PICKS];
+						pol_pk.copy_from_slice(pk_slot);
+						if let Some(dec) = env.solve_combat_with_picks(*a_slot, Some(pol_pk), full_combat, None)
+							&& (dec.action != *a_slot || dec.picks != pol_pk)
+						{
 							*a_slot = dec.action;
 							pk_slot.copy_from_slice(&dec.picks);
 							match dec.kind {

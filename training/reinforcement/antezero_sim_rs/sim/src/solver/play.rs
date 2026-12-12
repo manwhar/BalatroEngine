@@ -9,8 +9,8 @@ use crate::balatro::{
 	ACT_DISCARD, ACT_END_SHOP, ACT_PLAY, ACT_PLAY_HAND, ACT_SELECT_BLIND, CoreCtx, HS_ANY,
 	MAX_HAND, MAX_PICKS, N_HANDS, core_ctx, core_rule, order_may_matter,
 };
-use crate::card::{CardMask, PlayingCard};
-use crate::data::{Edition, Enhancement, HandType, Joker, Rank, Seal};
+use crate::card::{CardMask, PlayingCard, SuitTest};
+use crate::data::{BlindKind, Edition, Enhancement, HandType, Joker, Rank, Seal, Suit};
 use crate::game::{Game, Scratch};
 use crate::hand_eval::{self, MAX_EVAL_CARDS};
 use crate::num;
@@ -772,10 +772,25 @@ pub fn evaluate_plays(
 			} else {
 				0.0
 			};
+		let is_tooth = senv.blind_kind == Some(BlindKind::Tooth) && !senv.blind_disabled;
+		let cycle_bonus = if p_est < 1.0 && g.round.hands_left >= 2.0 && !has_square && !is_tooth {
+			let mut max_s = 0usize;
+			for st in [Suit::Spades, Suit::Hearts, Suit::Clubs, Suit::Diamonds] {
+				let cnt = held_buf
+					.iter()
+					.filter(|c| !(hide_face_down && c.core.face_down) && c.is_suit(st, SuitTest::Flush, senv.has_smeared))
+					.count();
+				max_s = max_s.max(cnt);
+			}
+			let flush_keep = if max_s >= 4 { 0.035 } else if max_s == 3 { 0.012 } else { 0.0 };
+			num::float(mask.len()) * 0.004 + flush_keep
+		} else {
+			0.0
+		};
 		let fast_u = if p_est >= 1.0 {
 			100.0 + bonus_u - num::float(mask.len()) * 1e-4
 		} else {
-			p_est * 50.0 + (fe.expected_score + 1.0).ln() * 0.5 + bonus_u
+			p_est * 50.0 + (fe.expected_score + 1.0).ln() * 0.5 + bonus_u + cycle_bonus
 		};
 
 		let is_sq = has_square && mask.len() == 4;
@@ -905,6 +920,22 @@ pub fn evaluate_plays(
 				added_cores += 1;
 			}
 		}
+		// When not yet lethal and hands remain, ensure max-cycle dead-kicker play (e.g. 5-card cycle)
+		// enters exact preview alongside the shortest core play.
+		if (need <= 0.0 || group[0].fast_score < need) && g.round.hands_left >= 2.0 && !has_square {
+			if let Some(best_cycle) = group
+				.iter()
+				.filter(|item| {
+					item.core_mask == group[0].core_mask
+						&& item.mask.len() > group[0].mask.len()
+						&& item.held_val + 0.05 >= group[0].held_val
+						&& !item.is_dna_sixth
+				})
+				.max_by(|a, b| a.fast_u.total_cmp(&b.fast_u).then(a.mask.len().cmp(&b.mask.len())))
+			{
+				push_final(best_cycle.ht, best_cycle.mask, best_cycle.is_dna_sixth);
+			}
+		}
 		// Guarantee a Blue-Seal / Gold / Steel-preserving mask enters exact preview even if ranks are lower.
 		if let Some(best_hold) = group
 			.iter()
@@ -977,6 +1008,65 @@ pub fn evaluate_plays(
 
 	results.sort_by(|a, b| compare_play_cands(a, b, w, g.round.hands_left, need));
 	results
+}
+
+/// Reconstructs `(full_mask, ordered_hand_indices)` from policy unforced `picks`,
+/// automatically prepending any Cerulean Bell forced cards just like [`BalEnv::step`].
+#[must_use]
+pub(crate) fn picks_to_ordered(g: &Game, picks: &[i32; MAX_PICKS]) -> (CardMask, Vec<usize>) {
+	let nh = g.areas.hand.cards.len().min(MAX_HAND);
+	let mut ordered: Vec<usize> = Vec::with_capacity(MAX_PICKS);
+	let mut mask_bits = 0u32;
+	for (i, c) in g.areas.hand.cards.iter().enumerate().take(nh) {
+		if c.forced.is_locked() {
+			ordered.push(i);
+			mask_bits |= 1u32 << i;
+		}
+	}
+	for &p in picks {
+		if p < 0 {
+			break;
+		}
+		let Ok(idx) = usize::try_from(p) else {
+			continue;
+		};
+		if idx >= nh || ordered.len() >= MAX_PICKS {
+			break;
+		}
+		if (mask_bits & (1u32 << idx)) == 0 {
+			mask_bits |= 1u32 << idx;
+			ordered.push(idx);
+		}
+	}
+	(CardMask::from_bits(mask_bits), ordered)
+}
+
+/// Evaluates an arbitrary policy card pick array (`picks`) under exact game
+/// `Scenarios` + `preview_play` (respecting Cerulean Bell forced cards and
+/// zero-peeking), returning `(full_mask, min_score, mean_score, p_clear)`.
+#[must_use]
+pub fn eval_play_picks(
+	g: &Game, senv: &ScoreEnv, picks: &[i32; MAX_PICKS], need: f64, hide_face_down: bool,
+) -> Option<(CardMask, f64, f64, f64)> {
+	let (mask, ordered) = picks_to_ordered(g, picks);
+	if ordered.is_empty() {
+		return None;
+	}
+	let scenarios = Scenarios::new(g, TACTICAL_SAMPLES);
+	let mut scratch = Scratch::default();
+	let cand = eval_ordered_play_in_scenarios(
+		&mut scratch,
+		&scenarios,
+		g,
+		senv,
+		HandType::HighCard,
+		mask,
+		&ordered,
+		need,
+		hide_face_down,
+		false,
+	)?;
+	Some((mask, cand.min_score, cand.mean_score, cand.p_clear))
 }
 
 #[expect(clippy::too_many_arguments, reason = "evaluates one ordered play candidate across Scenarios")]
