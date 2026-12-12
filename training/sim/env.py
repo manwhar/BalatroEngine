@@ -312,8 +312,9 @@ class BalatroEnv:
         policy_picks: Sequence[int] | None = None,
         *,
         full_combat: bool = True,
+        weights: Sequence[float] | np.ndarray | None = None,
     ) -> tuple[int, tuple[int, ...], int] | None:
-        """Runs Phase E1.5 combat solver for this env given `policy_action` and optional picks."""
+        """Runs Phase E1.5/E2 combat solver for this env given `policy_action` and optional picks/weights."""
         pk5: list[int] | None = None
         if policy_picks is not None:
             pk5 = [-1, -1, -1, -1, -1]
@@ -321,7 +322,11 @@ class BalatroEnv:
                 if i >= 5:
                     break
                 pk5[i] = int(p)
-        res = self._core.solve_combat(int(policy_action), pk5, bool(full_combat))
+        w_list = None if weights is None else [float(x) for x in weights]
+        if w_list is None:
+            res = self._core.solve_combat(int(policy_action), pk5, bool(full_combat))
+        else:
+            res = self._core.solve_combat(int(policy_action), pk5, bool(full_combat), w_list)
         if res is None:
             return None
         act, picks, kind = res
@@ -614,12 +619,17 @@ class BalatroVecEnv:
         active_slots: np.ndarray | None = None,
         *,
         full_combat: bool = False,
+        weights: np.ndarray | None = None,
     ) -> tuple[int, int, int, int]:
-        """Runs Phase E1.5 Rust combat solver in parallel across slots, mutating `actions`/`picks` in place."""
+        """Runs Phase E1.5/E2 Rust combat solver in parallel across slots, mutating `actions`/`picks` in place."""
         a = np.ascontiguousarray(actions, dtype=np.int32)
         p = np.ascontiguousarray(picks, dtype=np.int32)
         act_u8 = None if active_slots is None else np.ascontiguousarray(active_slots, dtype=np.uint8)
-        counts = self._core.apply_combat_solver(a, p, act_u8, bool(full_combat))
+        w_f64 = None if weights is None else np.ascontiguousarray(weights, dtype=np.float64)
+        if w_f64 is None:
+            counts = self._core.apply_combat_solver(a, p, act_u8, bool(full_combat))
+        else:
+            counts = self._core.apply_combat_solver(a, p, act_u8, bool(full_combat), w_f64)
         if a is not actions:
             actions[:] = a
         if p is not picks:

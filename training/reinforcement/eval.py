@@ -20,6 +20,7 @@ import torch
 
 from ..models.io import build_policy
 from ..sim.env import BalatroVecEnv, DECKS, obs_layout
+from .combat_weights import CombatWeightsEstimator
 from .utility_swap import apply_tactical_assist_batch
 
 
@@ -67,6 +68,8 @@ def run_eval_episodes(
     reorder_mask: bool = False,
     tactical_assist: bool = False,
     combat_solver: bool = False,
+    full_combat: bool = False,
+    combat_weights: bool = False,
     progress: bool = True,
 ) -> EvalResult:
     """Runs `episodes` complete games across `decks` at `stake` in parallel `BalatroVecEnv`."""
@@ -139,6 +142,17 @@ def run_eval_episodes(
             pbar = None
 
     solver_counts = [0, 0, 0, 0]
+    w_est = (
+        CombatWeightsEstimator(
+            model,
+            device,
+            n_envs,
+            critic_is_pwin=(getattr(model, "critic_type", "") == "hl_gauss_pwin"),
+            amp=use_amp,
+        )
+        if (combat_solver and combat_weights)
+        else None
+    )
     try:
         while done_games < total_target and step_i < max_loop_steps:
             step_i += 1
@@ -172,7 +186,14 @@ def run_eval_episodes(
                     dtype=np.uint8,
                     count=n_envs,
                 )
-                c_sw, c_pl, c_di, c_re = vec.apply_combat_solver(a_np, pk_np, active_u8)
+                w_np = (
+                    w_est.get_weights(vec.obs_buffer, o["selection"], obs_t, active_mask=(active_u8 > 0))
+                    if w_est is not None
+                    else None
+                )
+                c_sw, c_pl, c_di, c_re = vec.apply_combat_solver(
+                    a_np, pk_np, active_u8, full_combat=full_combat, weights=w_np
+                )
                 solver_counts[0] += c_sw
                 solver_counts[1] += c_pl
                 solver_counts[2] += c_di
@@ -182,6 +203,8 @@ def run_eval_episodes(
 
             o, _, term, trunc, info = vec.step(a_np, pk_np)
             done = term | trunc
+            if w_est is not None and done.any():
+                w_est.invalidate(done)
             ep_blinds += np.maximum(0, info["round"] - prev_round)
             prev_round = np.where(done, 0, info["round"])
 
@@ -271,6 +294,8 @@ def evaluate_policy(
     reorder_mask: bool = False,
     tactical_assist: bool = False,
     combat_solver: bool = False,
+    full_combat: bool = False,
+    combat_weights: bool = False,
     include_sampled: bool = True,
 ) -> dict[str, Any]:
     """Evaluates greedy (and optionally sampled) Gold-Stake performance across all 15 decks."""
@@ -286,6 +311,8 @@ def evaluate_policy(
         reorder_mask=reorder_mask,
         tactical_assist=tactical_assist,
         combat_solver=combat_solver,
+        full_combat=full_combat,
+        combat_weights=combat_weights,
     )
     out: dict[str, Any] = {
         "greedy_win": greedy_res.win_rate,
@@ -313,6 +340,8 @@ def evaluate_policy(
             reorder_mask=reorder_mask,
             tactical_assist=tactical_assist,
             combat_solver=combat_solver,
+            full_combat=full_combat,
+            combat_weights=combat_weights,
         )
         out["sampled_win"] = samp_res.win_rate
         out["sampled_ci"] = (samp_res.ci_low, samp_res.ci_high)
@@ -337,6 +366,8 @@ def evaluate_all_stakes(
     reorder_mask: bool = True,
     tactical_assist: bool = False,
     combat_solver: bool = False,
+    full_combat: bool = False,
+    combat_weights: bool = False,
     progress: bool = True,
 ) -> dict[str, Any]:
     """Evaluates greedy win rate across all 8 Balatro stakes in a single batched `BalatroVecEnv`."""
@@ -397,6 +428,17 @@ def evaluate_all_stakes(
         except ImportError:
             pbar = None
 
+    w_est = (
+        CombatWeightsEstimator(
+            model,
+            device,
+            n_envs,
+            critic_is_pwin=(getattr(model, "critic_type", "") == "hl_gauss_pwin"),
+            amp=use_amp,
+        )
+        if (combat_solver and combat_weights)
+        else None
+    )
     try:
         while done_games < total_target and step_i < max_loop_steps:
             step_i += 1
@@ -421,12 +463,15 @@ def evaluate_all_stakes(
             a_np = np.ascontiguousarray(apk[:, 0], dtype=np.int32)
             pk_np = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
             if combat_solver:
-                vec.apply_combat_solver(a_np, pk_np)
+                w_np = w_est.get_weights(vec.obs_buffer, o["selection"], obs_t) if w_est is not None else None
+                vec.apply_combat_solver(a_np, pk_np, None, full_combat=full_combat, weights=w_np)
             elif tactical_assist:
                 apply_tactical_assist_batch(vec.obs_buffer, info["action_mask"], info["hand_ctx"], a_np, pk_np, gmap)
 
             o, _, term, trunc, info = vec.step(a_np, pk_np)
             done = term | trunc
+            if w_est is not None and done.any():
+                w_est.invalidate(done)
             ep_blinds += np.maximum(0, info["round"] - prev_round)
             prev_round = np.where(done, 0, info["round"])
 
@@ -824,6 +869,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--reorder-mask", action="store_true", help="Mask provably neutral joker reorders.")
     p.add_argument("--tactical-assist", action="store_true", help="Enable zero-peeking Phase E0 Blueprint swaps and lethal execution guard.")
     p.add_argument("--combat-solver", action="store_true", help="Enable zero-peeking Phase E1.5 Rust combat solver.")
+    p.add_argument("--full-combat", action="store_true", help="Use full Regime A+B Rust combat oracle (Phase E2).")
+    p.add_argument("--combat-weights", action="store_true", help="Feed batched critic finite-difference CombatEconWeights into Rust combat solver.")
     p.add_argument("--search", action="store_true", help="Also benchmark Run95RoundSearch lookahead.")
     p.add_argument("--search-gate", type=int, default=16)
     p.add_argument("--search-final", type=int, default=32)
@@ -862,7 +909,9 @@ def main(argv: list[str] | None = None) -> None:
             amp=(dev.type == "cuda"),
             reorder_mask=args.reorder_mask,
             tactical_assist=args.tactical_assist,
-            combat_solver=args.combat_solver,
+            combat_solver=args.combat_solver or args.full_combat,
+            full_combat=args.full_combat,
+            combat_weights=args.combat_weights,
         )
         lo, hi = ares["overall_ci"]
         print(
@@ -908,7 +957,9 @@ def main(argv: list[str] | None = None) -> None:
         amp=(dev.type == "cuda"),
         reorder_mask=args.reorder_mask,
         tactical_assist=args.tactical_assist,
-        combat_solver=args.combat_solver,
+        combat_solver=args.combat_solver or args.full_combat,
+        full_combat=args.full_combat,
+        combat_weights=args.combat_weights,
         include_sampled=not args.greedy_only,
     )
     lo, hi = res["greedy_ci"]
@@ -919,8 +970,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     if "greedy_solver_stats" in res:
         ss = res["greedy_solver_stats"]
+        mode_tag = "E2-Full" if args.full_combat else "E1.5"
         print(
-            f"Solver  (E1.5): plays={ss['plays']} | discards={ss['discards']} | "
+            f"Solver  ({mode_tag}): plays={ss['plays']} | discards={ss['discards']} | "
             f"utility_swaps={ss['utility_swaps']} | combat_reorders={ss['combat_reorders']}"
         )
     if "sampled_win" in res:
@@ -961,6 +1013,9 @@ def main(argv: list[str] | None = None) -> None:
             threads=args.threads,
             amp=(dev.type == "cuda"),
             critic_is_pwin=detect_critic_is_pwin(args.weights),
+            combat_solver=bool(args.combat_solver or args.full_combat),
+            full_combat=bool(args.full_combat),
+            combat_weights=bool(args.combat_weights),
         )
         slo2, shi2 = sres["search_ci"]
         spg = sres["elapsed_sec"] / max(1, sres["search_games"])

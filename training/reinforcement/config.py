@@ -230,6 +230,13 @@ class RLConfig:
     dr_grpo_adv_scale: float = 0.35
     pool_b_frac: float = 0.15
 
+    # Phase E2: Solver-Coupled Co-Training, Dynamic Critic Combat Weights & MC Critic Blend
+    combat_solver: bool = False
+    full_combat: bool = False
+    dynamic_combat_weights: bool = False
+    v_mc_blend: float = 0.0
+    mask_solver_actor: bool = True
+
     # Phase 3: Frozen Phase-2 anchor KL guardrail during shaped -> P(win) reward transition
     anchor_weights: str | None = None
     anchor_kl_coef: float = 0.0
@@ -357,6 +364,10 @@ class ExItConfig:
     # Cross-game Gumbel Top-K Sequential Halving & Value-Bootstrapped Shop Search / Stage D Beam Search
     search_rounds: bool = True
     search_shops: bool = True
+    combat_solver: bool = False
+    full_combat: bool = False
+    dynamic_combat_weights: bool = False
+    v_mc_blend: float = 0.0
     shop_beam: bool = False
     shop_beam_width: int = 6
     shop_beam_depth: int = 2

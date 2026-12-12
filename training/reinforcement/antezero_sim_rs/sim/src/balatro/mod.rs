@@ -1641,4 +1641,14 @@ impl BalEnv {
 			weights,
 		)
 	}
+
+	/// Convenience wrapper overriding game heuristic weights from a 6- or 8-element slice.
+	#[must_use]
+	pub fn solve_combat_with_slice(
+		&self, policy_action: i32, policy_picks: Option<[i32; MAX_PICKS]>, full_combat: bool,
+		weights_row: Option<&[f64]>,
+	) -> Option<CombatDecision> {
+		let w = weights_row.map(|s| CombatEconWeights::from_game_with_slice(&self.g, s));
+		self.solve_combat_with_picks(policy_action, policy_picks, full_combat, w)
+	}
 }

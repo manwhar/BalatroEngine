@@ -31,6 +31,11 @@ use play::{
 	eval_play_picks, evaluate_plays, phase_utility_swap_picks, picks_to_ordered,
 };
 
+/// Canonical column count for neural counterfactual combat weights `[v0_clear, w_dollar, w_blue_seal, w_purple_seal, w_scale_tick, safety_delta_p]`.
+pub const COMBAT_WEIGHT_COLS: usize = 6;
+/// Extended column count also overriding `[w_copy_card, w_glass_break]`.
+pub const COMBAT_WEIGHT_FULL_COLS: usize = 8;
+
 /// Marginal post-blind continuation weights for `$J_{\text{combat}}$`.
 ///
 /// Phase E1.5 populates run-aware calibrated defaults via
@@ -103,6 +108,54 @@ impl CombatEconWeights {
 			w_glass_break,
 			safety_delta_p: 0.008,
 		}
+	}
+
+	/// Builds heuristic `CombatEconWeights::from_game(g)` and safely overrides
+	/// fields from a slice of length 6 or 8 (`NaN`/non-finite keep defaults).
+	#[must_use]
+	pub fn from_game_with_slice(g: &Game, row: &[f64]) -> CombatEconWeights {
+		let mut w = Self::from_game(g);
+		if let Some(&v) = row.first()
+			&& v.is_finite()
+		{
+			w.v0_clear = v.clamp(0.01, 0.999);
+		}
+		if let Some(&v) = row.get(1)
+			&& v.is_finite()
+		{
+			w.w_dollar = v.clamp(0.0, 0.15);
+		}
+		if let Some(&v) = row.get(2)
+			&& v.is_finite()
+		{
+			w.w_blue_seal = v.clamp(0.0, 0.25);
+		}
+		if let Some(&v) = row.get(3)
+			&& v.is_finite()
+		{
+			w.w_purple_seal = v.clamp(0.0, 0.25);
+		}
+		if let Some(&v) = row.get(4)
+			&& v.is_finite()
+		{
+			w.w_scale_tick = v.clamp(0.0, 0.15);
+		}
+		if let Some(&v) = row.get(5)
+			&& v.is_finite()
+		{
+			w.safety_delta_p = v.clamp(0.001, 0.25);
+		}
+		if let Some(&v) = row.get(6)
+			&& v.is_finite()
+		{
+			w.w_copy_card = v.clamp(0.0, 0.25);
+		}
+		if let Some(&v) = row.get(7)
+			&& v.is_finite()
+		{
+			w.w_glass_break = v.clamp(0.0, 0.25);
+		}
+		w
 	}
 }
 
@@ -334,6 +387,15 @@ pub fn solve_combat_step(
 				farm.mask,
 			));
 		}
+		// When >=2 hands remain and the policy intentionally chose DISCARD (e.g., digging for Gold/Blue Seal/Vagabond),
+		// preserve its farming discard rather than forcing premature blind termination.
+		if policy_action == num::id(ACT_DISCARD)
+			&& hands_left >= 2.0
+			&& discards_left > 0.0
+			&& mask[ACT_DISCARD] != 0
+		{
+			return None;
+		}
 		return Some(finalize_play(g, &senv, &best_play, need, hide_face_down, mask, can_reorder));
 	}
 
@@ -344,6 +406,7 @@ pub fn solve_combat_step(
 		&plays,
 		best_play,
 		mask,
+		policy_action,
 		jokers_reordered,
 		can_reorder,
 		hide_face_down,
@@ -355,8 +418,8 @@ pub fn solve_combat_step(
 #[expect(clippy::too_many_arguments, reason = "regime B multi-hand vs discard comparison")]
 fn solve_regime_b(
 	g: &Game, senv: &ScoreEnv, kd: &KnownDeck, plays: &[PlayCand], mut best_play: PlayCand,
-	mask: &[u8; N_ACTIONS], jokers_reordered: bool, can_reorder: bool, hide_face_down: bool,
-	w: &CombatEconWeights,
+	mask: &[u8; N_ACTIONS], policy_action: i32, jokers_reordered: bool, can_reorder: bool,
+	hide_face_down: bool, w: &CombatEconWeights,
 ) -> Option<CombatDecision> {
 	let need = (g.blind.chips - g.round.chips).max(0.0);
 	let hands_left = g.round.hands_left.max(1.0);
@@ -371,7 +434,7 @@ fn solve_regime_b(
 		if let Some(dc) = disc_opt {
 			let play_p = best_play.p_clear.clamp(0.0, 1.0);
 			let disc_wins = if play_p < 1e-6 {
-				dc.p_clear_1hand > 0.0 || dc.expected_best_score > best_play.mean_score
+				!best_play.score_chance || dc.p_clear_1hand > 0.0 || dc.expected_best_score > best_play.mean_score
 			} else {
 				dc.p_clear_1hand > play_p + 0.015
 			};
@@ -387,18 +450,82 @@ fn solve_regime_b(
 	best_play = plays[best_p_idx].clone();
 
 	if let Some(dc) = disc_opt {
-		let has_green = !senv.has_hidden_joker
-			&& g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::GreenJoker));
+		let has_disc_penalty = !senv.has_hidden_joker
+			&& g.areas.jokers.iter().any(|j| {
+				!j.core.debuff
+					&& matches!(
+						j.joker(),
+						Some(Joker::GreenJoker | Joker::Ramen | Joker::Banner | Joker::DelayedGrat)
+					)
+			});
+		let n_face_down = g
+			.areas
+			.hand
+			.cards
+			.iter()
+			.filter(|c| hide_face_down && c.core.face_down)
+			.count();
+		let has_purple_room = senv.cons_room
+			&& g.areas.hand.cards.iter().any(|c| {
+				!(hide_face_down && c.core.face_down)
+					&& !c.core.debuff
+					&& c.seal == Some(crate::data::Seal::Purple)
+			});
+		let has_disc_benefit = n_face_down >= 2
+			|| has_purple_room
+			|| (!senv.has_hidden_joker
+				&& g.areas.jokers.iter().any(|j| {
+					!j.core.debuff
+						&& (matches!(
+							j.joker(),
+							Some(Joker::Yorick | Joker::Mail | Joker::Burnt | Joker::Trading | Joker::Castle | Joker::HitTheRoad | Joker::Faceless)
+						) || (j.is_joker(Joker::MysticSummit) && discards_left <= 2.0))
+				}));
 		let per_hand_pace = need / hands_left.max(1.0);
-		let weak_pace_discard = best_play.mean_score < 0.50 * per_hand_pace
-			&& dc.expected_best_score >= (best_play.mean_score * 1.35).max(best_play.mean_score + 20.0)
-			&& !has_green;
-		let tol = if weak_pace_discard { 0.12 } else { w.safety_delta_p };
-		let safety_violation = dc.p_clear_multi + tol < play_multi_p;
-		if !safety_violation && (weak_pace_discard || dc.j_combat > play_multi_u + 1e-4) {
-			return Some(finalize_discard(g, hide_face_down, jokers_reordered, can_reorder, dc.mask));
+
+		if policy_action == num::id(ACT_DISCARD) {
+			let safe_no_benefit_play = !has_disc_benefit
+				&& best_play.mean_score >= 0.75 * need
+				&& play_multi_p >= 0.995;
+			if !safe_no_benefit_play {
+				return Some(finalize_discard(g, hide_face_down, jokers_reordered, can_reorder, dc.mask));
+			}
+			return Some(finalize_play(g, senv, &best_play, need, hide_face_down, mask, can_reorder));
 		}
-		if dc.p_clear_multi > play_multi_p + 0.03 {
+
+		let on_pace_w_penalty = has_disc_penalty && best_play.mean_score >= 0.55 * per_hand_pace;
+		let tol = w.safety_delta_p;
+		let safety_violation = dc.p_clear_multi + tol < play_multi_p;
+		let weak_pace_discard = best_play.mean_score < 0.50 * per_hand_pace
+			&& !safety_violation
+			&& dc.expected_best_score >= (best_play.mean_score * 1.45).max(best_play.mean_score + 25.0)
+			&& !has_disc_penalty;
+		let econ_special_discard = (dc.econ_gain + dc.scale_gain - dc.lost_held_cost) >= 0.025
+			&& !safety_violation
+			&& !has_disc_penalty;
+
+		if on_pace_w_penalty {
+			if play_multi_p < 0.82 && dc.p_clear_multi > play_multi_p + 0.08 && dc.j_combat > play_multi_u {
+				return Some(finalize_discard(g, hide_face_down, jokers_reordered, can_reorder, dc.mask));
+			}
+		} else if best_play.mean_score < 0.65 * per_hand_pace {
+			if !safety_violation
+				&& (weak_pace_discard
+					|| econ_special_discard
+					|| (dc.p_clear_multi > play_multi_p + 0.03 && dc.j_combat > play_multi_u + 1e-4))
+			{
+				return Some(finalize_discard(g, hide_face_down, jokers_reordered, can_reorder, dc.mask));
+			}
+			if play_multi_p < 0.88 && dc.p_clear_multi > play_multi_p + 0.04 {
+				return Some(finalize_discard(g, hide_face_down, jokers_reordered, can_reorder, dc.mask));
+			}
+		} else if (best_play.mean_score < 0.75 * per_hand_pace || hands_left <= 1.5)
+			&& (((play_multi_p < 0.85 || hands_left <= 1.5)
+				&& dc.p_clear_1hand > best_play.p_clear + 0.10
+				&& dc.p_clear_multi >= play_multi_p)
+				|| (play_multi_p < 0.75 && dc.p_clear_multi > play_multi_p + 0.08)
+				|| (econ_special_discard && best_play.mean_score < 0.85 * per_hand_pace))
+		{
 			return Some(finalize_discard(g, hide_face_down, jokers_reordered, can_reorder, dc.mask));
 		}
 	}
@@ -566,6 +693,7 @@ pub fn solve_combat_step_with_picks(
 				&plays,
 				best_play,
 				mask,
+				policy_action,
 				jokers_reordered,
 				can_reorder,
 				hide_face_down,
@@ -763,11 +891,27 @@ fn best_multi_hand_play(
 	let seed_base = rng::FNV_OFFSET_BASIS
 		^ u64::try_from(g.run.round).unwrap_or(0).wrapping_mul(0x9e37_79b9_7f4a_7c15);
 
-	// Select up to 10 diverse candidates: top shortest + max-cycle (up to 5-card) per distinct (HandType, score).
+	// Always anchor multi-hand evaluation on the strongest-scoring non-lethal play (`base_idx`)
+	// so `+econ` plays (e.g. Todo List High Card) cannot evict real hands from the baseline.
+	let base_idx = plays
+		.iter()
+		.enumerate()
+		.max_by(|(_, a), (_, b)| {
+			a.p_clear
+				.total_cmp(&b.p_clear)
+				.then(a.mean_score.total_cmp(&b.mean_score))
+		})
+		.map_or(0, |(i, _)| i);
+
+	// Select up to 10 diverse candidates: anchor first, then top shortest + max-cycle per (HandType, score).
 	let mut cand_indices: Vec<usize> = Vec::with_capacity(10);
+	cand_indices.push(base_idx);
 	for (pi, p) in plays.iter().enumerate() {
 		if cand_indices.len() >= 10 {
 			break;
+		}
+		if cand_indices.contains(&pi) {
+			continue;
 		}
 		let score_key = num::trunc(p.mean_score.max(0.0));
 		let duplicate = cand_indices.iter().any(|&ci| {
@@ -807,33 +951,49 @@ fn best_multi_hand_play(
 		.map(|&pi| KnownDeck::next_draw_count(g, nh, plays[pi].mask.len(), false).min(kd.pop_len()))
 		.max()
 		.unwrap_or(0);
-	let n_samples = 10usize;
+	let n_samples = 24usize;
 	let shared_draws = kd.sample_crn_draws(max_draw, n_samples, seed_base);
 
-	let mut best_idx = 0usize;
+	let mut best_idx = base_idx;
 	let mut best_p_surv = -1.0f64;
-	let mut best_u = f64::NEG_INFINITY;
+	let mut best_rank_u = f64::NEG_INFINITY;
+	let mut best_ext_u = f64::NEG_INFINITY;
 	let mut senv_next = senv.clone();
 	senv_next.hands_left_now = rem_h;
 
-	let base_mean_ref = plays[0].mean_score;
-	let base_extra_ref = plays[0].econ_delta * w.w_dollar
-		+ plays[0].scale_delta * w.w_scale_tick
-		+ plays[0].held_value * w.w_blue_seal * 0.5;
+	let base_mean_ref = plays[base_idx].mean_score;
+	let base_extra_ref = plays[base_idx].econ_delta * w.w_dollar
+		+ plays[base_idx].scale_delta * w.w_scale_tick
+		+ plays[base_idx].held_value * w.w_blue_seal * 0.5;
 	let mut base_p_surv = 0.0f64;
+	let mut base_next_1h = 0.0f64;
+	let mut base_mean_next = base_mean_ref;
 
 	for &pi in &cand_indices {
 		let p = &plays[pi];
 		let rem_need = (need - p.mean_score).max(0.0);
 		if rem_need <= 0.0 {
-			let u = p.combat_utility(w, hands_left, need);
-			if 1.0 > best_p_surv || (best_p_surv >= 1.0 && u > best_u) {
+			let saved_h = (hands_left - 1.0).max(0.0);
+			let imm = p.econ_delta * w.w_dollar
+				+ 0.5 * p.end_round_econ * w.w_dollar
+				+ p.held_value * w.w_blue_seal * 0.5
+				+ p.scale_delta * w.w_scale_tick
+				- num::float(p.glass_count) * w.w_glass_break
+				- if p.resets_bus { w.w_scale_tick * 4.0 } else { 0.0 }
+				- if p.resets_obelisk { w.w_scale_tick * 6.0 } else { 0.0 }
+				+ saved_h * w.w_dollar;
+			let rank_u = w.v0_clear + imm + 0.26 * w.v0_clear;
+			let ext_u = w.v0_clear + imm + 0.10 * w.v0_clear;
+			if pi == base_idx || best_p_surv < 1.0 || (best_p_surv >= 1.0 && rank_u > best_rank_u) {
 				best_p_surv = 1.0;
-				best_u = u;
+				best_rank_u = rank_u;
+				best_ext_u = ext_u;
 				best_idx = pi;
 			}
-			if pi == 0 {
+			if pi == base_idx {
 				base_p_surv = 1.0;
+				base_next_1h = 1.0;
+				base_mean_next = p.mean_score;
 			}
 			continue;
 		}
@@ -892,58 +1052,89 @@ fn best_multi_hand_play(
 
 		let p_next_1h = num::float(next_clears) / num::float(n_samples);
 		let mean_next = sum_next / num::float(n_samples);
-		let p_surv = multi_hand_survival(p_next_1h, mean_next, rem_need, rem_h, discards_left);
+		if pi == base_idx {
+			base_next_1h = p_next_1h;
+			base_mean_next = mean_next;
+		}
+		// Keep Hand-2 draw spikes from being multiplied verbatim across Hands 3+ in `multi_hand_survival`.
+		let baseline_after_next = if pi == base_idx {
+			mean_next
+		} else {
+			mean_next.min(base_mean_next.max(base_mean_ref) * 1.15)
+		};
+		let eff_next_turn = if rem_h <= 1.0 {
+			mean_next
+		} else {
+			(mean_next + 0.65 * (rem_h - 1.0) * baseline_after_next) / (1.0 + 0.65 * (rem_h - 1.0))
+		};
+		let p_surv = multi_hand_survival(p_next_1h, eff_next_turn, rem_need, rem_h, discards_left);
 
 		// Apples-to-apples expected remaining hands using identical 0.65 subsequent-hand decay.
 		let extra_after_miss = if rem_need <= mean_next {
 			1.0
 		} else {
-			1.0 + ((rem_need - mean_next) / (0.65 * mean_next).max(1.0)).clamp(0.0, (rem_h - 1.0).max(0.0))
+			1.0 + ((rem_need - mean_next) / (0.65 * baseline_after_next).max(1.0)).clamp(0.0, (rem_h - 1.0).max(0.0))
 		};
 		let exp_saved_hands =
 			((hands_left - 2.0).max(0.0) * p_next_1h + (hands_left - 1.0 - extra_after_miss).max(0.0) * (1.0 - p_next_1h))
 				.max(0.0);
 
-		let immediate_extras = p.econ_delta * w.w_dollar
+		let pace_coverage = ((p.mean_score + rem_h * 0.65 * baseline_after_next) / need.max(1.0)).clamp(0.0, 2.0);
+		let rem_pace_ok = (p.mean_score + rem_h * 0.65 * baseline_after_next) >= need * 1.35;
+		let allow_econ_override = p_surv >= 0.90 && rem_pace_ok;
+		let econ_scale = p.econ_delta * w.w_dollar + p.scale_delta * w.w_scale_tick;
+		let safe_econ = if allow_econ_override { econ_scale } else { 0.35 * econ_scale };
+		let immediate_extras = safe_econ
 			+ p.held_value * w.w_blue_seal * 0.5
-			+ p.scale_delta * w.w_scale_tick
 			- num::float(p.glass_count) * w.w_glass_break
 			- if p.resets_bus { w.w_scale_tick * 4.0 } else { 0.0 }
 			- if p.resets_obelisk { w.w_scale_tick * 6.0 } else { 0.0 }
 			+ exp_saved_hands * w.w_dollar;
-		let u = p_surv * w.v0_clear
+		let prog = (p.mean_score / need.max(1.0)).clamp(0.0, 1.0);
+		let rank_u = p_surv * w.v0_clear
 			+ p_surv * immediate_extras
-			+ 0.10 * (p.mean_score / need.max(1.0)).clamp(0.0, 1.0) * w.v0_clear;
+			+ 0.20 * prog * w.v0_clear
+			+ 0.06 * pace_coverage.min(1.5) * w.v0_clear;
+		let ext_u = p_surv * w.v0_clear
+			+ p_surv * immediate_extras
+			+ 0.10 * prog * w.v0_clear;
 
-		if pi == 0 {
+		if pi == base_idx {
 			base_p_surv = p_surv;
 		}
-		let cand_extra = p.econ_delta * w.w_dollar
-			+ p.scale_delta * w.w_scale_tick
-			+ p.held_value * w.w_blue_seal * 0.5;
-		// Never sacrifice a strong paced hand (>= 75% per-hand pace) for a much weaker Pair/HighCard
-		// off 10-sample CRN variance; only allow big sacrifices when desperate or hugely higher survival.
+		let cand_extra = econ_scale + p.held_value * w.w_blue_seal * 0.5;
 		let base_on_pace = base_mean_ref >= 0.75 * (need / hands_left.max(1.0));
-		let req_dp = if base_on_pace { 0.14 } else { 0.09 };
-		let much_weaker = pi > 0
-			&& p.mean_score < base_mean_ref * 0.70
-			&& cand_extra <= base_extra_ref + 1e-4
-			&& p_surv <= base_p_surv + req_dp;
+		let clears_next_much_better =
+			(!base_on_pace || hands_left <= 2.5) && p_next_1h >= base_next_1h + 0.12;
+		let two_hand_base = base_mean_ref + base_mean_next;
+		let two_hand_cand = p.mean_score + mean_next;
+		let total_much_better = two_hand_cand >= two_hand_base * 1.15
+			&& p_surv >= base_p_surv + 0.08
+			&& (!base_on_pace || hands_left <= 2.5 || p.mean_score >= base_mean_ref * 0.65);
+		let safe_extra_override =
+			p_surv >= 0.95 && base_p_surv >= 0.95 && rem_pace_ok && cand_extra > base_extra_ref + 1e-4;
+		let much_weaker = pi != base_idx
+			&& rem_need > 0.0
+			&& p.mean_score < base_mean_ref * 0.75
+			&& !(clears_next_much_better && p_surv >= base_p_surv + 0.05)
+			&& !total_much_better
+			&& !safe_extra_override;
 
-		if (best_idx == 0 && best_p_surv < 0.0) || (!much_weaker && u > best_u + 1e-5) {
+		if pi == base_idx || (!much_weaker && rank_u > best_rank_u + 1e-5) {
 			best_p_surv = p_surv;
-			best_u = u;
+			best_rank_u = rank_u;
+			best_ext_u = ext_u;
 			best_idx = pi;
 		}
 	}
 
-	(best_idx, best_p_surv.max(0.0), best_u)
+	(best_idx, best_p_surv.max(0.0), best_ext_u)
 }
 
 fn eval_quick_best_next(
 	future_g: &Game, senv: &ScoreEnv, hand_cards: &[&PlayingCard], need: f64,
 ) -> (f64, f64) {
-	let n = hand_cards.len().min(9);
+	let n = hand_cards.len().min(10);
 	if n == 0 {
 		return (0.0, 0.0);
 	}
@@ -952,32 +1143,44 @@ fn eval_quick_best_next(
 	let mut best_min = 0.0f64;
 	let mut played = Vec::with_capacity(5);
 	let mut held = Vec::with_capacity(n);
-	let step = if n <= 8 { 1 } else { 2 };
-	for bits in (1usize..(1usize << n)).step_by(step) {
+	let all = (1u32 << n) - 1;
+	let mut bits: u32 = 1;
+	loop {
 		let cnt = bits.count_ones() as usize;
-		if cnt == 0 || cnt > 5 || (psychic && cnt < 5) {
-			continue;
-		}
-		played.clear();
-		held.clear();
-		for (i, &c) in hand_cards.iter().enumerate().take(n) {
-			if ((bits >> i) & 1) != 0 {
-				played.push(c);
-			} else {
-				held.push(c);
+		if cnt > 5 {
+			match bits.checked_add(bits & bits.wrapping_neg()) {
+				Some(next) if next <= all => {
+					bits = next;
+					continue;
+				}
+				_ => break,
 			}
 		}
-		let fe = senv.eval_in_game(future_g, &played, &held, false);
-		if fe.debuffed_hand {
-			continue;
+		if !(psychic && cnt < 5) {
+			played.clear();
+			held.clear();
+			for (i, &c) in hand_cards.iter().enumerate().take(n) {
+				if ((bits >> i) & 1) != 0 {
+					played.push(c);
+				} else {
+					held.push(c);
+				}
+			}
+			let fe = senv.eval_in_game(future_g, &played, &held, false);
+			if !fe.debuffed_hand {
+				if fe.min_score >= need && need > 0.0 {
+					return (fe.expected_score.max(best_exp), fe.min_score);
+				}
+				if fe.expected_score > best_exp {
+					best_exp = fe.expected_score;
+					best_min = best_min.max(fe.min_score);
+				}
+			}
 		}
-		if fe.min_score >= need && need > 0.0 {
-			return (fe.expected_score.max(best_exp), fe.min_score);
+		if bits == all {
+			break;
 		}
-		if fe.expected_score > best_exp {
-			best_exp = fe.expected_score;
-			best_min = best_min.max(fe.min_score);
-		}
+		bits += 1;
 	}
 	(best_exp, best_min)
 }
@@ -1616,5 +1819,281 @@ mod tests {
 		assert_eq!(tc_dec.action, num::id(ACT_DISCARD));
 		let dp: Vec<i32> = tc_dec.picks.into_iter().take_while(|&p| p >= 0).collect();
 		assert_eq!(dp.len(), 1, "Trading Card Discard 1 must discard exactly 1 card, got {dp:?}");
+	}
+
+	#[test]
+	fn custom_combat_econ_weights_steer_choices_and_sanitize_inputs() {
+		let mut g = Game::new_run("E2_WEIGHTS", Back::Red, Stake::Gold);
+		g.flow.phase = Phase::Round;
+		g.flow.state = State::SelectingHand;
+		g.run.ante = 4;
+		g.blind.chips = 150.0;
+		g.round.chips = 0.0;
+		g.round.hands_left = 3.0;
+		g.round.discards_left = 2.0;
+		add_joker(&mut g, Joker::Joker);
+
+		// Sanitization: NaN preserves game default, huge values clamp safely.
+		let base_w = CombatEconWeights::from_game(&g);
+		let custom_san = CombatEconWeights::from_game_with_slice(
+			&g,
+			&[f64::NAN, 9.0, -5.0, 0.08, f64::INFINITY, 10.0],
+		);
+		assert!((custom_san.v0_clear - base_w.v0_clear).abs() < 1e-12);
+		assert!((custom_san.w_dollar - 0.15).abs() < 1e-12);
+		assert!(custom_san.w_blue_seal.abs() < 1e-12);
+		assert!((custom_san.w_purple_seal - 0.08).abs() < 1e-12);
+		assert!((custom_san.w_scale_tick - base_w.w_scale_tick).abs() < 1e-12);
+		assert!((custom_san.safety_delta_p - 0.25).abs() < 1e-12);
+
+		// Two disjoint Spades Flushes exist, OR 1 lethal Flush plus 1 non-scoring Purple Seal club.
+		let mut purple = PlayingCard::new(506, Suit::Clubs, Rank::Three);
+		purple.seal = Some(crate::data::Seal::Purple);
+		g.areas.hand.cards = vec![
+			PlayingCard::new(500, Suit::Spades, Rank::Ace),
+			PlayingCard::new(501, Suit::Spades, Rank::King),
+			PlayingCard::new(502, Suit::Spades, Rank::Queen),
+			PlayingCard::new(503, Suit::Spades, Rank::Nine),
+			PlayingCard::new(504, Suit::Spades, Rank::Four),
+			PlayingCard::new(505, Suit::Spades, Rank::Seven),
+			purple,
+		];
+		let mask = [1u8; N_ACTIONS];
+		// With w_purple_seal = 0.0, farm discard gains nothing -> immediately plays lethal Flush.
+		let w_zero = CombatEconWeights::from_game_with_slice(&g, &[0.7, 0.0, 0.0, 0.0, 0.0, 0.008]);
+		let dec_no_farm = solve_combat_step(&g, true, false, &mask, num::id(ACT_PLAY), Some(w_zero))
+			.expect("lethal play expected when farm weights are zero");
+		assert_eq!(dec_no_farm.kind, OverrideKind::Play);
+
+		// With strong w_purple_seal = 0.09 (6th Spade guarantees lethal even if redraw whiffs!), solver farms Purple Seal!
+		let w_purple = CombatEconWeights::from_game_with_slice(&g, &[0.7, 0.01, 0.02, 0.09, 0.01, 0.008]);
+		let dec_farm = solve_combat_step(&g, true, false, &mask, num::id(ACT_PLAY), Some(w_purple))
+			.expect("farm discard expected when w_purple_seal is high and lethal remains");
+		assert_eq!(dec_farm.kind, OverrideKind::Discard);
+		assert_eq!(dec_farm.picks, [6, -1, -1, -1, -1]);
+	}
+
+	#[test]
+	fn full_combat_rejects_todo_list_bait_when_behind_pace() {
+		let mut g = Game::new_run("E2_TODOLIST_BAIT", Back::Red, Stake::Gold);
+		g.step(Action::SelectBlind).expect("select blind");
+		g.blind.chips = 600.0;
+		g.round.chips = 0.0;
+		g.round.hands_left = 7.0;
+		g.round.discards_left = 0.0;
+		add_joker(&mut g, Joker::Burglar);
+		add_joker(&mut g, Joker::TodoList);
+		g.areas.jokers[1].ab.to_do = Some(HandType::HighCard);
+
+		g.areas.hand.cards = vec![
+			PlayingCard::new(600, Suit::Hearts, Rank::Ace),
+			PlayingCard::new(601, Suit::Clubs, Rank::Ace),
+			PlayingCard::new(602, Suit::Spades, Rank::King),
+			PlayingCard::new(603, Suit::Diamonds, Rank::King),
+			PlayingCard::new(604, Suit::Hearts, Rank::Two),
+			PlayingCard::new(605, Suit::Clubs, Rank::Four),
+			PlayingCard::new(606, Suit::Diamonds, Rank::Seven),
+			PlayingCard::new(607, Suit::Spades, Rank::Nine),
+		];
+		let mask = [1u8; N_ACTIONS];
+		let hc_act = num::id(ACT_PLAY_HAND + HandType::ALL.iter().position(|&h| h == HandType::HighCard).unwrap());
+		let pair_act = num::id(ACT_PLAY_HAND + HandType::ALL.iter().position(|&h| h == HandType::Pair).unwrap());
+		let tp_act = num::id(ACT_PLAY_HAND + HandType::ALL.iter().position(|&h| h == HandType::TwoPair).unwrap());
+
+		// Behind pace (need=600, hl=7): must play Pair/TwoPair (NOT throw High Card for Todo List bait!).
+		let dec_pace = solve_combat_step(&g, true, false, &mask, num::id(ACT_PLAY), None)
+			.expect("should play real scoring/cycling pair instead of throwing Todo List High Card");
+		assert_eq!(dec_pace.kind, OverrideKind::Play);
+		assert_ne!(
+			dec_pace.action,
+			num::id(ACT_PLAY),
+			"must not throw weak High Card for Todo List when behind pace"
+		);
+		assert!(
+			dec_pace.action == tp_act || dec_pace.action == pair_act,
+			"expected TwoPair ({tp_act}) or Pair ({pair_act}), got {}",
+			dec_pace.action
+		);
+
+		// Tight 2-hand race (need=160, hl=2, TwoPair=124 leaves 36): must play TwoPair cleanly over Todo List & over splitting pairs.
+		g.blind.chips = 160.0;
+		g.round.hands_left = 2.0;
+		let dec_tight = solve_combat_step(&g, true, false, &mask, num::id(ACT_PLAY), None)
+			.expect("should play Two Pair on tight 2-hand pace");
+		assert_eq!(dec_tight.kind, OverrideKind::Play);
+		assert_eq!(dec_tight.action, tp_act);
+
+		// When massively ahead on pace (need=100, hl=5, Pair=64 vs High Card=16), farming Todo List IS safe!
+		g.blind.chips = 100.0;
+		g.round.hands_left = 5.0;
+		g.areas.hand.cards[2].rank = Rank::Queen;
+		g.areas.hand.cards[3].rank = Rank::Jack;
+		let dec_safe = solve_combat_step(&g, true, false, &mask, num::id(ACT_PLAY), None)
+			.expect("should play when need=100 hl=5");
+		assert_eq!(dec_safe.kind, OverrideKind::Play);
+		assert_eq!(dec_safe.action, num::id(ACT_PLAY), "HighCard encodes as ACT_PLAY=0");
+		let picked: Vec<usize> = dec_safe
+			.picks
+			.into_iter()
+			.take_while(|&p| p >= 0)
+			.map(|p| usize::try_from(p).unwrap())
+			.collect();
+		assert!(
+			!(picked.contains(&0) && picked.contains(&1)),
+			"expected HighCard Todo List farm when ahead on pace rather than Pair of Aces, picked={picked:?}"
+		);
+		let _ = hc_act;
+	}
+
+	#[test]
+	fn full_combat_anaglyph_plays_paced_two_pair_over_weak_high_card_draw() {
+		let mut g = Game::new_run("E2_ANAGLYPH_PACE", Back::Anaglyph, Stake::Gold);
+		g.step(Action::SelectBlind).expect("select blind");
+		g.blind.chips = 500.0;
+		g.round.chips = 0.0;
+		g.round.hands_left = 2.0;
+		g.round.discards_left = 0.0;
+		add_joker(&mut g, Joker::Joker); // +4 Mult: Two Pair (A,A,K,K) = 372, High Card <= 80.
+
+		g.areas.hand.cards = vec![
+			PlayingCard::new(700, Suit::Spades, Rank::Ace),
+			PlayingCard::new(701, Suit::Hearts, Rank::Ace),
+			PlayingCard::new(702, Suit::Spades, Rank::King),
+			PlayingCard::new(703, Suit::Diamonds, Rank::King),
+			PlayingCard::new(704, Suit::Spades, Rank::Nine),
+			PlayingCard::new(705, Suit::Clubs, Rank::Four),
+			PlayingCard::new(706, Suit::Diamonds, Rank::Six),
+			PlayingCard::new(707, Suit::Hearts, Rank::Eight),
+		];
+		let mask = [1u8; N_ACTIONS];
+		let tp_act = num::id(ACT_PLAY_HAND + HandType::ALL.iter().position(|&h| h == HandType::TwoPair).unwrap());
+		let dec = solve_combat_step(&g, true, false, &mask, num::id(ACT_PLAY), None)
+			.expect("should play paced Two Pair on 2 hands left");
+		assert_eq!(dec.kind, OverrideKind::Play);
+		assert_eq!(dec.action, tp_act, "must play Two Pair (372 chips) over High Card Flush-bait");
+	}
+
+	#[test]
+	fn full_combat_does_not_split_made_pair_for_gutshot_discard() {
+		let mut g = Game::new_run("E2_PAIR_SPLIT", Back::Blue, Stake::Gold);
+		g.step(Action::SelectBlind).expect("select blind");
+		g.blind.chips = 600.0;
+		g.round.chips = 0.0;
+		g.round.hands_left = 5.0;
+		g.round.discards_left = 2.0;
+
+		g.areas.hand.cards = vec![
+			PlayingCard::new(800, Suit::Clubs, Rank::Ace),
+			PlayingCard::new(801, Suit::Clubs, Rank::Queen),
+			PlayingCard::new(802, Suit::Clubs, Rank::Seven),
+			PlayingCard::new(803, Suit::Hearts, Rank::Six),
+			PlayingCard::new(804, Suit::Spades, Rank::Five),
+			PlayingCard::new(805, Suit::Hearts, Rank::Five),
+			PlayingCard::new(806, Suit::Spades, Rank::Three),
+		];
+		let mask = [1u8; N_ACTIONS];
+		let dec = solve_combat_step(&g, true, false, &mask, num::id(ACT_DISCARD), None)
+			.expect("should return discard decision");
+		assert_eq!(dec.kind, OverrideKind::Discard);
+		let disc_5s = usize::from(dec.picks.contains(&4)) + usize::from(dec.picks.contains(&5));
+		assert_ne!(
+			disc_5s, 1,
+			"must not split made Pair of 5s for a 4-out gutshot: picks={:?}",
+			dec.picks
+		);
+	}
+
+	#[test]
+	fn full_combat_plays_on_pace_two_pair_over_weak_pair() {
+		let mut g = Game::new_run("E2_GHOST_TWO_PAIR", Back::Ghost, Stake::Gold);
+		g.step(Action::SelectBlind).expect("select blind");
+		g.blind.chips = 300.0;
+		g.round.chips = 0.0;
+		g.round.hands_left = 4.0;
+		g.round.discards_left = 0.0;
+
+		g.areas.hand.cards = vec![
+			PlayingCard::new(810, Suit::Clubs, Rank::Ace),
+			PlayingCard::new(811, Suit::Diamonds, Rank::Ace),
+			PlayingCard::new(812, Suit::Diamonds, Rank::King),
+			PlayingCard::new(813, Suit::Diamonds, Rank::Eight),
+			PlayingCard::new(814, Suit::Clubs, Rank::Seven),
+			PlayingCard::new(815, Suit::Spades, Rank::Four),
+			PlayingCard::new(816, Suit::Clubs, Rank::Three),
+			PlayingCard::new(817, Suit::Diamonds, Rank::Three),
+		];
+		let mask = [1u8; N_ACTIONS];
+		let tp_act = num::id(ACT_PLAY_HAND + HandType::ALL.iter().position(|&h| h == HandType::TwoPair).unwrap());
+		let dec = solve_combat_step(&g, true, false, &mask, num::id(ACT_PLAY), None)
+			.expect("should play on-pace Two Pair");
+		assert_eq!(dec.kind, OverrideKind::Play);
+		assert_eq!(
+			dec.action, tp_act,
+			"must play on-pace Two Pair AA33 over dumping 2/3 of score for Pair of 3s"
+		);
+	}
+
+	#[test]
+	fn full_combat_plays_made_flush_over_speculative_discard() {
+		let mut g = Game::new_run("E2_MADE_FLUSH", Back::Painted, Stake::Gold);
+		g.flow.phase = Phase::Round;
+		g.flow.state = State::SelectingHand;
+		g.blind.chips = 600.0;
+		g.round.chips = 0.0;
+		g.round.hands_left = 4.0;
+		g.round.discards_left = 2.0;
+
+		g.areas.hand.cards = vec![
+			PlayingCard::new(820, Suit::Hearts, Rank::Ace),
+			PlayingCard::new(821, Suit::Clubs, Rank::Queen),
+			PlayingCard::new(822, Suit::Clubs, Rank::Jack),
+			PlayingCard::new(823, Suit::Hearts, Rank::Nine),
+			PlayingCard::new(824, Suit::Hearts, Rank::Eight),
+			PlayingCard::new(825, Suit::Clubs, Rank::Seven),
+			PlayingCard::new(826, Suit::Spades, Rank::Six),
+			PlayingCard::new(827, Suit::Hearts, Rank::Five),
+			PlayingCard::new(828, Suit::Diamonds, Rank::Five),
+			PlayingCard::new(829, Suit::Hearts, Rank::Four),
+		];
+		let mask = [1u8; N_ACTIONS];
+		let fl_act = num::id(ACT_PLAY_HAND + HandType::ALL.iter().position(|&h| h == HandType::Flush).unwrap());
+		let dec = solve_combat_step(&g, true, false, &mask, fl_act, None)
+			.expect("should play made 296-pt Flush instead of burning discard");
+		assert_eq!(dec.kind, OverrideKind::Play);
+		assert_eq!(dec.action, fl_act, "must play made Flush over speculative discard");
+	}
+
+	#[test]
+	fn full_combat_needle_with_business_card_discards_instead_of_0pct_suicide() {
+		let mut g = Game::new_run("E2_NEEDLE_BIZ", Back::Zodiac, Stake::Gold);
+		g.flow.phase = Phase::Round;
+		g.flow.state = State::SelectingHand;
+		g.blind.chips = 3200.0;
+		g.round.chips = 0.0;
+		g.round.hands_left = 1.0;
+		g.round.discards_left = 2.0;
+		add_joker(&mut g, Joker::Business);
+		add_joker(&mut g, Joker::Selzer);
+		add_joker(&mut g, Joker::Ramen);
+		add_joker(&mut g, Joker::MysticSummit);
+
+		g.areas.hand.cards = vec![
+			PlayingCard::new(830, Suit::Spades, Rank::King),
+			PlayingCard::new(831, Suit::Hearts, Rank::Jack),
+			PlayingCard::new(832, Suit::Diamonds, Rank::Jack),
+			PlayingCard::new(833, Suit::Spades, Rank::Ten),
+			PlayingCard::new(834, Suit::Clubs, Rank::Six),
+			PlayingCard::new(835, Suit::Hearts, Rank::Five),
+			PlayingCard::new(836, Suit::Diamonds, Rank::Three),
+			PlayingCard::new(837, Suit::Spades, Rank::Two),
+		];
+		let mask = [1u8; N_ACTIONS];
+		let dec = solve_combat_step(&g, true, false, &mask, num::id(ACT_DISCARD), None)
+			.expect("should discard with 2 discards left rather than 0% score suicide");
+		assert_eq!(
+			dec.kind,
+			OverrideKind::Discard,
+			"must not suicide 0%-clear Pair of Jacks under Business Card on The Needle"
+		);
 	}
 }

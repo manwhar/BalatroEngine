@@ -18,7 +18,7 @@ use sim::balatro::{
 };
 use sim::data::{Back, HandType};
 use sim::game::{Game, State};
-use sim::solver::OverrideKind;
+use sim::solver::{COMBAT_WEIGHT_COLS, COMBAT_WEIGHT_FULL_COLS, OverrideKind};
 use sim::{Card, MAX_SEED_LEN, Stake, num};
 
 use crate::game::parse_back;
@@ -702,23 +702,38 @@ impl PyBalatroEnv {
 		self.env.status_tuple()
 	}
 
-	/// Evaluates Phase E1.5 combat solver for a single env given `policy_action`
-	/// and optional `(policy_picks, full_combat)`.
+	/// Evaluates Phase E1.5/E2 combat solver for a single env given `policy_action`
+	/// and optional `(policy_picks, full_combat, weights)`.
 	/// Returns `None` if no intervention applies, else `(action_id, picks, kind_id)`.
-	#[pyo3(signature = (policy_action, policy_picks = None, full_combat = true))]
+	#[pyo3(signature = (policy_action, policy_picks = None, full_combat = true, weights = None))]
 	fn solve_combat(
 		&self, policy_action: i32, policy_picks: Option<[i32; MAX_PICKS]>, full_combat: bool,
-	) -> Option<(i32, [i32; MAX_PICKS], u8)> {
-		let dec = self
-			.env
-			.solve_combat_with_picks(policy_action, policy_picks, full_combat, None)?;
+		weights: Option<Vec<f64>>,
+	) -> PyResult<Option<(i32, [i32; MAX_PICKS], u8)>> {
+		if let Some(ref w) = weights
+			&& w.len() != COMBAT_WEIGHT_COLS
+			&& w.len() != COMBAT_WEIGHT_FULL_COLS
+		{
+			return Err(PyValueError::new_err(format!(
+				"weights has length {}, expected {COMBAT_WEIGHT_COLS} or {COMBAT_WEIGHT_FULL_COLS}",
+				w.len()
+			)));
+		}
+		let Some(dec) = self.env.solve_combat_with_slice(
+			policy_action,
+			policy_picks,
+			full_combat,
+			weights.as_deref(),
+		) else {
+			return Ok(None);
+		};
 		let kid = match dec.kind {
 			OverrideKind::UtilitySwap => 0,
 			OverrideKind::Play => 1,
 			OverrideKind::Discard => 2,
 			OverrideKind::CombatReorder => 3,
 		};
-		Some((dec.action, dec.picks, kid))
+		Ok(Some((dec.action, dec.picks, kid)))
 	}
 }
 
@@ -1078,24 +1093,44 @@ impl PyBalatroVecEnv {
 		self.envs.iter().map(BalEnv::status_tuple).collect()
 	}
 
-	/// Runs the Phase E1.5 zero-peeking Rust combat solver in parallel across all slots,
+	/// Runs the Phase E1.5/E2 zero-peeking Rust combat solver in parallel across all slots,
 	/// overriding `actions` (`(num_envs,)`) and `picks` (`(num_envs, 5)`) in-place when active
 	/// and `(action, picks)` genuinely changes. Set `full_combat=True` for full Regime A+B oracle
 	/// mode (Phase E2 teacher); default `False` uses policy-aligned surgical guards.
+	/// Optional `weights` (`(num_envs, 6)` or `(num_envs, 8)` float64) supplies per-slot
+	/// neural critic `CombatEconWeights`.
 	///
 	/// If `active_slots` (`(num_envs,)` uint8/bool as u8) is supplied, skips slots whose
 	/// entry is `0` (already finished quota). Returns `(utility_swaps, plays, discards, reorders)`.
-	#[pyo3(signature = (actions, picks, active_slots = None, full_combat = false))]
+	#[pyo3(signature = (actions, picks, active_slots = None, full_combat = false, weights = None))]
 	fn apply_combat_solver<'py>(
 		&self, py: Python<'py>, actions: &Bound<'py, PyArray1<i32>>,
 		picks: &Bound<'py, PyArray2<i32>>, active_slots: Option<PyReadonlyArray1<'py, u8>>,
-		full_combat: bool,
+		full_combat: bool, weights: Option<PyReadonlyArray2<'py, f64>>,
 	) -> PyResult<(usize, usize, usize, usize)> {
 		let n = self.envs.len();
 		let active_slice = active_slots
 			.as_ref()
 			.map(|a| input(a, "active_slots", &[n]))
 			.transpose()?;
+		let w_spec: Option<(&[f64], usize)> = match weights.as_ref() {
+			Some(w_arr) => {
+				let sh = w_arr.shape();
+				if sh.len() != 2
+					|| sh[0] != n
+					|| (sh[1] != COMBAT_WEIGHT_COLS && sh[1] != COMBAT_WEIGHT_FULL_COLS)
+				{
+					return Err(PyValueError::new_err(format!(
+						"weights has shape {sh:?}, expected [{n}, {COMBAT_WEIGHT_COLS}] or [{n}, {COMBAT_WEIGHT_FULL_COLS}]"
+					)));
+				}
+				let s = w_arr
+					.as_slice()
+					.map_err(|e| PyValueError::new_err(format!("weights is not contiguous: {e}")))?;
+				Some((s, sh[1]))
+			}
+			None => None,
+		};
 		let mut act_rw = borrow(actions.as_unbound(), py, &[n])?;
 		let mut pk_rw = borrow(picks.as_unbound(), py, &[n, MAX_PICKS])?;
 		let act_s = slice(&mut act_rw)?;
@@ -1114,7 +1149,9 @@ impl PyBalatroVecEnv {
 						}
 						let mut pol_pk = [-1i32; MAX_PICKS];
 						pol_pk.copy_from_slice(pk_slot);
-						if let Some(dec) = env.solve_combat_with_picks(*a_slot, Some(pol_pk), full_combat, None)
+						let row_w = w_spec.map(|(ws, cols)| &ws[i * cols..(i + 1) * cols]);
+						if let Some(dec) =
+							env.solve_combat_with_slice(*a_slot, Some(pol_pk), full_combat, row_w)
 							&& (dec.action != *a_slot || dec.picks != pol_pk)
 						{
 							*a_slot = dec.action;

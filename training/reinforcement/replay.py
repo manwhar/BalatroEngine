@@ -47,6 +47,7 @@ class SearchReplayDataset:
         self.q_search = torch.zeros(self.capacity, dtype=torch.float32)
         self.v_prior = torch.zeros(self.capacity, dtype=torch.float32)
         self.overrode = torch.zeros(self.capacity, dtype=torch.bool)
+        self.actor_mask = torch.ones(self.capacity, dtype=torch.bool)
 
         self.priorities = np.zeros(self.capacity, dtype=np.float64)
         self.ptr = 0
@@ -87,6 +88,7 @@ class SearchReplayDataset:
         v_prior: torch.Tensor | np.ndarray,
         overrode: torch.Tensor | np.ndarray,
         priorities: np.ndarray | None = None,
+        actor_mask: torch.Tensor | np.ndarray | None = None,
     ) -> int:
         """Inserts a batch of completed search-guided transitions into the ring buffer."""
         obs_t = torch.as_tensor(obs, dtype=torch.bfloat16).cpu()
@@ -121,6 +123,11 @@ class SearchReplayDataset:
         self.q_search[idx_t] = torch.as_tensor(q_search, dtype=torch.float32).cpu()
         self.v_prior[idx_t] = torch.as_tensor(v_prior, dtype=torch.float32).cpu()
         self.overrode[idx_t] = torch.as_tensor(overrode, dtype=torch.bool).cpu()
+        self.actor_mask[idx_t] = (
+            torch.ones(n, dtype=torch.bool)
+            if actor_mask is None
+            else torch.as_tensor(actor_mask, dtype=torch.bool).cpu()
+        )
         self.priorities[idx] = prio
 
         self.ptr = int((self.ptr + n) % self.capacity)
@@ -165,6 +172,7 @@ class SearchReplayDataset:
             "z_ante": self.z_ante[idx_t].to(device=device, non_blocking=True),
             "z_dlr": self.z_dlr[idx_t].to(device=device, non_blocking=True),
             "dlr_mask": self.dlr_mask[idx_t].to(device=device, non_blocking=True),
+            "actor_mask": self.actor_mask[idx_t].to(device=device, non_blocking=True),
             "weights": torch.from_numpy(is_w).to(device=device, non_blocking=True),
         }
 
@@ -188,6 +196,7 @@ class SearchReplayDataset:
             "q_search": self.q_search[:n],
             "v_prior": self.v_prior[:n],
             "overrode": self.overrode[:n],
+            "actor_mask": self.actor_mask[:n],
             "priorities": self.priorities[:n],
             "size": n,
             "ptr": self.ptr,
@@ -223,6 +232,10 @@ class SearchReplayDataset:
         self.q_search[:n] = data["q_search"][src]
         self.v_prior[:n] = data["v_prior"][src]
         self.overrode[:n] = data["overrode"][src]
+        if "actor_mask" in data:
+            self.actor_mask[:n] = data["actor_mask"][src]
+        else:
+            self.actor_mask[:n].fill_(True)
         self.priorities[:n] = np.asarray(data["priorities"][src], dtype=np.float64)
         self.size = n
         self.ptr = n % self.capacity

@@ -175,6 +175,7 @@ class CompletedEpisode:
     round_num: np.ndarray       # (L,) int32
     dlr_sym: np.ndarray         # (L,) float32
     ro_unneeded: np.ndarray     # (L,) float32
+    actor_mask: np.ndarray      # (L,) bool
     r_win: float                # 0.0 or 1.0
     max_ante_cleared: int       # 0..8
     blinds: int
@@ -217,10 +218,25 @@ class _SlotTrajectory:
         self.round_num = np.empty(cap, dtype=np.int32)
         self.dlr_sym = np.empty(cap, dtype=np.float32)
         self.ro_unneeded = np.zeros(cap, dtype=np.float32)
+        self.actor_mask = np.ones(cap, dtype=bool)
 
     def _grow_meta(self) -> None:
         new_cap = self.cap + 256
-        for attr in ("mask", "a", "lp", "behav_lp", "v", "pk", "sp", "pm", "ante", "round_num", "dlr_sym", "ro_unneeded"):
+        for attr in (
+            "mask",
+            "a",
+            "lp",
+            "behav_lp",
+            "v",
+            "pk",
+            "sp",
+            "pm",
+            "ante",
+            "round_num",
+            "dlr_sym",
+            "ro_unneeded",
+            "actor_mask",
+        ):
             old = getattr(self, attr)
             new = np.empty((new_cap, *old.shape[1:]), dtype=old.dtype)
             new[: self.n] = old[: self.n]
@@ -246,6 +262,7 @@ class _SlotTrajectory:
         pm_row: np.ndarray,
         ante: Any,
         round_num: Any,
+        actor_mask: bool = True,
     ) -> None:
         idx = self.n
         if idx >= self.cap:
@@ -266,6 +283,7 @@ class _SlotTrajectory:
         self.pm[idx] = pm_row
         self.ante[idx] = ante
         self.round_num[idx] = round_num
+        self.actor_mask[idx] = bool(actor_mask)
         self.n = idx + 1
 
     def append(
@@ -335,6 +353,7 @@ class _SlotTrajectory:
             round_num=self.round_num[:n].copy(),
             dlr_sym=self.dlr_sym[:n].copy(),
             ro_unneeded=self.ro_unneeded[:n].copy(),
+            actor_mask=self.actor_mask[:n].copy(),
             r_win=float(r_win),
             max_ante_cleared=int(max_ante_cleared),
             blinds=int(blinds),
@@ -371,6 +390,10 @@ class AsyncCRNCollector:
         lethal_generic_play_penalty: float = 0.0,
         reward_win: float = 1.0,
         reward_lose: float = 0.0,
+        combat_solver: bool = False,
+        full_combat: bool = False,
+        combat_weights_estimator=None,
+        mask_solver_actor: bool = True,
     ) -> None:
         self.env = env
         self.net = net
@@ -390,6 +413,10 @@ class AsyncCRNCollector:
         self.lethal_generic_play_penalty = float(lethal_generic_play_penalty)
         self.reward_win = float(reward_win)
         self.reward_lose = float(reward_lose)
+        self.combat_solver = bool(combat_solver)
+        self.full_combat = bool(full_combat)
+        self.combat_weights_estimator = combat_weights_estimator
+        self.mask_solver_actor = bool(mask_solver_actor)
         self._gmap: dict[str, tuple[int, int, int]] = dict(getattr(net.model, "g", {}))
 
         self.obs_len = int(env.obs_size)
@@ -512,6 +539,8 @@ class AsyncCRNCollector:
         for sl in self.slots:
             sl.reset()
         self.slot_lens.fill(0)
+        if self.combat_weights_estimator is not None:
+            self.combat_weights_estimator.invalidate(None)
 
     def _build_dev_inputs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray]:
         if self.obs_pin is not None:
@@ -606,6 +635,8 @@ class AsyncCRNCollector:
         illegal = dead_ends = softlocks = reorder_unneeded = 0
         skip_blinds = skip_opps = 0
         act_play = act_disc = act_jmove = act_shop = 0
+        solver_overrides = 0
+        actor_active_steps = 0
 
         while self._ready_steps < target_steps:
             x, mask, spec_t, hctx_t, hctx_np = self._build_dev_inputs()
@@ -702,9 +733,35 @@ class AsyncCRNCollector:
             pk_np = np.ascontiguousarray(i_np[:, 1:6], dtype=np.int32)
             sp_np = i_np[:, 6:10]
             pm_np = i_np[:, 10:15]
+            exec_a_np = a_np.copy()
+            exec_pk_np = pk_np.copy()
+            actor_mask_np = np.ones(n, dtype=bool)
+            if self.combat_solver:
+                w_np = (
+                    self.combat_weights_estimator.get_weights(obs_np, sel_np, x)
+                    if self.combat_weights_estimator is not None
+                    else None
+                )
+                self.env.apply_combat_solver(
+                    exec_a_np,
+                    exec_pk_np,
+                    None,
+                    full_combat=self.full_combat,
+                    weights=w_np,
+                )
+                overrode = (exec_a_np != a_np) | np.any(exec_pk_np != pk_np, axis=1)
+                solver_overrides += int(overrode.sum())
+                if self.mask_solver_actor:
+                    if self.full_combat:
+                        st_sel = (obs_np[:, sc_off + 1] > 0.5) if sc_off >= 0 else np.zeros(n, dtype=bool)
+                        is_combat_act = (_ACTION_CAT[a_np] == 1) | (_ACTION_CAT[a_np] == 2) | (_ACTION_CAT[a_np] == 3)
+                        actor_mask_np = (~overrode) & (~(st_sel & is_combat_act))
+                    else:
+                        actor_mask_np = ~overrode
+            actor_active_steps += int(actor_mask_np.sum())
             if bs_can_skip.any():
-                skip_blinds += int((a_np == _SKIP_BLIND_ID).sum())
-            cats = np.bincount(_ACTION_CAT[a_np], minlength=5)
+                skip_blinds += int((exec_a_np == _SKIP_BLIND_ID).sum())
+            cats = np.bincount(_ACTION_CAT[exec_a_np], minlength=5)
             act_play += int(cats[1])
             act_disc += int(cats[2])
             act_jmove += int(cats[3])
@@ -726,11 +783,12 @@ class AsyncCRNCollector:
                     pm_np[i],
                     antes_np[i],
                     rounds_np[i],
+                    bool(actor_mask_np[i]),
                 )
             slot_lens += 1
 
             reset_seeds = np.array([t.seed for t in self.nxt_tickets], dtype=np.uint64)
-            o, r, term, trunc, info = self.env.step(a_np, pk_np, reset_seeds=reset_seeds)
+            o, r, term, trunc, info = self.env.step(exec_a_np, exec_pk_np, reset_seeds=reset_seeds)
             total_env_steps += n
             done = term | trunc
 
@@ -757,6 +815,8 @@ class AsyncCRNCollector:
             len_cap = (~done) & (slot_lens >= self.max_ep_steps)
             fin = done | len_cap
             if fin.any():
+                if self.combat_weights_estimator is not None:
+                    self.combat_weights_estimator.invalidate(fin)
                 for i in np.flatnonzero(fin):
                     won_ep = bool(info["won"][i] or self.ep_won_seen[i] or (info["ante"][i] > 8))
                     end_a = int(self.cur_ante[i]) if bool(len_cap[i]) else int(info["ante"][i])
@@ -788,6 +848,8 @@ class AsyncCRNCollector:
             act_jmove,
             skip_blinds,
             skip_opps,
+            solver_overrides,
+            actor_active_steps,
         )
 
     def _assemble_batch(
@@ -804,6 +866,8 @@ class AsyncCRNCollector:
         act_jmove: int,
         skip_blinds: int,
         skip_opps: int,
+        solver_overrides: int,
+        actor_active_steps: int,
     ) -> tuple[Batch, dict[str, float]]:
         N = sum(len(ep.a) for grp in groups for ep in grp)
         x_all = np.empty((N, self.obs_dim), dtype=np.float32)
@@ -826,6 +890,7 @@ class AsyncCRNCollector:
         rsurv_all = np.empty((N, 7), dtype=np.float32)
         gid_all = np.empty(N, dtype=np.int64)
         eplen_all = np.empty(N, dtype=np.int32)
+        amask_all = np.empty(N, dtype=bool)
 
         lam_phase = self.crn_phase_lambda
         w_rloo = self.crn_rloo_weight
@@ -869,6 +934,7 @@ class AsyncCRNCollector:
                 ante_all[cursor:end] = ep.ante
                 eplen_all[cursor:end] = L
                 gid_all[cursor:end] = g_idx
+                amask_all[cursor:end] = ep.actor_mask
 
                 # Phase-indexed TD(lambda) anchored at true terminal R_T in {0, 1}
                 g_ret = np.empty(L, dtype=np.float32)
@@ -952,6 +1018,7 @@ class AsyncCRNCollector:
             ret_surv=torch.from_numpy(rsurv_all).to(self.dev),
             group_id=torch.from_numpy(gid_all).to(self.dev),
             ep_len=torch.from_numpy(eplen_all).to(self.dev),
+            actor_mask=None if bool(amask_all.all()) else torch.from_numpy(amask_all).to(self.dev),
         )
         metrics = {
             "env_steps": float(total_env_steps),
@@ -970,6 +1037,8 @@ class AsyncCRNCollector:
             "reorder_unneeded_share": float(reorder_unneeded / max(1, total_env_steps)),
             "lethal_generic_misses": 0.0,
             "skip_rate": float(skip_blinds / skip_opps) if skip_opps > 0 else 0.0,
+            "solver_override_share": float(solver_overrides / max(1, total_env_steps)),
+            "actor_active_share": float(actor_active_steps / max(1, total_env_steps)),
             "mc_brier": brier,
             "mc_rmse": rmse,
             "mc_r2": r2,

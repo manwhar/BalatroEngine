@@ -83,6 +83,10 @@ class RolloutCollector:
         unneeded_reorder_penalty: float = 0.0,
         lethal_generic_play_penalty: float = 0.0,
         skip_explore_prob: float = 0.0,
+        combat_solver: bool = False,
+        full_combat: bool = False,
+        combat_weights_estimator=None,
+        mask_solver_actor: bool = True,
     ) -> None:
         self.env = env
         self.net = net
@@ -99,6 +103,10 @@ class RolloutCollector:
         self.unneeded_reorder_penalty = float(unneeded_reorder_penalty)
         self.lethal_generic_play_penalty = float(lethal_generic_play_penalty)
         self.skip_explore_prob = float(skip_explore_prob)
+        self.combat_solver = bool(combat_solver)
+        self.full_combat = bool(full_combat)
+        self.combat_weights_estimator = combat_weights_estimator
+        self.mask_solver_actor = bool(mask_solver_actor)
         self._gmap: dict[str, tuple[int, int, int]] = dict(getattr(net.model, "g", {}))
 
         self.obs_pin: torch.Tensor | None = None
@@ -205,9 +213,13 @@ class RolloutCollector:
         games = 0
         act_play = act_disc = act_shop = act_jmove = 0
         total_actions = 0
+        solver_overrides = 0
+        actor_active_steps = 0
 
         self.completed_blinds.clear()
         self.completed_returns.clear()
+        if self.combat_weights_estimator is not None:
+            self.combat_weights_estimator.invalidate(None)
         finite_ok = torch.tensor(True, device=self.dev)
         gmap = self._gmap
         tc_off = gmap["tactical_ctx"][0] if "tactical_ctx" in gmap else -1
@@ -316,15 +328,43 @@ class RolloutCollector:
                                 ksk_pos = torch.tensor(keep_skip_pos, device=self.dev, dtype=torch.long)
                                 behav_lp[ksk_idx] = mu_skip[ksk_pos].to(lp.dtype)
 
-            is_pool_t = torch.from_numpy(self.curriculum.cur_is_pool_mask).to(self.dev, non_blocking=True)
-            ante_t = torch.from_numpy(self.cur_ante).to(self.dev, non_blocking=True)
-            buf.store_step(t, x, mask, a, lp, v, pk, sp, pm, is_pool_t, ante_t, behav_lp=behav_lp)
-
             apk = torch.cat([a[:, None], pk], dim=1).cpu().numpy()
             a_np = apk[:, 0]
             pk_np = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
+            exec_a_np = np.ascontiguousarray(a_np, dtype=np.int32)
+            exec_pk_np = pk_np.copy()
+            actor_mask_np = np.ones(len(a_np), dtype=bool)
+            if self.combat_solver:
+                w_np = (
+                    self.combat_weights_estimator.get_weights(pre_obs_np, self.o["selection"], x)
+                    if self.combat_weights_estimator is not None
+                    else None
+                )
+                self.env.apply_combat_solver(
+                    exec_a_np,
+                    exec_pk_np,
+                    None,
+                    full_combat=self.full_combat,
+                    weights=w_np,
+                )
+                overrode = (exec_a_np != a_np) | np.any(exec_pk_np != pk_np, axis=1)
+                solver_overrides += int(overrode.sum())
+                if self.mask_solver_actor:
+                    if self.full_combat:
+                        st_sel = (pre_obs_np[:, sc_off + 1] > 0.5) if sc_off >= 0 else np.zeros(len(a_np), dtype=bool)
+                        is_combat_act = (_ACTION_CAT[a_np] == 1) | (_ACTION_CAT[a_np] == 2) | (_ACTION_CAT[a_np] == 3)
+                        actor_mask_np = (~overrode) & (~(st_sel & is_combat_act))
+                    else:
+                        actor_mask_np = ~overrode
+            actor_active_steps += int(actor_mask_np.sum())
+
+            is_pool_t = torch.from_numpy(self.curriculum.cur_is_pool_mask).to(self.dev, non_blocking=True)
+            ante_t = torch.from_numpy(self.cur_ante).to(self.dev, non_blocking=True)
+            am_t = torch.from_numpy(actor_mask_np).to(self.dev, non_blocking=True) if self.combat_solver else None
+            buf.store_step(t, x, mask, a, lp, v, pk, sp, pm, is_pool_t, ante_t, behav_lp=behav_lp, actor_mask=am_t)
+
             if bs_can_skip.any():
-                skip_blinds += int((a_np == _SKIP_BLIND_ID).sum())
+                skip_blinds += int((exec_a_np == _SKIP_BLIND_ID).sum())
 
             # Detect generic ACT_PLAY when Rust guarantees a legal declared lethal PLAY_* (exempt Hand-1 DNA/Sixth Sense)
             lethal_pen_mask: np.ndarray | None = None
@@ -360,16 +400,18 @@ class RolloutCollector:
                             lethal_pen_mask[i] = 1.0
                             lethal_generic_misses += 1
 
-            total_actions += len(a_np)
-            cats = np.bincount(_ACTION_CAT[a_np], minlength=5)
+            total_actions += len(exec_a_np)
+            cats = np.bincount(_ACTION_CAT[exec_a_np], minlength=5)
             act_play += int(cats[1])
             act_disc += int(cats[2])
             act_jmove += int(cats[3])
             act_shop += int(cats[4])
 
             rseeds = self.curriculum.random_seeds(self.seed_rng)
-            o, r, term, trunc, info = self.env.step(a_np, pk_np, reset_seeds=rseeds)
+            o, r, term, trunc, info = self.env.step(exec_a_np, exec_pk_np, reset_seeds=rseeds)
             done = term | trunc
+            if self.combat_weights_estimator is not None and done.any():
+                self.combat_weights_estimator.invalidate(done)
 
             illegal += int(info["illegal"].sum())
             dead_ends += int(info["dead_end"].sum())
@@ -457,4 +499,6 @@ class RolloutCollector:
             "reorder_unneeded_share": reorder_unneeded / denom,
             "lethal_generic_misses": float(lethal_generic_misses),
             "skip_rate": float(skip_blinds / skip_opps) if skip_opps > 0 else 0.0,
+            "solver_override_share": float(solver_overrides / denom),
+            "actor_active_share": float(actor_active_steps / denom),
         }

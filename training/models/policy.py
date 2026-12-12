@@ -918,6 +918,7 @@ class Policy(nn.Module):
         amp: bool = False,
         pick_fn=None,
         return_extras: bool = False,
+        ent_mask: torch.Tensor | None = None,
     ):
         """Teacher-forced `(logp, value, summed entropy)` (or plus `(v_logits, aux_preds)` when `return_extras=True`)."""
         pick_fn = pick_fn or self.pick_cards
@@ -931,7 +932,6 @@ class Policy(nn.Module):
             aux_preds = self.aux.forward_all(ro) if (return_extras and self.aux is not None) else None
         v = v.float()
         lp = lp_all.gather(1, mb_a[:, None]).squeeze(1)
-        ent_sum = ent_a.sum()
 
         used_rust, pm_clean = self.strip_rust_mask_flag(mb_pm)
         mask_avail, gate_z, _ = self._eval_rust_mask_gate(xb, mb_sp[:, 0], mb_sp[:, 2], out[2], out[3])
@@ -965,7 +965,11 @@ class Policy(nn.Module):
         is_reorder = mb_sp[:, 0] == self.sel_verb_reorder_jokers
         ent_pk = torch.where(is_reorder, torch.zeros_like(ent_pk), ent_pk)
         lp_total = lp + lp_gate + torch.where(used_rust_valid, torch.zeros_like(lp_pk), lp_pk)
-        ent_total = ent_sum + ent_gate.sum() + ent_pk.sum()
+        if ent_mask is not None:
+            em = ent_mask.float()
+            ent_total = (ent_a * em).sum() + (ent_gate * em).sum() + (ent_pk * em).sum()
+        else:
+            ent_total = ent_a.sum() + ent_gate.sum() + ent_pk.sum()
         if return_extras:
             return lp_total, v, ent_total, v_logits, aux_preds
         return lp_total, v, ent_total

@@ -22,6 +22,7 @@ import torch
 from ..models import hand_select as HS
 from ..models.tactical import PLAY_HAND_ACTION_NAMES
 from ..sim.env import ACTION_INDEX, ACTIONS, BalatroEnv, BalatroVecEnv, DECKS, IDS
+from .combat_weights import CombatWeightsEstimator, compute_combat_weights_batch, predict_pwin_tensor
 from .mcts import (
     MacroCandidate,
     build_macro_candidates_batch,
@@ -103,7 +104,8 @@ def detect_critic_is_pwin(weights_path: str | Any | None) -> bool:
     for cj in candidates:
         if cj.exists():
             try:
-                if json.loads(cj.read_text(encoding="utf-8")).get("pwin_mode", False):
+                cd = json.loads(cj.read_text(encoding="utf-8"))
+                if cd.get("pwin_mode", False) or cd.get("critic_type") == "hl_gauss_pwin":
                     return True
             except Exception:
                 pass
@@ -116,7 +118,7 @@ def detect_critic_is_pwin(weights_path: str | Any | None) -> bool:
                     return True
                 if blob.get("extra", {}).get("pwin_mode", False):
                     return True
-                if blob.get("cfg", {}).get("pwin_mode", False):
+                if blob.get("cfg", {}).get("pwin_mode", False) or blob.get("cfg", {}).get("critic_type") == "hl_gauss_pwin":
                     return True
         except Exception:
             pass
@@ -159,7 +161,7 @@ def extract_pwin(
     if value_source == "aux" and getattr(model, "aux", None) is not None:
         lw, _, _ = model.aux(ro.float())
         return torch.sigmoid(lw)
-    if critic_is_pwin:
+    if critic_is_pwin or getattr(model, "critic_type", "") == "hl_gauss_pwin":
         return v.clamp(0.0, 1.0)
     aux = getattr(model, "aux", None)
     if aux is not None and float(aux.net[2].weight.abs().sum().item()) > 1e-6:
@@ -178,18 +180,13 @@ def predict_pwin_from_obs(
     critic_is_pwin: bool = False,
 ) -> torch.Tensor:
     """Batched GPU evaluation of `P(win)` on non-terminal leaf states."""
-    use_amp = bool(amp and obs_t.device.type == "cuda")
-    if value_source == "value" or (critic_is_pwin and value_source == "auto"):
-        with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
-            _, val_t = model(obs_t, extra=False)
-        return val_t.float().clamp(0.0, 1.0)
-    v_pred, aux_preds = model.predict_value_and_aux(obs_t, amp=use_amp)
-    if aux_preds is not None and (
-        value_source == "aux"
-        or float(model.aux.net[2].weight.abs().sum().item()) > 1e-6
-    ):
-        return aux_preds[0].float().clamp(0.0, 1.0)
-    return torch.sigmoid((v_pred.float() - 10.0) / 5.0)
+    return predict_pwin_tensor(
+        model,
+        obs_t,
+        amp=amp,
+        value_source=value_source,
+        critic_is_pwin=critic_is_pwin,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +229,7 @@ class SearchResult:
     distill_picks: list[int] | None = None
     distill_sel_spec: np.ndarray | None = None
     distill_pick_masks: np.ndarray | None = None
+    solver_controlled: bool = False
 
 
 @dataclass(slots=True)
@@ -292,6 +290,9 @@ class BatchedSearchEngine:
         critic_is_pwin: bool = False,
         lp_prior_mix: float = 0.005,
         q_span_floor: float = 0.0,
+        combat_solver: bool = False,
+        full_combat: bool = False,
+        combat_weights: bool = False,
         seed: int = 0,
     ) -> None:
         self.net = net
@@ -330,11 +331,26 @@ class BatchedSearchEngine:
         self.critic_is_pwin = bool(critic_is_pwin)
         self.lp_prior_mix = float(lp_prior_mix)
         self.q_span_floor = float(q_span_floor)
+        self.combat_solver = bool(combat_solver or full_combat)
+        self.full_combat = bool(full_combat)
+        self.combat_weights = bool(combat_weights)
         self.rng = np.random.default_rng(int(seed) + 123_457)
 
         self.gmap: dict[str, tuple[int, int, int]] = dict(getattr(self.model, "g", {}))
         self._sc_off: int | None = self.gmap["scalars"][0] if "scalars" in self.gmap else None
         self._vecs: dict[int, BalatroVecEnv] = {}
+        self._weights_est: CombatWeightsEstimator | None = (
+            CombatWeightsEstimator(
+                self.model,
+                self.device,
+                self.max_workers,
+                critic_is_pwin=self.critic_is_pwin,
+                value_source=self.value_source,
+                amp=self.amp,
+            )
+            if (self.combat_solver and self.combat_weights)
+            else None
+        )
 
         # Telemetry counters
         self.total_searches = 0
@@ -344,6 +360,7 @@ class BatchedSearchEngine:
         self.shop_beam_nodes = 0
         self.shop_beam_verifications = 0
         self.lethal_guard_fixes = 0
+        self.combat_solver_overrides = 0
         self.gate_skips = 0
         self.overrides = 0
         self.total_rollout_steps = 0
@@ -600,6 +617,10 @@ class BatchedSearchEngine:
                         load_envs.append(src_envs[t.game_slot])
                         load_seeds.append(t.world_seed)
                     vec.load_slots(load_idx, load_envs, load_seeds)
+                    if self._weights_est is not None:
+                        inv_m = np.zeros(cap, dtype=bool)
+                        inv_m[np.asarray(load_idx, dtype=np.int64)] = True
+                        self._weights_est.invalidate(inv_m)
 
                 active_slots = [i for i, t in enumerate(slot_task) if t is not None]
                 if not active_slots:
@@ -651,6 +672,25 @@ class BatchedSearchEngine:
                     apk = torch.cat([a_sub[:, None], pk_sub], dim=1).cpu().numpy()
                     a_np[c_arr] = apk[:, 0]
                     pk_np[c_arr] = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
+                    if self.combat_solver:
+                        act_u8 = np.zeros(cap, dtype=np.uint8)
+                        act_u8[c_arr] = 1
+                        w_np = (
+                            self._weights_est.get_weights(
+                                vec.obs_buffer,
+                                vec._sel,
+                                active_mask=(act_u8 > 0),
+                            )
+                            if self._weights_est is not None
+                            else None
+                        )
+                        vec.apply_combat_solver(
+                            a_np,
+                            pk_np,
+                            act_u8,
+                            full_combat=self.full_combat,
+                            weights=w_np,
+                        )
 
                 # 3. Step all active workers in parallel on Rayon
                 self.total_rollout_steps += len(active_slots)
@@ -832,14 +872,67 @@ class BatchedSearchEngine:
             apply_blueprint_utility_swap_batch(raw_np, mask_np, greedy_a_np, g_pk_np, self.gmap)
 
         # Classify games: bypass vs round search vs flat shop search vs Stage D intra-shop beam search
+        st_list = [envs[i].status() for i in range(bsz)]
+        w_map: dict[int, np.ndarray] = {}
+        if self.combat_solver and self.combat_weights:
+            sh_idx = [i for i, st in enumerate(st_list) if st[0] == "SelectingHand" and not st[6] and not st[5]]
+            if sh_idx:
+                idx_sh_t = torch.tensor(sh_idx, device=self.device, dtype=torch.long)
+                w_sh = compute_combat_weights_batch(
+                    self.model,
+                    x_t.index_select(0, idx_sh_t),
+                    self.gmap,
+                    critic_is_pwin=self.critic_is_pwin,
+                    value_source=self.value_source,
+                    amp=use_amp,
+                    obs_np=raw_np[np.asarray(sh_idx, dtype=np.int64)],
+                )
+                for row_k, orig_i in enumerate(sh_idx):
+                    w_map[orig_i] = w_sh[row_k]
+
         results: list[SearchResult | None] = [None] * bsz
         search_gi: list[int] = []
         search_modes: list[str] = []
         beam_gi: list[int] = []
 
         for i in range(bsz):
-            st_name, _, _, _, _, run_won, is_term = envs[i].status()
+            st_name, _, _, _, _, run_won, is_term = st_list[i]
             ga = int(greedy_a_np[i])
+
+            # Phase E2 Full-Combat Oracle bypass: solve SelectingHand combat deterministically via Rust oracle
+            if self.combat_solver and self.full_combat and st_name == "SelectingHand" and not is_term and not run_won:
+                greedy_pks = [int(p) for p in g_pk_np[i] if int(p) >= 0]
+                sdec = envs[i].solve_combat(ga, greedy_pks, full_combat=True, weights=w_map.get(i))
+                if sdec is not None:
+                    s_act, s_pks_t, _ = sdec
+                    s_pks = [int(p) for p in s_pks_t if int(p) >= 0]
+                    overrode = (int(s_act) != ga) or (s_pks != greedy_pks)
+                    if overrode:
+                        self.combat_solver_overrides += 1
+                    p_vec = np.where(mask_np[i], probs_np[i], 0.0).astype(np.float32)
+                    s_p = float(p_vec.sum())
+                    if s_p > 0.0:
+                        p_vec /= s_p
+                    results[i] = SearchResult(
+                        action=int(s_act),
+                        picks=s_pks,
+                        sel_spec=g_sp_np[i].copy(),
+                        pick_masks=g_pm_np[i].copy(),
+                        pi_improved=p_vec,
+                        q_root=float(pwin_np[i]),
+                        v_prior=float(pwin_np[i]),
+                        conf=float(probs_np[i, ga]),
+                        used_search=False,
+                        overrode_greedy=overrode,
+                        top3_str=_format_top3(probs_np[i], mask_np[i]),
+                        note="combat_oracle",
+                        distill_action=ga,
+                        distill_picks=list(greedy_pks),
+                        distill_sel_spec=g_sp_np[i].copy(),
+                        distill_pick_masks=g_pm_np[i].copy(),
+                        solver_controlled=True,
+                    )
+                    continue
 
             # Tactical Lethal-Verb Guard: when guaranteed lethal exists and policy picks generic ACT_PLAY
             # or a non-lethal PLAY_* (or non-play on last hand without Hand-1 DNA/Sixth Sense conflict),
@@ -974,6 +1067,21 @@ class BatchedSearchEngine:
                 results[gi] = bres
 
         if not search_gi:
+            if self.combat_solver:
+                for i in range(bsz):
+                    r = results[i]
+                    if r is None or r.solver_controlled:
+                        continue
+                    sdec = envs[i].solve_combat(r.action, r.picks, full_combat=self.full_combat, weights=w_map.get(i))
+                    if sdec is not None:
+                        s_act, s_pks_t, _ = sdec
+                        s_pks = [int(p) for p in s_pks_t if int(p) >= 0]
+                        if (int(s_act) != r.action) or (s_pks != r.picks):
+                            r.action = int(s_act)
+                            r.picks = s_pks
+                            r.overrode_greedy = True
+                            r.solver_controlled = True
+                            self.combat_solver_overrides += 1
             if was_training:
                 self.model.train()
             return [r for r in results if r is not None]
@@ -1233,6 +1341,22 @@ class BatchedSearchEngine:
                 distill_sel_spec=np.asarray(dist_cand.sel_spec, dtype=np.int32),
                 distill_pick_masks=np.asarray(dist_cand.pick_masks, dtype=np.int32),
             )
+
+        if self.combat_solver:
+            for i in range(bsz):
+                r = results[i]
+                if r is None or r.solver_controlled:
+                    continue
+                sdec = envs[i].solve_combat(r.action, r.picks, full_combat=self.full_combat, weights=w_map.get(i))
+                if sdec is not None:
+                    s_act, s_pks_t, _ = sdec
+                    s_pks = [int(p) for p in s_pks_t if int(p) >= 0]
+                    if (int(s_act) != r.action) or (s_pks != r.picks):
+                        r.action = int(s_act)
+                        r.picks = s_pks
+                        r.overrode_greedy = True
+                        r.solver_controlled = True
+                        self.combat_solver_overrides += 1
 
         if was_training:
             self.model.train()
@@ -2405,6 +2529,9 @@ def evaluate_batched_search(
     q_span_floor: float = 0.0,
     c_scale: float = 2.0,
     min_worlds: int = 4,
+    combat_solver: bool = False,
+    full_combat: bool = False,
+    combat_weights: bool = False,
 ) -> dict[str, Any]:
     """High-throughput multiplexed search benchmark over `episodes` full games (15 decks balanced)."""
     t0 = time.perf_counter()
@@ -2440,6 +2567,9 @@ def evaluate_batched_search(
         critic_is_pwin=critic_is_pwin,
         lp_prior_mix=lp_prior_mix,
         q_span_floor=q_span_floor,
+        combat_solver=combat_solver,
+        full_combat=full_combat,
+        combat_weights=combat_weights,
         seed=seed,
     )
 
@@ -2570,6 +2700,7 @@ def evaluate_batched_search(
         "shop_beam_nodes": eng.shop_beam_nodes,
         "shop_beam_verifications": eng.shop_beam_verifications,
         "lethal_guard_fixes": eng.lethal_guard_fixes,
+        "combat_solver_overrides": eng.combat_solver_overrides,
         "skip_blinds": skip_blinds,
         "skip_opps": skip_opps,
         "skip_rate": skip_blinds / max(1, skip_opps),
@@ -2615,6 +2746,9 @@ def evaluate_with_search(
     threads: int = 16,
     amp: bool = True,
     critic_is_pwin: bool = False,
+    combat_solver: bool = False,
+    full_combat: bool = False,
+    combat_weights: bool = False,
 ) -> dict[str, Any]:
     """Benchmarks lookahead search across `episodes` full games (dispatches batched Gumbel/Shop/Beam when requested)."""
     if shop_beam or shop_search or batched:
@@ -2646,6 +2780,9 @@ def evaluate_with_search(
             threads=threads,
             amp=amp,
             critic_is_pwin=critic_is_pwin,
+            combat_solver=combat_solver,
+            full_combat=full_combat,
+            combat_weights=combat_weights,
         )
 
     t0 = time.perf_counter()

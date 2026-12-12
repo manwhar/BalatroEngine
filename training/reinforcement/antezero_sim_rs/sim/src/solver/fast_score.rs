@@ -27,6 +27,8 @@ pub struct FastEval {
 	pub debuffed_hand: bool,
 	pub held_value: f64,
 	pub econ_delta: f64,
+	/// End-of-round held dollars (e.g. Gold Cards) paid ONLY when the hand clears the blind.
+	pub end_round_econ: f64,
 	pub scale_delta: f64,
 	pub glass_count: usize,
 	pub resets_bus: bool,
@@ -725,7 +727,7 @@ impl ScoreEnv {
 			if !c.core.debuff {
 				if c.enhancement == Enhancement::Gold {
 					out.held_value += 0.6 * tf;
-					out.econ_delta += 3.0 * tf;
+					out.end_round_econ += 3.0 * tf;
 				}
 				if c.seal == Some(Seal::Blue) {
 					if self.cons_room && blue_room_used == 0 {

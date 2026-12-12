@@ -85,7 +85,10 @@ def distill_batch_loss(
     mb_z_dlr = batch["z_dlr"]
     mb_dlr_mask = batch["dlr_mask"]
     w = batch["weights"].float()
+    am = batch["actor_mask"].float() if "actor_mask" in batch else torch.ones_like(w)
+    w_act = w * am
     w_sum = w.sum().clamp(min=1e-6)
+    w_act_sum = w_act.sum().clamp(min=1e-6)
 
     use_amp = bool(amp and xb.device.type == "cuda")
     with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
@@ -108,7 +111,7 @@ def distill_batch_loss(
         pi_s * (pi_s.clamp(min=1e-12).log() - lp_all.float().clamp(min=-30.0)),
         torch.zeros_like(pi_s),
     )
-    loss_kl = (kl_terms.sum(dim=1) * w).sum() / w_sum
+    loss_kl = (kl_terms.sum(dim=1) * w_act).sum() / w_act_sum
 
     # 2. Conditional card-pick pointer cross-entropy + binary use_rust_mask gate BCE
     if model.training and hasattr(model, "augment_discard_picks"):
@@ -143,12 +146,13 @@ def distill_batch_loss(
     # Clamp per-sample pointer NLL so rare symbolic macro outliers (-40 log-prob) don't blow up trunk grads
     ptr_nll = (-lp_pk.float()).clamp(max=10.0)
     joint_pk_nll = torch.where(mask_avail, gate_nll, 0.0) + torch.where(active_ptr, ptr_nll, 0.0)
-    if bool(active_pick.any().item()):
-        pk_w = w * active_pick.float()
+    if bool(active_pick.any().item()) and bool((am > 0.5).any().item()):
+        pk_w = w_act * active_pick.float()
         loss_pick = (joint_pk_nll * pk_w).sum() / pk_w.sum().clamp(min=1e-6)
         gate_ok = torch.where(mask_avail, (gate_z >= 0.0) == used_rust_valid, torch.ones_like(active_pick))
         ptr_ok = torch.where(active_ptr, pick_match, torch.ones_like(active_pick))
-        pick_acc = float(((gate_ok & ptr_ok) & active_pick).float().sum().item() / max(1, int(active_pick.sum().item())))
+        act_cnt = ((am > 0.5) & active_pick).float().sum().item()
+        pick_acc = float(((gate_ok & ptr_ok) & active_pick & (am > 0.5)).float().sum().item() / max(1.0, act_cnt))
     else:
         loss_pick = torch.zeros((), device=xb.device, dtype=torch.float32)
         pick_acc = 1.0
@@ -168,17 +172,17 @@ def distill_batch_loss(
     else:
         loss_aux = torch.zeros((), device=xb.device, dtype=torch.float32)
 
-    mean_ent = (ent_a.float() * w).sum() / w_sum
+    mean_ent = (ent_a.float() * w_act).sum() / w_act_sum
     p_use = torch.sigmoid(gate_z)
     ent_gate = torch.where(
         mask_avail,
         -(p_use * F.logsigmoid(gate_z) + (1.0 - p_use) * F.logsigmoid(-gate_z)),
         0.0,
     )
-    mean_ent_gate = (ent_gate * w).sum() / w_sum
+    mean_ent_gate = (ent_gate * w_act).sum() / w_act_sum
 
     # 5. Anchor-policy KL regularizer preventing policy collapse / entropy blowup during off-policy distill
-    if anchor is not None and float(anchor_kl_coef) > 0.0:
+    if anchor is not None and float(anchor_kl_coef) > 0.0 and bool((am > 0.5).any().item()):
         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
             ref_out = anchor.model(xb, extra=True)
             ref_logits, _, ref_hand_h, ref_glob_h, ref_hand_info, ref_joker_h = ref_out
@@ -194,7 +198,7 @@ def distill_batch_loss(
             ref_p_a * (ref_lp_all.float().clamp(min=-30.0) - lp_all.float().clamp(min=-30.0)),
             torch.zeros_like(ref_p_a),
         )
-        loss_anch = (act_kl_terms.sum(dim=1) * w).sum() / w_sum
+        loss_anch = (act_kl_terms.sum(dim=1) * w_act).sum() / w_act_sum
 
         if getattr(anchor.model, "rust_mask", None) is not None and bool(mask_avail.any().item()):
             with torch.no_grad():
@@ -205,7 +209,7 @@ def distill_batch_loss(
             kl_gate_vec = ref_p * (F.logsigmoid(ref_gz) - F.logsigmoid(gate_z)) + (1.0 - ref_p) * (
                 F.logsigmoid(-ref_gz) - F.logsigmoid(-gate_z)
             )
-            gate_w_anch = w * mask_avail.float()
+            gate_w_anch = w_act * mask_avail.float()
             loss_anch = loss_anch + 0.5 * ((kl_gate_vec * gate_w_anch).sum() / gate_w_anch.sum().clamp(min=1e-6))
 
         if bool(active_ptr.any().item()):
@@ -227,7 +231,7 @@ def distill_batch_loss(
                 )
             delta_pk = (ref_lp_pk.float() - lp_pk.float()).clamp(-10.0, 10.0)
             kl_pk_vec = delta_pk.exp() - 1.0 - delta_pk
-            pk_w_anch = w * active_ptr.float()
+            pk_w_anch = w_act * active_ptr.float()
             loss_anch = loss_anch + 0.5 * ((kl_pk_vec * pk_w_anch).sum() / pk_w_anch.sum().clamp(min=1e-6))
         anchor_kl_val = float(loss_anch.detach().item())
     else:
@@ -246,7 +250,12 @@ def distill_batch_loss(
     with torch.no_grad():
         pred_a = lp_all.argmax(dim=1)
         tgt_a = pi_s.argmax(dim=1)
-        top1_agree = float((pred_a == tgt_a).float().mean().item())
+        am_b = am > 0.5
+        top1_agree = (
+            float(((pred_a == tgt_a) & am_b).float().sum().item() / max(1, int(am_b.sum().item())))
+            if bool(am_b.any().item())
+            else 1.0
+        )
         brier = float(((v_pred.float().clamp(0.0, 1.0) - mb_z_win.float()) ** 2).mean().item())
 
     metrics = {
@@ -397,6 +406,7 @@ def _collect_search_games(
                         "v": sres.v_prior,
                         "kl": sres.kl_prior,
                         "ov": sres.overrode_greedy,
+                        "actor_mask": not bool(sres.solver_controlled),
                         "ante_up": ante_up,
                     }
                 )
@@ -448,6 +458,7 @@ def _collect_search_games(
                         v_b = np.array([x["v"] for x in tr], dtype=np.float32)
                         kl_b = np.array([x["kl"] for x in tr], dtype=np.float32)
                         ov_b = np.array([x["ov"] for x in tr], dtype=bool)
+                        am_b = np.array([x["actor_mask"] for x in tr], dtype=bool)
                         prio = replay.compute_priorities(q_b, v_b, kl_b + 0.25 * np.abs(z_win_arr - v_b), ov_b)
 
                         steps_added += replay.add_batch(
@@ -466,6 +477,7 @@ def _collect_search_games(
                             v_prior=v_b,
                             overrode=ov_b,
                             priorities=prio,
+                            actor_mask=am_b,
                         )
 
                     trajs[s].clear()
@@ -572,6 +584,10 @@ def _interleaved_ppo_tune(
         critic_type=cfg.critic_type,
         aux_heads=cfg.aux_heads,
         aux_coef=cfg.aux_coef,
+        combat_solver=bool(cfg.combat_solver or cfg.full_combat),
+        full_combat=bool(cfg.full_combat),
+        dynamic_combat_weights=bool(cfg.dynamic_combat_weights),
+        v_mc_blend=float(cfg.v_mc_blend),
         anchor_kl_coef=cfg.ppo_anchor_kl,
         anchor_kl_end=cfg.ppo_anchor_kl,
         anchor_kl_anneal_updates=0,
@@ -612,6 +628,19 @@ def _interleaved_ppo_tune(
         emphasize_hard_decks=ppo_cfg.emphasize_hard_decks,
         start_frac=0.0,
     )
+    from .combat_weights import CombatWeightsEstimator
+
+    ppo_w_est = (
+        CombatWeightsEstimator(
+            net.model,
+            device,
+            ppo_cfg.num_envs,
+            critic_is_pwin=True,
+            amp=bool(cfg.bf16 and device.type == "cuda"),
+        )
+        if (ppo_cfg.combat_solver and ppo_cfg.dynamic_combat_weights)
+        else None
+    )
     collector = RolloutCollector(
         env,
         net,
@@ -620,6 +649,10 @@ def _interleaved_ppo_tune(
         amp=bool(cfg.bf16 and device.type == "cuda"),
         seed=ppo_cfg.seed,
         log_dir=metrics_dir,
+        combat_solver=ppo_cfg.combat_solver,
+        full_combat=ppo_cfg.full_combat,
+        combat_weights_estimator=ppo_w_est,
+        mask_solver_actor=True,
     )
 
     last_m: dict[str, float] = {}
@@ -773,6 +806,9 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             seed=cfg.eval_seed,
             amp=amp,
             reorder_mask=cfg.reorder_mask,
+            combat_solver=bool(cfg.combat_solver or cfg.full_combat),
+            full_combat=bool(cfg.full_combat),
+            combat_weights=bool(cfg.dynamic_combat_weights),
             include_sampled=False,
         )
         best_eval_win = float(ev0["greedy_win"])
@@ -835,6 +871,9 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 critic_is_pwin=critic_is_pwin,
                 lp_prior_mix=cfg.lp_prior_mix,
                 q_span_floor=cfg.q_span_floor,
+                combat_solver=bool(cfg.combat_solver or cfg.full_combat),
+                full_combat=bool(cfg.full_combat),
+                combat_weights=bool(cfg.dynamic_combat_weights),
                 seed=cfg.seed + cycle * 1_000_000,
             )
             try:
@@ -935,6 +974,9 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 seed=cfg.eval_seed,
                 amp=amp,
                 reorder_mask=cfg.reorder_mask,
+                combat_solver=bool(cfg.combat_solver or cfg.full_combat),
+                full_combat=bool(cfg.full_combat),
+                combat_weights=bool(cfg.dynamic_combat_weights),
                 include_sampled=False,
             )
             eval_s += time.perf_counter() - t_ev0
@@ -997,6 +1039,9 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                     seed=cfg.eval_seed,
                     amp=amp,
                     reorder_mask=cfg.reorder_mask,
+                    combat_solver=bool(cfg.combat_solver or cfg.full_combat),
+                    full_combat=bool(cfg.full_combat),
+                    combat_weights=bool(cfg.dynamic_combat_weights),
                     include_sampled=False,
                 )
                 eval_s += time.perf_counter() - t_ev1
@@ -1107,6 +1152,10 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
 
     p.add_argument("--no-search-rounds", action="store_true")
     p.add_argument("--no-search-shops", action="store_true")
+    p.add_argument("--combat-solver", action="store_true", help="Enable Phase E1.5/E2 Rust combat solver inside self-play, PPO, and eval.")
+    p.add_argument("--full-combat", action="store_true", help="Enable full Regime A+B Rust combat oracle (skips round Gumbel search & masks actor distill).")
+    p.add_argument("--dynamic-combat-weights", action="store_true", help="Feed batched GPU critic finite-difference CombatEconWeights into Rust solver.")
+    p.add_argument("--v-mc-blend", type=float, default=0.0, help="Direct MC target blend for interleaved PPO critic.")
     p.add_argument("--shop-beam", action="store_true", help="Use Stage D selective depth 2-3 intra-shop beam search.")
     p.add_argument("--shop-beam-width", type=int, default=dflt.shop_beam_width)
     p.add_argument("--shop-beam-depth", type=int, default=dflt.shop_beam_depth)
@@ -1168,6 +1217,10 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         env_threads=ns.env_threads,
         search_rounds=not ns.no_search_rounds,
         search_shops=not ns.no_search_shops,
+        combat_solver=bool(ns.combat_solver or ns.full_combat),
+        full_combat=bool(ns.full_combat),
+        dynamic_combat_weights=bool(ns.dynamic_combat_weights),
+        v_mc_blend=float(ns.v_mc_blend),
         shop_beam=ns.shop_beam,
         shop_beam_width=ns.shop_beam_width,
         shop_beam_depth=ns.shop_beam_depth,

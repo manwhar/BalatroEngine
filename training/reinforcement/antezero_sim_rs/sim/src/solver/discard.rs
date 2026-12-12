@@ -21,8 +21,8 @@ use super::fast_score::ScoreEnv;
 use super::play::{PlayCand, apply_play_order_in_scratch};
 
 const MAX_DISCARD_STAGE1: usize = 384;
-const TOP_DISCARD_FINALISTS: usize = 12;
-const DISCARD_CRN_SAMPLES: usize = 8;
+const TOP_DISCARD_FINALISTS: usize = 16;
+const DISCARD_CRN_SAMPLES: usize = 24;
 
 /// Evaluated discard candidate in `State::SelectingHand`.
 #[derive(Clone, Debug)]
@@ -88,8 +88,8 @@ fn discard_card_opportunity_cost(
 fn eval_discard_side_effects(
 	g: &Game, senv: &ScoreEnv, mask: CardMask, nh: usize, hide_face_down: bool, w: &CombatEconWeights,
 	has_mail: bool, has_burnt: bool, has_trading: bool, has_yorick: bool, has_castle: bool,
-	has_hit_road: bool, has_green: bool, has_ramen: bool, has_faceless: bool, has_baron: bool,
-	has_stm: bool, has_mime: bool, copier_mult: f64,
+	has_hit_road: bool, has_green: bool, has_ramen: bool, has_banner: bool, has_delayed_grat: bool,
+	has_faceless: bool, has_baron: bool, has_stm: bool, has_mime: bool, copier_mult: f64,
 ) -> (f64, f64, f64, bool) {
 	let n_disc = mask.len();
 	let mut econ_dollars = 0.0f64;
@@ -107,6 +107,11 @@ fn eval_discard_side_effects(
 		let c = &g.areas.hand.cards[idx];
 		disc_cards.push(c);
 		let hidden = hide_face_down && c.core.face_down;
+		if hidden {
+			// Discarding a face-down card (The Fish/Mark/House/Wheel) reveals fresh face-up information cleanly.
+			scale_ticks += 0.25;
+			any_special = true;
+		}
 		if !hidden && !c.core.debuff {
 			if c.seal == Some(Seal::Purple) && senv.cons_room {
 				purples += 1.0;
@@ -173,6 +178,12 @@ fn eval_discard_side_effects(
 	}
 	if has_ramen {
 		scale_ticks -= 0.15 * num::float(n_disc);
+	}
+	if has_banner {
+		scale_ticks -= 0.85 * copier_mult;
+	}
+	if has_delayed_grat && g.round.discards_used <= 0.5 {
+		econ_dollars -= 2.0 * g.round.discards_left.max(0.0);
 	}
 
 	// Cap purples by free consumable space.
@@ -366,37 +377,47 @@ fn best_play_in_drawn_hand(
 	let mut best_min = 0.0f64;
 	let psychic = g.blind.active(BlindKind::Psychic);
 
-	// Rank cards by suit & rank to examine top 1-of-kind..5-card flushes/straights/sets fast.
-	let total_masks = 1usize << n;
-	let step = if n <= 8 { 1 } else { 2 };
+	// Exhaustively inspect all 1..=5 card subsets via lowest-set-bit skip (handles up to 10-card Painted hands cleanly).
 	let mut played = Vec::with_capacity(5);
 	let mut held = Vec::with_capacity(n);
-
-	for mask_bits in (1usize..total_masks).step_by(step) {
+	let all = (1u32 << n) - 1;
+	let mut mask_bits: u32 = 1;
+	loop {
 		let cnt = mask_bits.count_ones() as usize;
-		if cnt == 0 || cnt > 5 || (psychic && cnt < 5) {
-			continue;
-		}
-		played.clear();
-		held.clear();
-		for (i, &c) in hand_cards.iter().enumerate().take(n) {
-			if ((mask_bits >> i) & 1) != 0 {
-				played.push(c);
-			} else {
-				held.push(c);
+		if cnt > 5 {
+			match mask_bits.checked_add(mask_bits & mask_bits.wrapping_neg()) {
+				Some(next) if next <= all => {
+					mask_bits = next;
+					continue;
+				}
+				_ => break,
 			}
 		}
-		let fe = senv.eval_in_game(g, &played, &held, hide_face_down);
-		if fe.debuffed_hand {
-			continue;
+		if !(psychic && cnt < 5) {
+			played.clear();
+			held.clear();
+			for (i, &c) in hand_cards.iter().enumerate().take(n) {
+				if ((mask_bits >> i) & 1) != 0 {
+					played.push(c);
+				} else {
+					held.push(c);
+				}
+			}
+			let fe = senv.eval_in_game(g, &played, &held, hide_face_down);
+			if !fe.debuffed_hand {
+				if fe.min_score >= need && need > 0.0 {
+					return (fe.expected_score.max(best_exp), fe.min_score);
+				}
+				if fe.expected_score > best_exp {
+					best_exp = fe.expected_score;
+					best_min = best_min.max(fe.min_score);
+				}
+			}
 		}
-		if fe.min_score >= need && need > 0.0 {
-			return (fe.expected_score.max(best_exp), fe.min_score);
+		if mask_bits == all {
+			break;
 		}
-		if fe.expected_score > best_exp {
-			best_exp = fe.expected_score;
-			best_min = best_min.max(fe.min_score);
-		}
+		mask_bits += 1;
 	}
 	(best_exp, best_min)
 }
@@ -427,6 +448,8 @@ pub fn find_safe_farm_discard_when_lethal(
 	let has_hit_road = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::HitTheRoad));
 	let has_green = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::GreenJoker));
 	let has_ramen = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::Ramen));
+	let has_banner = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::Banner));
+	let has_delayed_grat = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::DelayedGrat));
 	let has_faceless = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::Faceless));
 	let has_baron = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::Baron));
 	let has_stm = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::ShootTheMoon));
@@ -483,6 +506,8 @@ pub fn find_safe_farm_discard_when_lethal(
 			has_hit_road,
 			has_green,
 			has_ramen,
+			has_banner,
+			has_delayed_grat,
 			has_faceless,
 			has_baron,
 			has_stm,
@@ -594,6 +619,8 @@ pub fn evaluate_best_discard(
 	let has_hit_road = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::HitTheRoad));
 	let has_green = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::GreenJoker));
 	let has_ramen = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::Ramen));
+	let has_banner = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::Banner));
+	let has_delayed_grat = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::DelayedGrat));
 	let has_faceless = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::Faceless));
 	let has_baron = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::Baron));
 	let has_stm = !senv.has_hidden_joker && g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::ShootTheMoon));
@@ -606,13 +633,14 @@ pub fn evaluate_best_discard(
 		.count();
 	let copier_mult = 1.0 + num::float(n_copiers);
 
-	let typical_scores = estimate_typical_ht_scores(g, senv, kd, nh, hide_face_down);
+	let mut senv_after = senv.clone();
+	senv_after.discards_left = (g.round.discards_left - 1.0).max(0.0);
+	let typical_scores = estimate_typical_ht_scores(g, &senv_after, kd, nh, hide_face_down);
 
 	struct Stage1 {
 		mask: CardMask,
 		draw_n: usize,
 		p_analytic_1hand: f64,
-		p_analytic_pace: f64,
 		econ_gain: f64,
 		scale_gain: f64,
 		lost_cost: f64,
@@ -622,6 +650,12 @@ pub fn evaluate_best_discard(
 	let mut legal = Vec::new();
 	g.legal_actions(&mut legal);
 	let psychic = g.blind.active(BlindKind::Psychic);
+	let mut hand_rank_cnt = [0usize; 16];
+	for c in g.areas.hand.cards.iter().take(nh) {
+		if !(hide_face_down && c.core.face_down) && !c.core.debuff && !c.is_stone() {
+			hand_rank_cnt[usize::from(c.rank.id()).min(15)] += 1;
+		}
+	}
 	let mut kept_refs: Vec<&PlayingCard> = Vec::with_capacity(nh);
 	let mut stage1 = Vec::new();
 
@@ -638,7 +672,7 @@ pub fn evaluate_best_discard(
 		if g.areas.deck.is_empty() && psychic && nh - dm.len() < 5 {
 			continue;
 		}
-		let (econ_gain, scale_gain, lost_cost, any_special) = eval_discard_side_effects(
+		let (econ_gain, scale_gain, mut lost_cost, any_special) = eval_discard_side_effects(
 			g,
 			senv,
 			dm,
@@ -653,6 +687,8 @@ pub fn evaluate_best_discard(
 			has_hit_road,
 			has_green,
 			has_ramen,
+			has_banner,
+			has_delayed_grat,
 			has_faceless,
 			has_baron,
 			has_stm,
@@ -663,9 +699,32 @@ pub fn evaluate_best_discard(
 			continue;
 		}
 		kept_refs.clear();
+		let mut disc_rank_cnt = [0usize; 16];
+		let mut kept_suit_cnt = [0usize; 4];
 		for (idx, c) in g.areas.hand.cards.iter().enumerate().take(nh) {
-			if !dm.contains(idx) && !(hide_face_down && c.core.face_down) {
+			let visible = !(hide_face_down && c.core.face_down);
+			if dm.contains(idx) {
+				if visible && !c.core.debuff && !c.is_stone() {
+					disc_rank_cnt[usize::from(c.rank.id()).min(15)] += 1;
+				}
+			} else if visible {
 				kept_refs.push(c);
+				if !c.core.debuff {
+					for (si, s) in Suit::ALL.into_iter().enumerate() {
+						if c.is_suit(s, SuitTest::Flush, senv.has_smeared) {
+							kept_suit_cnt[si] += 1;
+						}
+					}
+				}
+			}
+		}
+		// Avoid splitting a made Pair/3oaK in half unless holding 4-to-a-Flush cleanly.
+		if !kept_suit_cnt.iter().any(|&cnt| cnt >= 4) {
+			let split_pen = (w.w_scale_tick * 2.5).max(0.020 * w.v0_clear);
+			for r in 0..16 {
+				if hand_rank_cnt[r] >= 2 && disc_rank_cnt[r] > 0 && disc_rank_cnt[r] < hand_rank_cnt[r] {
+					lost_cost += split_pen * num::float(disc_rank_cnt[r]);
+				}
 			}
 		}
 		let draw_n = KnownDeck::next_draw_count(g, nh, dm.len(), true);
@@ -677,8 +736,8 @@ pub fn evaluate_best_discard(
 			senv.has_smeared,
 		);
 
-		let mut p_clear_miss = 1.0f64;
-		let mut p_pace_miss = 1.0f64;
+		let mut p_analytic_1hand = 0.0f64;
+		let mut p_analytic_pace = 0.0f64;
 		let mut max_weighted_out = 0.0f64;
 		for (hti, &p) in probs.iter().enumerate() {
 			let sc = typical_scores[hti];
@@ -686,21 +745,20 @@ pub fn evaluate_best_discard(
 				continue;
 			}
 			if sc >= need {
-				p_clear_miss *= 1.0 - p;
+				p_analytic_1hand = p_analytic_1hand.max(p);
 			}
 			if sc >= per_hand_pace {
-				p_pace_miss *= 1.0 - p;
+				p_analytic_pace = p_analytic_pace.max(p);
 			}
 			max_weighted_out = max_weighted_out.max(p * (sc / need).clamp(0.0, 1.5));
 		}
-		let p_analytic_1hand = (1.0 - p_clear_miss).clamp(0.0, 1.0);
-		let p_analytic_pace = (1.0 - p_pace_miss).clamp(0.0, 1.0);
+		p_analytic_1hand = p_analytic_1hand.clamp(0.0, 1.0);
+		p_analytic_pace = p_analytic_pace.clamp(0.0, 1.0);
 		let s1 = p_analytic_1hand * 3.0 + p_analytic_pace * 1.5 + max_weighted_out + (econ_gain + scale_gain - lost_cost) * 4.0;
 		stage1.push(Stage1 {
 			mask: dm,
 			draw_n,
 			p_analytic_1hand,
-			p_analytic_pace,
 			econ_gain,
 			scale_gain,
 			lost_cost,
@@ -716,23 +774,56 @@ pub fn evaluate_best_discard(
 	}
 	stage1.sort_by(|a, b| b.stage1_score.total_cmp(&a.stage1_score));
 
-	// Select diverse finalists: top overall + 1-card (Trading/Serpent) + max econ/scale.
+	// Select diverse finalists: top overall + 1-card + deep >=4-card + top 1-hand out + max econ/scale.
 	let mut finalists: Vec<usize> = Vec::with_capacity(TOP_DISCARD_FINALISTS);
 	for i in 0..stage1.len() {
 		if finalists.len() < 8 {
 			finalists.push(i);
 		}
 	}
-	if let Some(i1) = stage1.iter().position(|s| s.mask.len() == 1 && !finalists.contains(&0)) {
-		if finalists.len() < TOP_DISCARD_FINALISTS && !finalists.contains(&i1) {
-			finalists.push(i1);
-		}
+	if !finalists.iter().any(|&fi| stage1[fi].mask.len() == 1)
+		&& let Some(i1) = stage1.iter().position(|s| s.mask.len() == 1)
+		&& finalists.len() < TOP_DISCARD_FINALISTS
+	{
+		finalists.push(i1);
+	}
+	if !finalists.iter().any(|&fi| stage1[fi].mask.len() >= 4)
+		&& let Some(id) = stage1.iter().position(|s| s.mask.len() >= 4)
+		&& finalists.len() < TOP_DISCARD_FINALISTS
+	{
+		finalists.push(id);
+	}
+	if let Some((ip, _)) = stage1
+		.iter()
+		.enumerate()
+		.max_by(|a, b| a.1.p_analytic_1hand.total_cmp(&b.1.p_analytic_1hand))
+		&& stage1[ip].p_analytic_1hand > 0.0
+		&& !finalists.contains(&ip)
+		&& finalists.len() < TOP_DISCARD_FINALISTS
+	{
+		finalists.push(ip);
 	}
 	let mut by_econ: Vec<usize> = (0..stage1.len()).collect();
 	by_econ.sort_by(|&a, &b| {
 		(stage1[b].econ_gain + stage1[b].scale_gain - stage1[b].lost_cost)
 			.total_cmp(&(stage1[a].econ_gain + stage1[a].scale_gain - stage1[a].lost_cost))
 	});
+	// Also force-include an all-black-kept discard candidate when Blackboard is active.
+	let has_blackboard = !senv.has_hidden_joker
+		&& g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::Blackboard));
+	if has_blackboard && finalists.len() < TOP_DISCARD_FINALISTS {
+		let mut red_bits = 0u32;
+		for (hi, c) in g.areas.hand.cards.iter().enumerate().take(nh) {
+			if !(hide_face_down && c.core.face_down) && !c.is_black(senv.has_smeared) {
+				red_bits |= 1u32 << hi;
+			}
+		}
+		if red_bits != 0 && let Some(ib) = stage1.iter().position(|s| s.mask.bits() == red_bits) {
+			if !finalists.contains(&ib) {
+				finalists.push(ib);
+			}
+		}
+	}
 	for idx in by_econ {
 		if finalists.len() >= TOP_DISCARD_FINALISTS {
 			break;
@@ -779,7 +870,7 @@ pub fn evaluate_best_discard(
 			for &di in draw_idxs {
 				drawn_hand.push(&kd.cards[di]);
 			}
-			let (exp_sc, min_sc) = best_play_in_drawn_hand(g, senv, &drawn_hand, false, need);
+			let (exp_sc, min_sc) = best_play_in_drawn_hand(g, &senv_after, &drawn_hand, false, need);
 			sum_best += exp_sc;
 			if min_sc >= need {
 				clears += 1;
@@ -791,13 +882,17 @@ pub fn evaluate_best_discard(
 		let mean_best = sum_best / num::float(n_samp);
 		let mean_pace = sum_pace / num::float(n_samp);
 
-	let p_1hand = if mc_clear <= 0.0 {
-			(0.20 * s1.p_analytic_1hand).clamp(0.0, 0.20)
+		let p_1hand = if mc_clear <= 0.0 {
+			(0.15 * s1.p_analytic_1hand).clamp(0.0, 0.12)
 		} else {
-			(0.75 * mc_clear + 0.25 * s1.p_analytic_1hand).clamp(0.0, 1.0)
+			mc_clear.clamp(0.0, 1.0)
 		};
 		let rem_disc = (discards_left - 1.0).max(0.0);
-		let eff_mean = (0.70 * mean_best + 0.30 * need * s1.p_analytic_pace).max(mean_best);
+		let eff_mean = if hands_left > 1.0 && discards_left >= 1.0 {
+			mean_best * 0.85
+		} else {
+			mean_best
+		};
 		let p_multi = super::multi_hand_survival(p_1hand, eff_mean, need, hands_left, rem_disc);
 
 		// Match exact post-clear hand count to Play evaluations, plus discard flexibility/Green Deck cost.

@@ -30,6 +30,7 @@ class Batch(NamedTuple):
     ret_surv: torch.Tensor | None = None
     group_id: torch.Tensor | None = None
     ep_len: torch.Tensor | None = None
+    actor_mask: torch.Tensor | None = None
 
 
 def explained_variance(y_pred: torch.Tensor, y_true: torch.Tensor) -> float:
@@ -78,6 +79,7 @@ class RolloutBuffer:
         self.pm = torch.zeros((self.T, self.E, 5), dtype=torch.int32, device=dev)
         self.is_pool = torch.zeros((self.T, self.E), dtype=torch.bool, device=dev)
         self.ante = torch.zeros((self.T, self.E), dtype=torch.int32, device=dev)
+        self.actor_mask = torch.ones((self.T, self.E), dtype=torch.bool, device=dev)
 
         if self.track_aux:
             self.r_win = torch.zeros((self.T, self.E), dtype=torch.float32, device=dev)
@@ -100,6 +102,7 @@ class RolloutBuffer:
         is_pool,
         ante,
         behav_lp: torch.Tensor | None = None,
+        actor_mask: torch.Tensor | None = None,
     ) -> None:
         self.x[t].copy_(x if self.buf_dev == x.device else x.to(self.buf_dev, non_blocking=True))
         self.m[t] = mask
@@ -112,6 +115,10 @@ class RolloutBuffer:
         self.pm[t] = pm
         self.is_pool[t] = is_pool
         self.ante[t] = ante
+        if actor_mask is None:
+            self.actor_mask[t].fill_(True)
+        else:
+            self.actor_mask[t] = actor_mask.bool()
 
     def store_outcome(self, t: int, r, done) -> None:
         self.r[t] = torch.from_numpy(r).to(self.dev, non_blocking=True)
@@ -200,4 +207,5 @@ class RolloutBuffer:
             ret_dlr=ret_dlr,
             dlr_mask=dlr_mask,
             behav_logp=self.behav_lp.reshape(-1),
+            actor_mask=None if bool(self.actor_mask.all().item()) else self.actor_mask.reshape(-1),
         )

@@ -36,7 +36,9 @@ pub struct PlayCand {
 	pub min_score: f64,
 	pub p_clear: f64,
 	pub chance: bool,
+	pub score_chance: bool,
 	pub econ_delta: f64,
+	pub end_round_econ: f64,
 	pub held_value: f64,
 	pub scale_delta: f64,
 	pub glass_count: usize,
@@ -44,6 +46,61 @@ pub struct PlayCand {
 	pub resets_obelisk: bool,
 	pub jokers_order_picks: Option<[i32; MAX_PICKS]>,
 	pub is_special_hand1: bool,
+	/// Tie-break quality of kept non-played cards (high ranks, held pairs/flushes, cycle count).
+	pub held_keep: f64,
+}
+
+fn eval_held_keep(
+	g: &Game, senv: &ScoreEnv, held: &[&PlayingCard], n_played: usize, hide_face_down: bool,
+) -> f64 {
+	if g.round.hands_left < 1.5 {
+		return 0.0;
+	}
+	let is_tooth = senv.blind_kind == Some(BlindKind::Tooth) && !senv.blind_disabled;
+	let has_square = !senv.has_hidden_joker
+		&& g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::Square));
+	let mut suit_cnt = [0usize; 4];
+	let mut rank_cnt = [0u8; 15];
+	let mut rank_score = 0.0f64;
+	for &c in held {
+		if hide_face_down && c.core.face_down {
+			continue;
+		}
+		if !c.is_stone() {
+			rank_score += f64::from(c.rank.id()) * 0.0005;
+			let r = c.rank.id() as usize;
+			if r < rank_cnt.len() {
+				rank_cnt[r] = rank_cnt[r].saturating_add(1);
+			}
+			for (si, &st) in Suit::ALL.iter().enumerate() {
+				if c.is_suit(st, SuitTest::Flush, senv.has_smeared) {
+					suit_cnt[si] += 1;
+				}
+			}
+		}
+	}
+	let max_s = suit_cnt.into_iter().max().unwrap_or(0);
+	let flush_keep = if max_s >= 4 {
+		0.032
+	} else if max_s == 3 {
+		0.010
+	} else {
+		0.0
+	};
+	let mut pair_keep = 0.0f64;
+	for &cnt in &rank_cnt {
+		if cnt >= 3 {
+			pair_keep += 0.050;
+		} else if cnt == 2 {
+			pair_keep += 0.022;
+		}
+	}
+	let cycle_cnt = if !has_square && !is_tooth {
+		num::float(n_played) * 0.004
+	} else {
+		0.0
+	};
+	rank_score + flush_keep + pair_keep + cycle_cnt
 }
 
 impl PlayCand {
@@ -59,7 +116,8 @@ impl PlayCand {
 		} else {
 			0.0
 		};
-		let extras = self.econ_delta * w.w_dollar
+		let econ = self.econ_delta + if is_lethal { self.end_round_econ } else { 0.0 };
+		let extras = econ * w.w_dollar
 			+ self.held_value * w.w_blue_seal
 			+ self.scale_delta * w.w_scale_tick
 			- num::float(self.glass_count) * w.w_glass_break
@@ -79,7 +137,7 @@ impl PlayCand {
 			} else {
 				1.0
 			};
-			p_surv * (w.v0_clear + extras) + (1.0 - p_surv) * (0.15 * w.v0_clear * prog + 0.25 * extras)
+			p_surv * (w.v0_clear + extras) + (1.0 - p_surv) * (0.15 * w.v0_clear * prog + 0.15 * extras)
 		}
 	}
 }
@@ -762,8 +820,9 @@ pub fn evaluate_plays(
 		} else {
 			1.0
 		};
+		let ec = fe.econ_delta + if p_est >= 1.0 { fe.end_round_econ } else { 0.0 };
 		let bonus_u = fe.held_value * w.w_blue_seal
-			+ fe.econ_delta * w.w_dollar
+			+ ec * w.w_dollar
 			+ fe.scale_delta * w.w_scale_tick
 			- num::float(fe.glass_count) * w.w_glass_break
 			- if fe.resets_bus { w.w_scale_tick * 4.0 } else { 0.0 }
@@ -772,18 +831,8 @@ pub fn evaluate_plays(
 			} else {
 				0.0
 			};
-		let is_tooth = senv.blind_kind == Some(BlindKind::Tooth) && !senv.blind_disabled;
-		let cycle_bonus = if p_est < 1.0 && g.round.hands_left >= 2.0 && !has_square && !is_tooth {
-			let mut max_s = 0usize;
-			for st in [Suit::Spades, Suit::Hearts, Suit::Clubs, Suit::Diamonds] {
-				let cnt = held_buf
-					.iter()
-					.filter(|c| !(hide_face_down && c.core.face_down) && c.is_suit(st, SuitTest::Flush, senv.has_smeared))
-					.count();
-				max_s = max_s.max(cnt);
-			}
-			let flush_keep = if max_s >= 4 { 0.035 } else if max_s == 3 { 0.012 } else { 0.0 };
-			num::float(mask.len()) * 0.004 + flush_keep
+		let cycle_bonus = if p_est < 1.0 {
+			eval_held_keep(g, senv, &held_buf, mask.len(), hide_face_down)
 		} else {
 			0.0
 		};
@@ -1098,6 +1147,8 @@ fn eval_ordered_play_in_scenarios(
 
 	let mean_score = scores[..sampled].iter().sum::<f64>() / num::float(sampled);
 	let min_score = scores[..sampled].iter().copied().fold(f64::INFINITY, f64::min);
+	let max_score = scores[..sampled].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+	let score_chance = (max_score - min_score) > 1e-6;
 	let p_clear = if need > 0.0 {
 		num::float(scores[..sampled].iter().filter(|&&s| s >= need).count()) / num::float(sampled)
 	} else {
@@ -1118,6 +1169,12 @@ fn eval_ordered_play_in_scenarios(
 	}
 	let fe = senv.eval_in_game(orig_g, &played_refs, &held_refs, hide_face_down);
 
+	let held_keep = if p_clear < 1.0 {
+		eval_held_keep(orig_g, senv, &held_refs, ordered.len(), hide_face_down)
+	} else {
+		0.0
+	};
+
 	Some(PlayCand {
 		mask: orig_mask,
 		ordered: ordered.to_vec(),
@@ -1126,7 +1183,9 @@ fn eval_ordered_play_in_scenarios(
 		min_score,
 		p_clear,
 		chance,
+		score_chance,
 		econ_delta: fe.econ_delta,
+		end_round_econ: fe.end_round_econ,
 		held_value: fe.held_value,
 		scale_delta: fe.scale_delta,
 		glass_count: fe.glass_count,
@@ -1134,6 +1193,7 @@ fn eval_ordered_play_in_scenarios(
 		resets_obelisk: fe.resets_obelisk,
 		jokers_order_picks: None,
 		is_special_hand1,
+		held_keep,
 	})
 }
 
@@ -1151,6 +1211,7 @@ fn compare_play_cands(
 		})
 		.then_with(|| b.p_clear.total_cmp(&a.p_clear))
 		.then_with(|| b.mean_score.total_cmp(&a.mean_score))
+		.then_with(|| b.held_keep.total_cmp(&a.held_keep))
 }
 
 /// Searches safe joker reorderings (`ACT_REORDER_JOKERS` prefix) for `play` in

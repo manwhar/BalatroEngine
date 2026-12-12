@@ -1693,6 +1693,229 @@ def test_phase_e1_5_combat_solver() -> None:
     )
 
 
+def test_phase_e2_solver_cotraining_dynamic_weights_and_search() -> None:
+    """Verifies Phase E2 custom CombatEconWeights, GPU finite-diff estimator, CRN/PPO masking, Search & Eval."""
+    import json
+    import tempfile
+    from training.models.io import build_policy
+    from training.reinforcement.collector import RolloutCollector
+    from training.reinforcement.combat_weights import CombatWeightsEstimator, compute_combat_weights_batch
+    from training.reinforcement.config import RLConfig
+    from training.reinforcement.crn_collector import AsyncCRNCollector
+    from training.reinforcement.curriculum import TaskCurriculum
+    from training.reinforcement.eval import run_eval_episodes
+    from training.reinforcement.ex_it import distill_batch_loss
+    from training.reinforcement.ppo import PPOTrainer
+    from training.reinforcement.replay import SearchReplayDataset
+    from training.reinforcement.rollout import RolloutBuffer
+    from training.reinforcement.search import BatchedSearchEngine
+    from training.sim.env import ACTION_INDEX, ACTIONS, BalatroEnv, BalatroVecEnv, SEL_FEATURES, obs_layout
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, obs_size = obs_layout()
+    gmap = {n: (o, r, c) for n, o, r, c in groups}
+    net = build_policy(
+        groups, dev, d_model=128, layers=2, heads=4, critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, embed_from="", len_buckets=1
+    )
+    net.model.eval()
+
+    # 1. Single-env custom weights steer Purple Seal farm vs immediate lethal + invalid length check
+    env = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True)
+    try:
+        env.reset(seed="E2W1")
+        env.step((ACTION_INDEX["SELECT_BLIND"], []))
+        st = json.loads(env.state_json())
+        st["ante"] = 4
+        st["blind"]["chips"] = 150.0
+        st["chips"] = 0.0
+        st["hands_left"] = 3.0
+        st["discards_left"] = 2.0
+        st["jokers"] = [
+            {
+                "ability": {"chips": 0, "couponed": False, "eternal": False, "extra_value": 0, "hands_played_at_create": 0, "mult": 4, "queue_negative_removal": False, "rental": False, "set": "Joker", "x_mult": 1},
+                "added_to_deck": True, "base_cost": 2, "cost": 2, "debuff": False, "edition": None, "extra_cost": 0, "facing": "front", "key": "j_joker", "sell_cost": 1, "sort_id": 9901,
+            }
+        ]
+        # Build 6 Spades + 1 Purple Seal Club in hand
+        spades_ranks = [14, 13, 12, 9, 4, 7]
+        hand_cards = []
+        for idx_c, rk in enumerate(spades_ranks):
+            c = dict(st["hand"][0])
+            c["rank"] = rk
+            c["suit"] = "Spades"
+            c["seal"] = None
+            c["center"] = "c_base"
+            c["sort_id"] = 9910 + idx_c
+            hand_cards.append(c)
+        c_purp = dict(st["hand"][0])
+        c_purp["rank"] = 3
+        c_purp["suit"] = "Clubs"
+        c_purp["seal"] = "Purple"
+        c_purp["center"] = "c_base"
+        c_purp["sort_id"] = 9920
+        hand_cards.append(c_purp)
+        st["hand"] = hand_cards
+        env.load_state_json(json.dumps(st), auto_advance=False)
+
+        dec_no_farm = env.solve_combat(
+            ACTION_INDEX["PLAY"], full_combat=True, weights=[0.7, 0.0, 0.0, 0.0, 0.0, 0.008]
+        )
+        assert dec_no_farm is not None and dec_no_farm[2] == 1  # Play lethal directly
+        dec_farm = env.solve_combat(
+            ACTION_INDEX["PLAY"], full_combat=True, weights=[0.7, 0.01, 0.02, 0.09, 0.01, 0.008]
+        )
+        assert dec_farm is not None and dec_farm[2] == 2  # Farm Purple Seal discard!
+        raised_bad_w = False
+        try:
+            env.solve_combat(ACTION_INDEX["PLAY"], full_combat=True, weights=[0.5, 0.01])
+        except ValueError:
+            raised_bad_w = True
+        assert raised_bad_w, "solve_combat must validate weights length"
+    finally:
+        env.close()
+
+    # 2. CombatWeightsEstimator + compute_combat_weights_batch caching & consumable-full rule
+    vec = BalatroVecEnv(4, stake=8, reorder_mask=True, obs_hide_face_down=True, threads=2)
+    try:
+        o, info = vec.reset()
+        a_np = np.full(4, ACTION_INDEX["SELECT_BLIND"], dtype=np.int32)
+        pk_np = np.full((4, 5), -1, dtype=np.int32)
+        o, _, _, _, info = vec.step(a_np, pk_np)
+        obs_t = torch.cat([torch.from_numpy(vec.obs_buffer).to(dev), torch.from_numpy(o["selection"]).to(dev)], dim=1)
+        w_batch = compute_combat_weights_batch(net.model, obs_t, gmap, critic_is_pwin=True, amp=False, obs_np=vec.obs_buffer)
+        assert w_batch.shape == (4, 6) and w_batch.dtype == np.float64 and np.isfinite(w_batch).all()
+        assert (w_batch[:, 0] >= 0.01).all() and (w_batch[:, 0] <= 0.999).all()
+
+        est = CombatWeightsEstimator(net.model, dev, 4, critic_is_pwin=True, amp=False)
+        w1 = est.get_weights(vec.obs_buffer, o["selection"], obs_t)
+        calls1 = est.recompute_calls
+        w2 = est.get_weights(vec.obs_buffer, o["selection"], obs_t)
+        assert est.recompute_calls == calls1, "Second call in same blind must hit blind cache!"
+        assert np.allclose(w1, w2)
+        est.invalidate(np.array([True, False, False, False]))
+        est.get_weights(vec.obs_buffer, o["selection"], obs_t)
+        assert est.recompute_calls == calls1 + 1 and est.states_computed == 5
+
+        # Vec apply_combat_solver with weights + full_combat
+        a_ply = np.full(4, ACTION_INDEX["PLAY"], dtype=np.int32)
+        pk_ply = np.full((4, 5), -1, dtype=np.int32)
+        sw, pl, di, re = vec.apply_combat_solver(a_ply, pk_ply, full_combat=True, weights=w1)
+        assert sw + pl + di + re >= 1
+    finally:
+        vec.close()
+
+    # 3. AsyncCRNCollector + PPOTrainer with full_combat + dynamic_combat_weights + v_mc_blend
+    vec_rl = BalatroVecEnv(4, stake=8, reward_blind=0.0, reward_win=1.0, reward_lose_partial=False, reward_win_log=False, endless_ante=8, reorder_mask=True, obs_hide_face_down=True, threads=2)
+    try:
+        cur = TaskCurriculum(vec_rl, seed=55, stake=8, stake_only=8, start_frac=0.0)
+        est_rl = CombatWeightsEstimator(net.model, dev, 4, critic_is_pwin=True, amp=False)
+        coll = AsyncCRNCollector(
+            vec_rl, net, dev, cur, amp=False, seed=55, crn_k=2, max_ep_steps=40,
+            combat_solver=True, full_combat=True, combat_weights_estimator=est_rl, mask_solver_actor=True,
+        )
+        coll.reset()
+        batch_crn, m_crn = coll.collect_batch(120, 1)
+        assert "solver_override_share" in m_crn and "actor_active_share" in m_crn
+        assert batch_crn.actor_mask is not None and bool((~batch_crn.actor_mask).any().item()), "Expected full_combat to mask combat steps"
+
+        ppo_cfg = RLConfig(
+            critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, pwin_mode=True,
+            crn_mode=True, combat_solver=True, full_combat=True, dynamic_combat_weights=True, v_mc_blend=0.35,
+            epochs=1, minibatch_size=128, microbatch_size=64, share_ctl=False, kl_start=100, bf16=False,
+        )
+        trainer = PPOTrainer(ppo_cfg, net, dev)
+        trainer.setup(obs_dim=obs_size + len(SEL_FEATURES), n_actions=len(ACTIONS), amp=False)
+        res_ppo = trainer.update_from_batch(batch_crn, 1)
+        assert np.isfinite(res_ppo["pg"]) and np.isfinite(res_ppo["vl"]) and np.isfinite(res_ppo["ent"])
+
+        # All-masked batch guard: when every actor_mask bit is False, pg & ent must be strictly 0 while vl trains!
+        all_false_batch = batch_crn._replace(actor_mask=torch.zeros_like(batch_crn.actor_mask, dtype=torch.bool))
+        res_critic_only_mask = trainer.update_from_batch(all_false_batch, 2)
+        assert abs(res_critic_only_mask["pg"]) < 1e-7 and abs(res_critic_only_mask["ent"]) < 1e-7
+        assert np.isfinite(res_critic_only_mask["vl"])
+
+        # Legacy RolloutCollector + RolloutBuffer compatibility with full_combat
+        r_coll = RolloutCollector(
+            vec_rl, net, dev, cur, amp=False, seed=99, combat_solver=True, full_combat=True,
+            combat_weights_estimator=est_rl, mask_solver_actor=True,
+        )
+        r_coll.reset()
+        rbuf = RolloutBuffer(8, 4, obs_size + len(SEL_FEATURES), len(ACTIONS), dev, dev, track_aux=True)
+        rm = r_coll.collect(rbuf, 8, 1)
+        assert "actor_active_share" in rm
+        b_roll = rbuf.gae(torch.zeros(4, device=dev), 1.0, 0.95)
+        assert b_roll.actor_mask is not None
+    finally:
+        vec_rl.close()
+
+    # 4. BatchedSearchEngine + Replay save/load + distill_batch_loss + eval end-to-end
+    env_s = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True)
+    eng = BatchedSearchEngine(
+        net, dev, max_workers=64, threads=2, amp=False, search_rounds=True, search_shops=False,
+        shop_beam=True, shop_beam_width=4, shop_beam_depth=2, shop_beam_worlds=2,
+        combat_solver=True, full_combat=True, combat_weights=True, critic_is_pwin=True, use_gumbel_noise=False, seed=11,
+    )
+    try:
+        _, inf0 = env_s.reset(seed=202)
+        res_bs = eng.search_batch([env_s], [inf0], [1], [1])[0]
+        env_s.step((res_bs.action, res_bs.picks))
+        # In SelectingHand, full_combat oracle handles combat cleanly with solver_controlled=True
+        if env_s.status()[0] == "SelectingHand":
+            res_cb = eng.search_batch([env_s], [{"action_mask": env_s.action_masks(), "sel_spec": env_s.sel_specs(), "hand_ctx": env_s.hand_ctx()}], [1], [2])[0]
+            assert res_cb.solver_controlled is True and res_cb.note == "combat_oracle"
+    finally:
+        eng.close()
+        env_s.close()
+
+    ds = SearchReplayDataset(capacity=8, obs_dim=obs_size + len(SEL_FEATURES), n_actions=len(ACTIONS))
+    env_r = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True)
+    _, inf_r = env_r.reset(seed=3)
+    try:
+        pi_u = inf_r["action_mask"].astype(np.float32)
+        pi_u /= max(1.0, float(pi_u.sum()))
+        obs_b = np.repeat(np.concatenate([env_r.obs_buffer, env_r._selbuf])[None, :], 4, axis=0).astype(np.float32)
+        ds.add_batch(
+            obs=obs_b,
+            mask=np.repeat(inf_r["action_mask"][None, :].astype(bool), 4, axis=0),
+            pi_search=np.repeat(pi_u[None, :], 4, axis=0),
+            action=np.full(4, ACTION_INDEX["SELECT_BLIND"], dtype=np.int32),
+            sel_spec=np.repeat(np.array([[-1, 0, -1, 0]], dtype=np.int32), 4, axis=0),
+            picks=np.full((4, 5), -1, dtype=np.int32),
+            pick_masks=np.zeros((4, 5), dtype=np.int32),
+            q_search=np.full(4, 0.6, dtype=np.float32),
+            v_prior=np.full(4, 0.5, dtype=np.float32),
+            z_win=np.ones(4, dtype=np.float32),
+            z_ante=np.ones(4, dtype=np.float32),
+            z_dlr=np.ones(4, dtype=np.float32),
+            dlr_mask=np.ones(4, dtype=np.float32),
+            overrode=np.zeros(4, dtype=bool),
+            actor_mask=np.array([True, False, True, False], dtype=bool),
+        )
+    finally:
+        env_r.close()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rp = Path(tmpdir) / "replay_e2.pt"
+        ds.save(rp)
+        ds2 = SearchReplayDataset(capacity=8, obs_dim=obs_size + len(SEL_FEATURES), n_actions=len(ACTIONS))
+        assert ds2.load(rp) == 4
+        mb = ds2.sample(4, np.random.default_rng(0), dev)
+        assert "actor_mask" in mb
+        net.model.train()
+        loss_d, _ = distill_batch_loss(net.model, mb, amp=False)
+        assert torch.isfinite(loss_d)
+
+    er_e2 = run_eval_episodes(
+        net, dev, episodes=15, stake=8, num_envs=15, threads=4, seed=4242, amp=False,
+        reorder_mask=True, combat_solver=True, full_combat=True, combat_weights=True, progress=False,
+    )
+    assert er_e2.episodes == 15 and er_e2.solver_stats.get("plays", 0) > 0
+    print(
+        f"PASS: test_phase_e2_solver_cotraining_dynamic_weights_and_search "
+        f"(eval_plays={er_e2.solver_stats['plays']}, w0_mean={float(w_batch[:, 0].mean()):.3f}, "
+        f"ppo_vl={res_ppo['vl']:.3f})"
+    )
+
+
 if __name__ == "__main__":
     test_gumbel_mcts_operators()
     test_symbolic_macro_candidates_and_utility_reorders()
@@ -1706,6 +1929,7 @@ if __name__ == "__main__":
     test_phase_e0b_split_clip_behav_logp_and_critic_warmup_freeze()
     test_phase_e1_utility_swap_fix_9343_migration_and_crn_collector()
     test_phase_e1_5_combat_solver()
+    test_phase_e2_solver_cotraining_dynamic_weights_and_search()
     test_load_slots_and_determinization_hygiene()
     test_batched_search_engine_round_and_shop()
     test_replay_dataset_and_bf16_safety()

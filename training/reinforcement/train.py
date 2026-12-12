@@ -25,11 +25,13 @@ from ..sim.env import ACTIONS, BalatroVecEnv, SEL_FEATURES, obs_layout
 from ..sim.pool_builder import DEFAULT_POOL_CACHE_DIR
 from .anchor import AnchorPolicy
 from .collector import RolloutCollector
+from .combat_weights import CombatWeightsEstimator
 from .config import RLConfig, STAKE_NAMES, TRAINING_DIR, parse_stake_weights
 from .crn_collector import AsyncCRNCollector, build_rare_synergy_pool
 from .curriculum import TaskCurriculum
 from .eval import evaluate_policy
 from .ppo import PPOTrainer
+from .search import detect_critic_is_pwin
 
 
 def train_rl(cfg: RLConfig) -> dict[str, Any]:
@@ -154,6 +156,17 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         max_points_per_run=cfg.max_points_per_run,
         max_pool_runs=cfg.max_pool_runs,
     )
+    w_est = (
+        CombatWeightsEstimator(
+            net.model,
+            device,
+            cfg.num_envs,
+            critic_is_pwin=bool(cfg.pwin_mode or cfg.critic_type == "hl_gauss_pwin" or detect_critic_is_pwin(init_weights)),
+            amp=amp,
+        )
+        if (cfg.combat_solver and cfg.dynamic_combat_weights)
+        else None
+    )
     crn_collector: AsyncCRNCollector | None = None
     collector: RolloutCollector | None = None
     if cfg.crn_mode:
@@ -177,6 +190,10 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             lethal_generic_play_penalty=cfg.lethal_generic_play_penalty,
             reward_win=cfg.reward_win,
             reward_lose=cfg.reward_lose,
+            combat_solver=cfg.combat_solver,
+            full_combat=cfg.full_combat,
+            combat_weights_estimator=w_est,
+            mask_solver_actor=cfg.mask_solver_actor,
         )
         crn_collector.reset()
         batch_steps = max(cfg.num_envs * cfg.num_steps, int(cfg.crn_batch_steps))
@@ -197,6 +214,10 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             unneeded_reorder_penalty=cfg.unneeded_reorder_penalty,
             lethal_generic_play_penalty=cfg.lethal_generic_play_penalty,
             skip_explore_prob=cfg.skip_explore_prob,
+            combat_solver=cfg.combat_solver,
+            full_combat=cfg.full_combat,
+            combat_weights_estimator=w_est,
+            mask_solver_actor=cfg.mask_solver_actor,
         )
         collector.reset()
         batch_steps = cfg.num_envs * cfg.num_steps
@@ -281,6 +302,8 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                 "crn_nonzero_std_frac": roll.get("crn_nonzero_std_frac", float("nan")),
                 "crn_rho_seed": roll.get("crn_rho_seed", float("nan")),
                 "pool_b_games": roll.get("pool_b_games", 0.0),
+                "solver_override_share": roll.get("solver_override_share", 0.0),
+                "actor_active_share": roll.get("actor_active_share", 1.0),
             }
 
             if cfg.eval_episodes > 0 and cfg.eval_every > 0 and (update % cfg.eval_every == 0 or update == max_updates):
@@ -293,6 +316,9 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                     seed=cfg.eval_seed,
                     amp=amp,
                     reorder_mask=cfg.reorder_mask,
+                    combat_solver=cfg.combat_solver,
+                    full_combat=cfg.full_combat,
+                    combat_weights=cfg.dynamic_combat_weights,
                     include_sampled=True,
                 )
                 row["eval_greedy_win"] = ev_res["greedy_win"]
@@ -507,6 +533,13 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--dr-grpo-adv-scale", type=float, default=0.35, help="Constant divisor for Dr. GRPO advantages.")
     p.add_argument("--pool-b-frac", type=float, default=0.15, help="Fraction of CRN groups drawn from Pool B rare-synergy starts.")
 
+    # Phase E2: Solver-Coupled Co-Training, Dynamic Critic Combat Weights & MC Critic Blend
+    p.add_argument("--combat-solver", action="store_true", help="Run zero-peeking Rust combat solver inside RL rollouts & eval.")
+    p.add_argument("--full-combat", action="store_true", help="Use full Regime A+B Rust combat oracle (masks solver-handled steps out of actor PG).")
+    p.add_argument("--dynamic-combat-weights", action="store_true", help="Feed batched GPU critic finite-difference CombatEconWeights into Rust solver.")
+    p.add_argument("--v-mc-blend", type=float, default=None, help="Direct MC outcome target blend weight for distributional/scalar value loss (0..1).")
+    p.add_argument("--no-mask-solver-actor", action="store_true", help="Do not mask actor PG/entropy on combat-solver-controlled steps.")
+
     # Phase 3: P(win) objective, reward annealing & anchor KL
     p.add_argument(
         "--pwin-mode",
@@ -626,6 +659,11 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         else (ns.max_grad_norm if ns.max_grad_norm is not None else base.adam_max_grad_norm)
     )
     uniform_clip = ns.max_grad_norm if ns.max_grad_norm is not None else base.max_grad_norm
+    v_mc_blend = (
+        float(ns.v_mc_blend)
+        if ns.v_mc_blend is not None
+        else (0.35 if (ns.combat_solver and ns.crn_mode) else base.v_mc_blend)
+    )
 
     return RLConfig(
         name=ns.name,
@@ -700,6 +738,11 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         dr_grpo=not ns.no_dr_grpo,
         dr_grpo_adv_scale=ns.dr_grpo_adv_scale,
         pool_b_frac=ns.pool_b_frac,
+        combat_solver=bool(ns.combat_solver or ns.full_combat),
+        full_combat=bool(ns.full_combat),
+        dynamic_combat_weights=bool(ns.dynamic_combat_weights),
+        v_mc_blend=v_mc_blend,
+        mask_solver_actor=not ns.no_mask_solver_actor,
         anchor_weights=ns.anchor_weights,
         anchor_kl_coef=anchor_kl_coef,
         anchor_kl_end=anchor_kl_end,
