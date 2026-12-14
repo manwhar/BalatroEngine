@@ -58,6 +58,8 @@ def model_config(
     critic_type: str = "scalar",
     aux_heads: bool = False,
     aux_version: int = 1,
+    critic_folds: int = 0,
+    multi_glob_tokens: bool = False,
 ) -> dict[str, Any]:
     """Returns canonical model config dict stored alongside checkpoints."""
     base = dict(PRESETS[preset])
@@ -71,6 +73,8 @@ def model_config(
         "critic_type": str(critic_type),
         "aux_heads": bool(aux_heads),
         "aux_version": int(aux_version),
+        "critic_folds": int(critic_folds) if int(critic_folds) >= 2 else 0,
+        "multi_glob_tokens": bool(multi_glob_tokens),
     }
 
 
@@ -85,6 +89,8 @@ def make_policy_from_config(mc: dict[str, Any], groups) -> Policy:
         critic_type=str(mc.get("critic_type", "scalar")),
         aux_heads=bool(mc.get("aux_heads", False)),
         aux_version=int(mc.get("aux_version", 1)),
+        critic_folds=int(mc.get("critic_folds", 0)),
+        multi_glob_tokens=bool(mc.get("multi_glob_tokens", False)),
     )
 
 
@@ -158,6 +164,7 @@ def load_checkpoint(
     critic_type: str | None = None,
     aux_heads: bool | None = None,
     aux_version: int | None = None,
+    critic_folds: int | None = None,
 ) -> tuple[Policy, dict[str, Any], dict[str, Any]]:
     """Loads `Policy`, model config, and raw checkpoint payload from a `.pt` file or run dir.
 
@@ -190,6 +197,11 @@ def load_checkpoint(
         mc["aux_version"] = int(aux_version)
     else:
         mc.setdefault("aux_version", src_aux_ver)
+    src_folds = int(mc.get("critic_folds", 0))
+    if critic_folds is not None:
+        mc["critic_folds"] = int(critic_folds) if int(critic_folds) >= 2 else 0
+    else:
+        mc.setdefault("critic_folds", src_folds)
 
     model = make_policy_from_config(mc, groups).to(dev)
     src_sd = ck["model"]
@@ -209,6 +221,17 @@ def load_checkpoint(
                 to_load[dk] = src_sd[sk]
                 transferred.append(f"{sk}->{dk}")
 
+    # Warm-initialize newly added cross-fitted fold heads from existing `v_dist` so step-0 calibration is preserved
+    n_folds_dst = int(mc.get("critic_folds", 0))
+    if n_folds_dst >= 2:
+        for e in range(n_folds_dst):
+            for suffix in ("net.0.weight", "net.0.bias", "net.2.weight", "net.2.bias"):
+                dk = f"critic_folds.folds.{e}.head.{suffix}"
+                sk = f"v_dist.{suffix}"
+                if dk not in to_load and dk in dst_sd and sk in src_sd and dst_sd[dk].shape == src_sd[sk].shape:
+                    to_load[dk] = src_sd[sk]
+                    transferred.append(f"{sk}->{dk}")
+
     missing, unexpected = model.load_state_dict(to_load, strict=False)
     # Fail loudly if any core trunk / embedding / action head weights failed to load
     allowed_missing_prefixes = (
@@ -219,6 +242,7 @@ def load_checkpoint(
         "rust_mask.",
         "shop_preview.",
         "shop_econ.",
+        "critic_folds.",
         "v_dist.",
         "aux.",
         "v.",
@@ -259,6 +283,7 @@ def build_policy(
     critic_type: str | None = None,
     aux_heads: bool | None = None,
     aux_version: int | None = None,
+    critic_folds: int | None = None,
     embed_from: str | Path | None = None,
     weights: str | Path | None = None,
     len_buckets: int = 4,
@@ -269,7 +294,13 @@ def build_policy(
     device = torch.device(dev)
     if weights is not None:
         model, mc, _ = load_checkpoint(
-            weights, groups, device, critic_type=critic_type, aux_heads=aux_heads, aux_version=aux_version
+            weights,
+            groups,
+            device,
+            critic_type=critic_type,
+            aux_heads=aux_heads,
+            aux_version=aux_version,
+            critic_folds=critic_folds,
         )
         emb: list[nn.Parameter] = [
             m.weight
@@ -286,6 +317,7 @@ def build_policy(
             critic_type=critic_type or "scalar",
             aux_heads=bool(aux_heads),
             aux_version=int(aux_version if aux_version is not None else 1),
+            critic_folds=int(critic_folds or 0),
         )
         model = make_policy_from_config(mc, groups).to(device)
         emb_path = embed_from if embed_from is not None else PRESETS[preset]["embed_from"]
@@ -316,7 +348,7 @@ def build_policy(
         }
         return Net(
             model=model,
-            pick_roll=SP.CompiledSite("pick_roll", model.pick_cards),
+            pick_roll=model.pick_cards,
             pick_train=SP.CompiledSite("pick_train", model.pick_cards),
             config=mc,
             emb_params=emb,

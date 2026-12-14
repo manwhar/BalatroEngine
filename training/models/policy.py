@@ -8,6 +8,7 @@ dynamic length packing, with added `act_greedy` and `bc_loss` helpers for Behavi
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -15,7 +16,7 @@ import torch.nn.functional as F
 from ..sim.env import ACTIONS, IDS, SEL_FEATURES, SEL_VERBS
 from . import hand_select as HS
 from . import speed as SP
-from .critic import AuxiliaryHeads, HLGaussValueHead
+from .critic import AuxiliaryHeads, CrossFittedCriticEnsemble, HLGaussValueHead, make_hl_gauss_head
 from .layers import FastEncoder, FastEncoderLayer, ZeroLinear, pad_inputs, symlog
 from .tactical import RustMaskGate, ShopEconEncoder, ShopPreviewEncoder, TacticalEncoder
 
@@ -135,12 +136,18 @@ class Policy(nn.Module):
         critic_type: str = "scalar",
         aux_heads: bool = False,
         aux_version: int = 1,
+        critic_folds: int = 0,
+        multi_glob_tokens: bool = False,
     ):
         super().__init__()
         self.d = d
+        self.n_heads = int(heads)
         self.critic_type = str(critic_type)
         self.has_aux_heads = bool(aux_heads)
         self.aux_version = int(aux_version)
+        self.n_critic_folds = int(critic_folds) if int(critic_folds) >= 2 else 0
+        self.multi_glob_tokens = bool(multi_glob_tokens)
+        self.prefix_tokens = 7 if self.multi_glob_tokens else 4
         self.actions, self.sel_verbs = ACTIONS, SEL_VERBS
         self.deck_emb = nn.Embedding(20, d) if deck_emb else None
         self.stake_emb = nn.Embedding(10, d) if deck_emb else None
@@ -168,6 +175,10 @@ class Policy(nn.Module):
             + self.n_sel
         )
         self.glob = nn.Sequential(nn.Linear(n_glob, 2 * d), nn.GELU(), nn.Linear(2 * d, d))
+        if self.multi_glob_tokens:
+            self.glob_split_heads = nn.ModuleList([nn.Sequential(nn.GELU(), nn.Linear(2 * d, d)) for _ in range(4)])
+        else:
+            self.glob_split_heads = None
         self.blind = nn.Embedding(N_BLIND + 1, d)
         self.boss = nn.Embedding(N_BLIND + 1, d)
         self.tag = nn.Embedding(N_TAG + 1, d)
@@ -183,23 +194,30 @@ class Policy(nn.Module):
         self.n_glob_act = len(glob)
         self.verb_head = nn.Linear(d, len(VERBS))
         self.glob_head = nn.Linear(d, self.n_glob_act)
-        if self.critic_type == "hl_gauss":
+        if self.critic_type in ("hl_gauss", "hl_gauss_pwin"):
             self.v = None
-            self.v_dist: HLGaussValueHead | None = HLGaussValueHead(d)
-        elif self.critic_type == "hl_gauss_pwin":
-            self.v = None
-            self.v_dist = HLGaussValueHead(d, n_bins=51, v_min=-0.06, v_max=1.06, sigma_ratio=0.75, use_symlog=False)
+            self.v_dist: HLGaussValueHead | None = make_hl_gauss_head(d, self.critic_type)
         elif self.critic_type == "scalar":
             self.v = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
             self.v_dist = None
         else:
             raise ValueError(f"Unknown critic_type: {self.critic_type!r} (expected 'scalar', 'hl_gauss', or 'hl_gauss_pwin')")
+        self.critic_folds: CrossFittedCriticEnsemble | None = (
+            CrossFittedCriticEnsemble(
+                d,
+                self.n_heads,
+                n_folds=self.n_critic_folds,
+                critic_type=("hl_gauss" if self.critic_type == "hl_gauss" else "hl_gauss_pwin"),
+            )
+            if self.n_critic_folds >= 2
+            else None
+        )
         self.aux: AuxiliaryHeads | None = (
             AuxiliaryHeads(d, n_ante_survival=(7 if self.aux_version >= 2 else 0)) if self.has_aux_heads else None
         )
 
         self.tok_off: dict[str, int] = {}
-        off = 4
+        off = self.prefix_tokens
         for name in CARD_GROUPS:
             self.tok_off[name] = off
             off += self.g[name][1]
@@ -341,27 +359,28 @@ class Policy(nn.Module):
         return n
 
     def n_slots(self) -> int:
-        return 4 + self.card_rows + self.g["tags"][1] + self.g["deck"][1]
+        return self.prefix_tokens + self.card_rows + self.g["tags"][1] + self.g["deck"][1]
 
-    def forward(self, x: torch.Tensor, extra: bool = False):
+    def forward(self, x: torch.Tensor, extra: bool = False, *, return_folds: bool = False):
+        use_folds = bool(return_folds and self.critic_folds is not None)
         if self.len_buckets <= 1 and self.len_round <= 1 and self.rows_fn is None:
-            return self._rows(x, extra)
-        rows = self._rows if self.rows_fn is None else self.rows_fn[self.training]
+            return self._rows(x, extra, return_folds=use_folds)
+        rows = self._rows if (self.rows_fn is None or use_folds) else self.rows_fn[self.training]
         slots_cap = self.n_slots()
         lens = self.row_lens(x)
         if self.len_buckets <= 1:
             ln = int(lens.max())
-            return rows(x, extra, min(slots_cap, -(-ln // self.len_round) * self.len_round))
+            return rows(x, extra, min(slots_cap, -(-ln // self.len_round) * self.len_round), return_folds=use_folds) if use_folds else rows(x, extra, min(slots_cap, -(-ln // self.len_round) * self.len_round))
         plan = SP.bucket_plan(torch.bincount(lens, minlength=slots_cap + 1).tolist(), self.len_buckets, self.len_round, slots_cap)
         if len(plan) == 1:
-            return rows(x, extra, plan[0][1])
+            return rows(x, extra, plan[0][1], return_folds=use_folds) if use_folds else rows(x, extra, plan[0][1])
         order = torch.argsort(lens, stable=True)
         inv = torch.empty_like(order)
         inv[order] = torch.arange(len(order), device=order.device)
         outs, s0 = [], 0
         for nb, max_len in plan:
             idx = order[s0 : s0 + nb]
-            outs.append(rows(x.index_select(0, idx), extra, max_len))
+            outs.append(rows(x.index_select(0, idx), extra, max_len, return_folds=use_folds) if use_folds else rows(x.index_select(0, idx), extra, max_len))
             s0 += nb
 
         def merge(parts):
@@ -373,24 +392,26 @@ class Policy(nn.Module):
 
         return merge(outs)
 
-    def _rows(self, x: torch.Tensor, extra: bool = False, L: int | None = None):
+    def _rows(self, x: torch.Tensor, extra: bool = False, L: int | None = None, *, return_folds: bool = False):
         bsz = x.shape[0]
         sc = self.part(x, "scalars")[:, 0]
         parts = [sc, self.part(x, "hand_levels").reshape(bsz, -1), self.part(x, "counts")[:, 0], x[:, -self.n_sel :]]
-        h0 = self.glob[0](symlog(torch.cat(parts, dim=1)))
-        h0 = h0 + self.glob_ctx(self.part(x, "round_ctx")[:, 0])
-        if self.glob_deck_stats is not None:
-            h0 = h0 + self.glob_deck_stats(symlog(self.part(x, "deck_stats").reshape(bsz, -1)))
-        if self.glob_macro is not None:
-            h0 = h0 + self.glob_macro(symlog(self.part(x, "macro_ctx")[:, 0]))
-        if self.glob_bosses_seen is not None:
-            h0 = h0 + self.glob_bosses_seen(self.part(x, "bosses_seen")[:, 0])
+        h_base = self.glob[0](symlog(torch.cat(parts, dim=1)))
+        h_ctx = self.glob_ctx(self.part(x, "round_ctx")[:, 0])
+        h_ds = (
+            self.glob_deck_stats(symlog(self.part(x, "deck_stats").reshape(bsz, -1)))
+            if self.glob_deck_stats is not None
+            else 0
+        )
+        h_mac = self.glob_macro(symlog(self.part(x, "macro_ctx")[:, 0])) if self.glob_macro is not None else 0
+        h_bs = self.glob_bosses_seen(self.part(x, "bosses_seen")[:, 0]) if self.glob_bosses_seen is not None else 0
         if self.tactical is not None:
             pp_tact = self.part(x, "play_preview")
             tc_tact = self.part(x, "tactical_ctx")[:, 0]
-            h0 = h0 + self.tactical.global_features(pp_tact, tc_tact)
+            h_tact = self.tactical.global_features(pp_tact, tc_tact)
         else:
             pp_tact = tc_tact = None
+            h_tact = 0
         if self.shop_preview is not None:
             sc_pv = self.part(x, "shop_cap_ctx")[:, 0]
             shop_pv = self.part(x, "shop_preview")
@@ -398,18 +419,32 @@ class Policy(nn.Module):
             pack_pv = self.part(x, "pack_preview")
             joker_pv = self.part(x, "joker_preview")
             cons_pv = self.part(x, "cons_preview")
-            h0 = h0 + self.shop_preview.global_features(sc_pv, shop_pv, vouch_pv, pack_pv, joker_pv, cons_pv)
+            h_spv = self.shop_preview.global_features(sc_pv, shop_pv, vouch_pv, pack_pv, joker_pv, cons_pv)
         else:
             sc_pv = shop_pv = vouch_pv = pack_pv = joker_pv = cons_pv = None
+            h_spv = 0
         if self.shop_econ is not None:
             ec_ctx = self.part(x, "shop_econ_ctx")[:, 0]
             ec_shop = self.part(x, "shop_econ_items")
             ec_boost = self.part(x, "booster_econ")
             ec_joker = self.part(x, "joker_econ")
-            h0 = h0 + self.shop_econ.global_features(ec_ctx, ec_shop, ec_boost, ec_joker)
+            h_sec = self.shop_econ.global_features(ec_ctx, ec_shop, ec_boost, ec_joker)
         else:
             ec_ctx = ec_shop = ec_boost = ec_joker = None
-        glob = self.glob[2](self.glob[1](h0))
+            h_sec = 0
+        if self.glob_split_heads is not None:
+            glob_toks = torch.stack(
+                [
+                    self.glob_split_heads[0](h_base + h_spv + h_sec),
+                    self.glob_split_heads[1](h_base + h_ds),
+                    self.glob_split_heads[2](h_ctx + h_mac + h_bs),
+                    self.glob_split_heads[3](h_base + h_tact),
+                ],
+                dim=1,
+            )
+        else:
+            h0 = h_base + h_ctx + h_ds + h_mac + h_bs + h_tact + h_spv + h_sec
+            glob_toks = self.glob[2](self.glob[1](h0))[:, None]
         bt = self.part(x, "blind_tags")[:, 0].long()
         blind = (
             self.blind(sc[:, 17].long().clamp(0, N_BLIND))
@@ -429,7 +464,7 @@ class Policy(nn.Module):
         cm = f_cards[..., 0] > 0
         tg = self.part(x, "tags")[..., 0].long()
         tm = tg > 0
-        keep = torch.cat([torch.ones(bsz, 4, dtype=torch.bool, device=x.device), cm, tm, special], dim=1)
+        keep = torch.cat([torch.ones(bsz, self.prefix_tokens, dtype=torch.bool, device=x.device), cm, tm, special], dim=1)
         all_cards = torch.cat([f_cards, fdeck], dim=1)
         total_slots = keep.shape[1]
         if L is None:
@@ -440,7 +475,7 @@ class Policy(nn.Module):
         inv.scatter_(1, order, torch.arange(L, device=x.device).expand(bsz, L))
         tok = inv[:, self.atok]
 
-        sub = order[:, 4:] - 4
+        sub = order[:, self.prefix_tokens :] - self.prefix_tokens
         is_tag = (sub >= self.card_rows) & (sub < self.card_rows + tg.shape[1])
         c_idx = torch.where(
             sub < self.card_rows,
@@ -479,8 +514,15 @@ class Policy(nn.Module):
         tt = self.tag(tg.gather(1, t_idx).clamp(0, N_TAG)) + self.group.weight[len(CARD_GROUPS) + 1]
         ct = torch.where(is_tag[..., None], tt, ct)
 
-        seq = torch.cat([self.readout.expand(bsz, -1)[:, None], glob[:, None], blind[:, None], deck[:, None], ct], dim=1)
-        h = self.norm(self.enc(seq, src_key_padding_mask=~keep))
+        seq = torch.cat([self.readout.expand(bsz, -1)[:, None], glob_toks, blind[:, None], deck[:, None], ct], dim=1)
+        pad = ~keep
+        use_folds = bool(return_folds and self.critic_folds is not None)
+        if use_folds:
+            h_raw, h_mid = self.enc(seq, src_key_padding_mask=pad, return_mid=True)
+            h = self.norm(h_raw)
+        else:
+            h_mid = None
+            h = self.norm(self.enc(seq, src_key_padding_mask=pad))
         ro = h[:, 0]
         verb_logits = self.verb_head(h)
         card = verb_logits[torch.arange(bsz, device=x.device)[:, None], tok, self.verb.clamp(min=0)]
@@ -496,7 +538,10 @@ class Policy(nn.Module):
             logits = self.shop_econ.apply_action_bias(
                 logits, ec_ctx, ec_shop, ec_boost, ec_joker
             )
+        fold_logits = self.critic_folds.forward_logits(h_mid, pad, ro) if use_folds else None
         if not extra:
+            if return_folds:
+                return logits, self._value_scalar(ro), fold_logits
             return logits, self._value_scalar(ro)
 
         off = self.tok_off["hand"]
@@ -509,7 +554,10 @@ class Policy(nn.Module):
         joker_h = h.gather(1, jpos[..., None].expand(-1, -1, h.shape[2]))
         jc = self.part(x, "jokers")[..., 1].long()
         mods = (jc[..., None] == self.mod_centers).any(1)
-        return logits, self._value_scalar(ro), hand_h, sel_h, (self.part(x, "hand")[..., 1:4].long(), mods), joker_h
+        out6 = (logits, self._value_scalar(ro), hand_h, sel_h, (self.part(x, "hand")[..., 1:4].long(), mods), joker_h)
+        if return_folds:
+            return (*out6, fold_logits)
+        return out6
 
     def action_dist(self, logits: torch.Tensor, ro: torch.Tensor, mask: torch.Tensor):
         if ro.dim() == 3:
@@ -818,33 +866,66 @@ class Policy(nn.Module):
         use_rust = mask_avail & want_rust
 
         need_ptr = (vi >= 0) & (hi_ >= 0) & ~use_rust
-        if bool(need_ptr.any().item()):
-            hi_ptr = torch.where(need_ptr, hi_, torch.full_like(hi_, -1))
-            tgt = torch.where(need_ptr, self.sel_ht[vi.clamp(min=0)], -1)
-            msk = HS.HandMasker(hctx_t, tgt, boss=True, ctx_host=hctx_np) if bool((tgt >= 0).any().item()) else None
-            with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
-                pk_out = pick_fn(
-                    hand_h.float(),
-                    glob_h.float(),
-                    vi,
-                    lo_,
-                    hi_ptr,
-                    el_,
-                    hand_info=hand_info,
-                    masker=msk,
-                    record=record,
-                    joker_h=joker_h.float(),
-                    greedy=greedy,
+        pk = torch.full((bsz, 5), -1, dtype=torch.long, device=dev)
+        lp_ptr = torch.zeros(bsz, dtype=torch.float32, device=dev)
+        pm_ = torch.full((bsz, 5), HS.STOP_BIT if record else 0, dtype=torch.int32, device=dev)
+        n_need = int(need_ptr.sum().item())
+        if n_need > 0:
+            if n_need < bsz:
+                ptr_idx = torch.nonzero(need_ptr, as_tuple=False).squeeze(1)
+                tgt_sub = self.sel_ht[vi.index_select(0, ptr_idx).clamp(min=0)]
+                hctx_sub_np = None if hctx_np is None else np.asarray(hctx_np)[ptr_idx.cpu().numpy()]
+                msk = (
+                    HS.HandMasker(hctx_t.index_select(0, ptr_idx), tgt_sub, boss=True, ctx_host=hctx_sub_np)
+                    if bool((tgt_sub >= 0).any().item())
+                    else None
                 )
-            if record:
-                pk, lp_ptr, _, pm_ = pk_out
+                hi_sub = (
+                    hand_info[0].index_select(0, ptr_idx),
+                    hand_info[1].index_select(0, ptr_idx),
+                )
+                with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+                    pk_out = pick_fn(
+                        hand_h.index_select(0, ptr_idx).float(),
+                        glob_h.index_select(0, ptr_idx).float(),
+                        vi.index_select(0, ptr_idx),
+                        lo_.index_select(0, ptr_idx),
+                        hi_.index_select(0, ptr_idx),
+                        el_.index_select(0, ptr_idx),
+                        hand_info=hi_sub,
+                        masker=msk,
+                        record=record,
+                        joker_h=joker_h.index_select(0, ptr_idx).float(),
+                        greedy=greedy,
+                    )
+                if record:
+                    pk_s, lp_s, _, pm_s = pk_out
+                    pm_.index_copy_(0, ptr_idx, pm_s)
+                else:
+                    pk_s, lp_s, _ = pk_out
+                pk.index_copy_(0, ptr_idx, pk_s)
+                lp_ptr.index_copy_(0, ptr_idx, lp_s.float())
             else:
-                pk, lp_ptr, _ = pk_out
-                pm_ = torch.zeros((bsz, 5), dtype=torch.int32, device=dev)
-        else:
-            pk = torch.full((bsz, 5), -1, dtype=torch.long, device=dev)
-            lp_ptr = torch.zeros(bsz, dtype=torch.float32, device=dev)
-            pm_ = torch.full((bsz, 5), HS.STOP_BIT if record else 0, dtype=torch.int32, device=dev)
+                tgt = self.sel_ht[vi.clamp(min=0)]
+                msk = HS.HandMasker(hctx_t, tgt, boss=True, ctx_host=hctx_np) if bool((tgt >= 0).any().item()) else None
+                with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+                    pk_out = pick_fn(
+                        hand_h.float(),
+                        glob_h.float(),
+                        vi,
+                        lo_,
+                        hi_,
+                        el_,
+                        hand_info=hand_info,
+                        masker=msk,
+                        record=record,
+                        joker_h=joker_h.float(),
+                        greedy=greedy,
+                    )
+                if record:
+                    pk, lp_ptr, _, pm_ = pk_out
+                else:
+                    pk, lp_ptr, _ = pk_out
 
         if bool(use_rust.any().item()):
             rust_pk = self._rmask_to_picks(rmask, hctx_t=hctx_t, x=x)
@@ -907,6 +988,20 @@ class Policy(nn.Module):
             lw, la, pd = self.aux(ro)
             return v, (torch.sigmoid(lw), torch.sigmoid(la), pd)
 
+    @torch.no_grad()
+    def predict_value_oof(
+        self, x: torch.Tensor, seed_folds: torch.Tensor | None = None, *, amp: bool = False
+    ) -> torch.Tensor:
+        """Evaluates scalar value cleanly, using out-of-fold cross-fitted heads when enabled."""
+        use_amp = bool(amp and x.device.type == "cuda")
+        with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+            if self.critic_folds is not None:
+                _, _, fold_logits = self(x, extra=False, return_folds=True)
+                v_folds = self.critic_folds.values_from_logits(fold_logits)
+                return self.critic_folds.aggregate_oof(v_folds, seed_folds)
+            _, val_t = self(x, extra=False)
+            return val_t.float()
+
     def evaluate_actions(
         self,
         xb,
@@ -919,12 +1014,15 @@ class Policy(nn.Module):
         pick_fn=None,
         return_extras: bool = False,
         ent_mask: torch.Tensor | None = None,
+        return_fold_logits: bool = False,
     ):
         """Teacher-forced `(logp, value, summed entropy)` (or plus `(v_logits, aux_preds)` when `return_extras=True`)."""
         pick_fn = pick_fn or self.pick_cards
         use_amp = amp and xb.device.type == "cuda"
+        use_folds = bool(return_fold_logits and self.critic_folds is not None)
         with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
-            out = self(xb, extra=True)
+            out = self(xb, extra=True, return_folds=use_folds)
+            fold_logits = out[6] if (use_folds and len(out) > 6) else None
             logits, v = out[0], out[1]
             ro = out[3][:, 0]
             lp_all, ent_a = self.action_dist(logits, ro, mb_mask)
@@ -970,6 +1068,8 @@ class Policy(nn.Module):
             ent_total = (ent_a * em).sum() + (ent_gate * em).sum() + (ent_pk * em).sum()
         else:
             ent_total = ent_a.sum() + ent_gate.sum() + ent_pk.sum()
+        if return_fold_logits:
+            return lp_total, v, ent_total, v_logits, aux_preds, fold_logits
         if return_extras:
             return lp_total, v, ent_total, v_logits, aux_preds
         return lp_total, v, ent_total
@@ -1021,6 +1121,7 @@ class Policy(nn.Module):
         pick_weight: float = 1.0,
         amp: bool = False,
         pick_fn=None,
+        sample_weights: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Supervised Behavior Cloning loss and accuracy breakdown on factored `(action, picks)`."""
         pick_fn = pick_fn or self.pick_cards
@@ -1072,6 +1173,11 @@ class Policy(nn.Module):
             active_ptr, -lp_pk.float(), torch.zeros_like(lp_pk, dtype=torch.float32)
         )
         total_loss_vec = action_loss_vec + float(pick_weight) * pick_nll
+        if sample_weights is not None:
+            sw = sample_weights.float() / sample_weights.float().mean().clamp(min=1e-6)
+            loss_scalar = (total_loss_vec * sw).mean()
+        else:
+            loss_scalar = total_loss_vec.mean()
 
         with torch.no_grad():
             pred_a = lp_all.argmax(dim=1)
@@ -1086,7 +1192,7 @@ class Policy(nn.Module):
             target_prob = (-action_nll).exp()
 
         return {
-            "loss": total_loss_vec.mean(),
+            "loss": loss_scalar,
             "action_ce": action_nll.mean().detach(),
             "pick_ce": pick_nll.mean().detach(),
             "top1_ok": top1_ok,

@@ -100,6 +100,9 @@ def configure_compile() -> None:
     import torch._inductor.config as ic
 
     ic.fallback_random = True
+    for k_ in ("capture_scalar_outputs",):
+        if hasattr(dc, k_):
+            setattr(dc, k_, True)
     for k_ in ("recompile_limit", "cache_size_limit"):
         if hasattr(dc, k_):
             setattr(dc, k_, max(64, getattr(dc, k_)))

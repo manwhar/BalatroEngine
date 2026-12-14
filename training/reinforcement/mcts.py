@@ -478,17 +478,23 @@ def _utility_reorder_perms(
     st_idx = int(np.argmax(sc[:10]))
     copied = _copy_targets_cids(joker_cids)
     desired_cids: list[int] = []
+    currently_copying_util = False
 
     if st_idx == 0:  # BlindSelect
         for ucid in _BLIND_START_UTIL_CIDS:
-            if any(c == ucid and act for c, act in zip(joker_cids, joker_active)) and ucid not in copied:
-                desired_cids.append(ucid)
+            if any(c == ucid and act for c, act in zip(joker_cids, joker_active)):
+                if ucid in copied:
+                    currently_copying_util = True
+                else:
+                    desired_cids.append(ucid)
     elif st_idx == 3:  # Shop
         cn_off, cn_r, cn_c = gmap["consumables"]
         cmat = obs_row[cn_off : cn_off + cn_r * cn_c].reshape(cn_r, cn_c)
         n_cons = int((cmat[:, 0] > 0.5).sum())
-        if n_cons > 0 and _J_PERKEO not in copied:
-            if any(c == _J_PERKEO and act for c, act in zip(joker_cids, joker_active)):
+        if n_cons > 0 and any(c == _J_PERKEO and act for c, act in zip(joker_cids, joker_active)):
+            if _J_PERKEO in copied:
+                currently_copying_util = True
+            else:
                 desired_cids.append(_J_PERKEO)
     elif st_idx == 1:  # SelectingHand
         hands_played = int(round(float(sc[34])))
@@ -496,6 +502,9 @@ def _utility_reorder_perms(
         hd_off, hd_r, hd_c = gmap["hand"]
         hmat = obs_row[hd_off : hd_off + hd_r * hd_c].reshape(hd_r, hd_c)
         active_cids = {c for c, act in zip(joker_cids, joker_active) if act}
+        combat_utils = {_J_DNA, _J_SIXTH, _J_MAIL, _J_MIME}
+        if any(c in copied for c in combat_utils):
+            currently_copying_util = True
 
         if _J_DNA in active_cids and hands_played == 0 and _J_DNA not in copied:
             desired_cids.append(_J_DNA)
@@ -535,8 +544,15 @@ def _utility_reorder_perms(
             if has_hold:
                 desired_cids.append(_J_MIME)
 
+    # Also propose a non-utility target or rightmost-Blueprint un-copy when currently copying a utility joker
+    if currently_copying_util:
+        excl = _BLIND_START_UTIL_CIDS | {_BP_CID, _BS_CID, _J_DNA, _J_SIXTH, _J_MAIL, _J_MIME, _J_PERKEO}
+        for c, act in zip(joker_cids, joker_active):
+            if act and c not in excl and c not in desired_cids:
+                desired_cids.append(c)
+
     perms: list[tuple[int, ...]] = []
-    for target_cid in desired_cids[:2]:
+    for target_cid in desired_cids:
         t_idx = next(
             (idx for idx, (c, act) in enumerate(zip(joker_cids, joker_active)) if c == target_cid and act),
             -1,
@@ -544,6 +560,13 @@ def _utility_reorder_perms(
         perm = _make_copy_perm(joker_cids, t_idx)
         if perm is not None and perm not in perms:
             perms.append(perm)
+    if currently_copying_util and _BP_CID in joker_cids and _BS_CID not in joker_cids:
+        k_lim = min(5, len(joker_cids))
+        non_bp = [j for j, c in enumerate(joker_cids) if c != _BP_CID]
+        bp_idxs = [j for j, c in enumerate(joker_cids) if c == _BP_CID]
+        uncopy_perm = tuple((non_bp + bp_idxs)[:k_lim])
+        if uncopy_perm != tuple(range(k_lim)) and uncopy_perm not in perms:
+            perms.append(uncopy_perm)
     return perms
 
 
@@ -901,6 +924,7 @@ def build_macro_candidates_batch(
     samples_per_state: int = 6,
     rng: np.random.Generator,
     gmap: dict[str, tuple[int, int, int]] | None = None,
+    extra_proposals: Sequence[Sequence[tuple[int, tuple[int, ...]]]] | None = None,
     amp: bool = False,
     pick_fn=None,
     use_gumbel_noise: bool = True,
@@ -937,21 +961,17 @@ def build_macro_candidates_batch(
     sym_raw: list[tuple[int, int, tuple[int, ...]]] = []
 
     for i in range(bsz):
-        m_orig = mask_np[i]
-        m_i = m_orig.copy()
+        m_i = mask_np[i]
         greedy_a = int(np.argmax(np.where(m_i, lp_np[i], -1e9)))
 
-        util_perms = _utility_reorder_perms(obs_np[i], gmap) if (gmap is not None and m_orig[_REORDER_ID]) else []
+        if extra_proposals is not None and i < len(extra_proposals):
+            for aid_e, pks_e in extra_proposals[i]:
+                if 0 <= int(aid_e) < m_i.shape[0] and m_i[int(aid_e)]:
+                    sym_raw.append((i, int(aid_e), tuple(int(p) for p in pks_e)))
+
+        util_perms = _utility_reorder_perms(obs_np[i], gmap) if (gmap is not None and m_i[_REORDER_ID]) else []
         for perm in util_perms:
             sym_raw.append((i, _REORDER_ID, perm))
-
-        # Gate unneeded REORDER_JOKERS unless greedy, scoring reorder gain exists, or utility copy applies
-        if _REORDER_ID < m_i.shape[0] and m_i[_REORDER_ID] and m_i.sum() > 1:
-            allow_reorder = (greedy_a == _REORDER_ID) or bool(util_perms)
-            if tc_arr is not None and not allow_reorder:
-                allow_reorder = bool(tc_arr[i, 3] > 0.5 or tc_arr[i, 4] > 0.02)
-            if not allow_reorder:
-                m_i[_REORDER_ID] = False
 
         # Collect priority actions that must not be crowded out in combat or shop
         forced_acts: list[int] = [greedy_a]
@@ -983,15 +1003,14 @@ def build_macro_candidates_batch(
                 tc_row = tc_arr[i] if tc_arr is not None else None
                 pm_rows_i = pm_arr[i] if pm_arr is not None else None
                 for aid_s, pks_s in _combat_symbolic_proposals(
-                    obs_np[i], m_orig, spec_np[i], sel_vmap_np, gmap, tc_row, pm_rows_i
+                    obs_np[i], m_i, spec_np[i], sel_vmap_np, gmap, tc_row, pm_rows_i
                 ):
                     sym_raw.append((i, aid_s, pks_s))
         else:
-            # In BlindSelect / Shop / Pack, shield Skip Blind & active Shop actions from Gumbel crowding
-            if m_i[_SKIP_BLIND_ID]:
-                forced_acts.append(_SKIP_BLIND_ID)
-            if _REROLL_BOSS_ID < m_i.shape[0] and m_i[_REROLL_BOSS_ID]:
-                forced_acts.append(_REROLL_BOSS_ID)
+            # In BlindSelect / Shop / Pack, shield STOP/exit, SELECT/SKIP, REROLL & active Shop actions from crowding
+            for aid in (_END_SHOP_ID, _SKIP_PACK_ID, _SELECT_BLIND_ID, _SKIP_BLIND_ID, _REROLL_BOSS_ID, _REROLL_ID):
+                if aid < m_i.shape[0] and m_i[aid]:
+                    forced_acts.append(aid)
             if util_perms and m_i[_REORDER_ID]:
                 forced_acts.append(_REORDER_ID)
             for aid in _HIGH_PRIORITY_SHOP_IDS:
@@ -1118,18 +1137,13 @@ def build_macro_candidates_batch(
                 break
             add_macro(gi, cand)
 
-    # Fill any leftover candidate slots with stochastic sample picks (distinct discard/consumable/pick lines)
+    # Fill any leftover candidate slots with stochastic sample picks (distinct discard/consumable/pick/reorder lines)
     if samples_per_state > 0:
         ns = int(samples_per_state)
         s_gi = [i for i in range(bsz) for _ in range(ns)]
         gi_s = torch.tensor(s_gi, device=dev, dtype=torch.long)
         x_s = obs_t.index_select(0, gi_s)
-        mask_s = mask_t.index_select(0, gi_s).clone()
-        if _REORDER_ID < mask_s.shape[1]:
-            mask_s[:, _REORDER_ID] = False
-        no_other = ~mask_s.any(dim=1)
-        if no_other.any():
-            mask_s[no_other] = mask_t.index_select(0, gi_s)[no_other]
+        mask_s = mask_t.index_select(0, gi_s)
         a_s, _, _, pk_s, sp_s, pm_s = model.act(
             x_s,
             mask_s,
@@ -1141,15 +1155,14 @@ def build_macro_candidates_batch(
             greedy=False,
         )
         for gi, aid, pk_r, sp_r, pm_r in zip(s_gi, a_s.tolist(), pk_s.tolist(), sp_s.tolist(), pm_s.tolist()):
-            if aid != _REORDER_ID:
-                add_macro(
-                    gi,
-                    MacroCandidate(
-                        action=int(aid),
-                        picks=tuple(int(p) for p in pk_r if int(p) >= 0),
-                        sel_spec=tuple(int(v) for v in sp_r),  # type: ignore[arg-type]
-                        pick_masks=tuple(int(v) for v in pm_r),
-                    ),
-                )
+            add_macro(
+                gi,
+                MacroCandidate(
+                    action=int(aid),
+                    picks=tuple(int(p) for p in pk_r if int(p) >= 0),
+                    sel_spec=tuple(int(v) for v in sp_r),  # type: ignore[arg-type]
+                    pick_masks=tuple(int(v) for v in pm_r),
+                ),
+            )
 
     return cands_out, gumbels_batch

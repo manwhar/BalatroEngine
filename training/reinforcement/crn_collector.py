@@ -392,8 +392,9 @@ class AsyncCRNCollector:
         reward_lose: float = 0.0,
         combat_solver: bool = False,
         full_combat: bool = False,
+        fast_guard: bool = True,
         combat_weights_estimator=None,
-        mask_solver_actor: bool = True,
+        mask_solver_actor: bool = False,
     ) -> None:
         self.env = env
         self.net = net
@@ -415,6 +416,7 @@ class AsyncCRNCollector:
         self.reward_lose = float(reward_lose)
         self.combat_solver = bool(combat_solver)
         self.full_combat = bool(full_combat)
+        self.fast_guard = bool(fast_guard)
         self.combat_weights_estimator = combat_weights_estimator
         self.mask_solver_actor = bool(mask_solver_actor)
         self._gmap: dict[str, tuple[int, int, int]] = dict(getattr(net.model, "g", {}))
@@ -748,6 +750,7 @@ class AsyncCRNCollector:
                     None,
                     full_combat=self.full_combat,
                     weights=w_np,
+                    fast_guard=self.fast_guard,
                 )
                 overrode = (exec_a_np != a_np) | np.any(exec_pk_np != pk_np, axis=1)
                 solver_overrides += int(overrode.sum())
@@ -891,6 +894,7 @@ class AsyncCRNCollector:
         gid_all = np.empty(N, dtype=np.int64)
         eplen_all = np.empty(N, dtype=np.int32)
         amask_all = np.empty(N, dtype=bool)
+        sfold_all = np.empty(N, dtype=np.int64)
 
         lam_phase = self.crn_phase_lambda
         w_rloo = self.crn_rloo_weight
@@ -904,6 +908,7 @@ class AsyncCRNCollector:
         mc_tgts: list[float] = []
 
         cursor = 0
+        mean_ep_len = float(N) / max(1, sum(len(grp) for grp in groups))
         for g_idx, grp in enumerate(groups):
             k_n = len(grp)
             rs = [ep.r_win for ep in grp]
@@ -935,6 +940,7 @@ class AsyncCRNCollector:
                 eplen_all[cursor:end] = L
                 gid_all[cursor:end] = g_idx
                 amask_all[cursor:end] = ep.actor_mask
+                sfold_all[cursor:end] = int(ep.ticket.seed)
 
                 # Phase-indexed TD(lambda) anchored at true terminal R_T in {0, 1}
                 g_ret = np.empty(L, dtype=np.float32)
@@ -944,13 +950,14 @@ class AsyncCRNCollector:
                     g_ret[t] = lam_t * g_ret[t + 1] + (1.0 - lam_t) * ep.v[t + 1]
                 ret_all[cursor:end] = g_ret
 
-                # RLOO (Dr. GRPO: unnormalized by std) blended with Phase-TD advantage
+                # RLOO blended with Phase-TD advantage, normalized per trajectory so L_win >> L_lose & reorders cannot inflate advantage mass
                 if k_n > 1:
                     b_minus = (r_sum - ep.r_win) / float(k_n - 1)
                     a_rloo = ep.r_win - b_minus
                     adv_ep = w_rloo * a_rloo + (1.0 - w_rloo) * (g_ret - ep.v)
                 else:
                     adv_ep = g_ret - ep.v
+                adv_ep = adv_ep * np.float32(mean_ep_len / max(1.0, float(L)))
                 ro_pen = max(self.toggle_cost, self.unneeded_reorder_penalty)
                 if ro_pen > 0.0:
                     adv_ep = adv_ep - np.float32(ro_pen) * ep.ro_unneeded
@@ -984,11 +991,15 @@ class AsyncCRNCollector:
                 mc_sq_errs.append(float(np.mean((ep.v - ep.r_win) ** 2)))
                 cursor = end
 
-        # Compute intra-class seed correlation rho_seed across K siblings
+        # Compute finite-K ANOVA-unbiased intra-class seed correlation rho_seed across K siblings
         p_all = float(np.mean(ep_outcomes)) if ep_outcomes else 0.0
         var_total = p_all * (1.0 - p_all)
         var_between = float(np.var(group_means)) if len(group_means) > 1 else 0.0
-        rho_seed = float(np.clip(var_between / max(1e-6, var_total), 0.0, 1.0)) if var_total > 1e-5 else 0.0
+        raw_rho = float(var_between / max(1e-6, var_total)) if var_total > 1e-5 else 0.0
+        if self.crn_k > 1 and var_total > 1e-5:
+            rho_seed = float(np.clip((raw_rho - 1.0 / self.crn_k) / (1.0 - 1.0 / self.crn_k), 0.0, 1.0))
+        else:
+            rho_seed = float(np.clip(raw_rho, 0.0, 1.0))
 
         brier = float(np.mean(mc_sq_errs)) if mc_sq_errs else float("nan")
         rmse = float(math.sqrt(brier)) if math.isfinite(brier) else float("nan")
@@ -1019,6 +1030,7 @@ class AsyncCRNCollector:
             group_id=torch.from_numpy(gid_all).to(self.dev),
             ep_len=torch.from_numpy(eplen_all).to(self.dev),
             actor_mask=None if bool(amask_all.all()) else torch.from_numpy(amask_all).to(self.dev),
+            seed_folds=torch.from_numpy(sfold_all).to(self.dev),
         )
         metrics = {
             "env_steps": float(total_env_steps),

@@ -30,11 +30,9 @@ from .mcts import (
     has_utility_reorder_opp,
     improved_policy_from_q,
     sequential_halving_stages,
-    should_hold_risk_gate,
     sigma_transform,
     smooth_log_prior,
 )
-from .utility_swap import apply_blueprint_utility_swap_batch
 
 _REORDER_ID = ACTION_INDEX["REORDER_JOKERS"]
 _REROLL_BOSS_ID = ACTION_INDEX["REROLL_BOSS"]
@@ -78,15 +76,13 @@ _STRONG_SKIP_TAG_IDS: frozenset[int] = frozenset(
         "tag_voucher",
         "tag_negative",
         "tag_coupon",
-        "tag_d_six",
-        "tag_orbital",
-        "tag_rare",
-        "tag_polychrome",
-        "tag_holo",
-        "tag_foil",
         "tag_double",
-        "tag_economy",
     )
+    if k in IDS.get("tag", {})
+)
+_BOSS_DELAYED_TAG_IDS: frozenset[int] = frozenset(
+    int(IDS["tag"][k]) + 1
+    for k in ("tag_investment", "tag_double")
     if k in IDS.get("tag", {})
 )
 
@@ -136,6 +132,26 @@ def _world_seed(game_id: int, decision_id: int, world_idx: int, stage: int) -> i
     return int(x & 0x7FFF_FFFF_FFFF_FFFF)
 
 
+def _det_uniform(world_seed: int, step_idx: int) -> float:
+    """Deterministic `[0, 1)` pseudo-random draw keyed by `(world_seed, step_idx)` for shared interior CRN."""
+    z = (int(world_seed) + 0x9E37_79B9_7F4A_7C15 + int(step_idx) * 0xBF58_476D_1CE4_E5B9) & 0xFFFF_FFFF_FFFF_FFFF
+    z = ((z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9) & 0xFFFF_FFFF_FFFF_FFFF
+    z = ((z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB) & 0xFFFF_FFFF_FFFF_FFFF
+    z = z ^ (z >> 31)
+    return float((z & 0x001F_FFFF_FFFF_FFFF) / float(1 << 53))
+
+
+def _blind_progress(obs_row: np.ndarray, sc_off: int | None) -> tuple[int, int, int, int]:
+    """Returns `(st_idx, blind_progress = round + skips, on_deck, round_num)` from flat obs row."""
+    if sc_off is None or sc_off < 0:
+        return 3, 0, 1, 0
+    st_idx = int(np.argmax(obs_row[sc_off : sc_off + 10]))
+    rnd = int(round(float(obs_row[sc_off + 11])))
+    on_deck = int(round(float(obs_row[sc_off + 26])))
+    skips = int(round(float(obs_row[sc_off + 33])))
+    return st_idx, rnd + skips, on_deck, rnd
+
+
 def _sign_test_p(a_wins: list[float], b_wins: list[float]) -> float:
     """One-sided exact sign test probability that `a` beats `b` by chance on discordant worlds."""
     wins_a = sum(1 for x, y in zip(a_wins, b_wins) if x > y)
@@ -178,14 +194,26 @@ def predict_pwin_from_obs(
     amp: bool = False,
     value_source: str = "auto",
     critic_is_pwin: bool = False,
+    seed_folds: torch.Tensor | None = None,
+    critic_fold_models: Sequence[Any] | None = None,
 ) -> torch.Tensor:
     """Batched GPU evaluation of `P(win)` on non-terminal leaf states."""
+    if seed_folds is None and not critic_fold_models:
+        return predict_pwin_tensor(
+            model,
+            obs_t,
+            amp=amp,
+            value_source=value_source,
+            critic_is_pwin=critic_is_pwin,
+        )
     return predict_pwin_tensor(
         model,
         obs_t,
         amp=amp,
         value_source=value_source,
         critic_is_pwin=critic_is_pwin,
+        seed_folds=seed_folds,
+        critic_fold_models=critic_fold_models,
     )
 
 
@@ -247,6 +275,12 @@ class _RolloutTask:
     blinds_gained: int = 0
     just_loaded: bool = True
     force_cashout: bool = False
+    prog_0: int = 0
+    target_prog: int = 0
+    forbid_first_skip: bool = False
+    root_in_shop: bool = False
+    shop_steps: int = 0
+    game_id: int = 0
 
 
 class BatchedSearchEngine:
@@ -275,7 +309,12 @@ class BatchedSearchEngine:
         gumbel_m: int = 10,
         round_sim_budget: int = 48,
         shop_sim_budget: int = 64,
-        shop_horizon_blinds: int = 2,
+        shop_horizon_blinds: int = 1,
+        shop_kl_tau: float = 0.08,
+        shop_kl_top_k: int = 3,
+        shop_kl_depth: int = 2,
+        shop_conf_thresh: float = 0.88,
+        max_shop_interior_steps: int = 12,
         round_samples: int = 4,
         min_worlds: int = 4,
         max_final_worlds: int = 16,
@@ -288,11 +327,18 @@ class BatchedSearchEngine:
         bootstrap_round_pwin: bool = True,
         value_source: str = "auto",
         critic_is_pwin: bool = False,
+        critic_fold_models: Sequence[Any] | None = None,
         lp_prior_mix: float = 0.005,
         q_span_floor: float = 0.0,
         combat_solver: bool = False,
         full_combat: bool = False,
         combat_weights: bool = False,
+        macro_vine_search: bool = False,
+        macro_search_max_ante: int = 5,
+        macro_search_arms: int = 4,
+        macro_search_worlds: int = 8,
+        macro_search_horizon_antes: int = 3,
+        macro_search_ent_thresh: float = 0.35,
         seed: int = 0,
     ) -> None:
         self.net = net
@@ -317,6 +363,11 @@ class BatchedSearchEngine:
         self.round_sim_budget = max(4, int(round_sim_budget))
         self.shop_sim_budget = max(4, int(shop_sim_budget))
         self.shop_horizon_blinds = max(1, int(shop_horizon_blinds))
+        self.shop_kl_tau = max(0.0, float(shop_kl_tau))
+        self.shop_kl_top_k = max(2, int(shop_kl_top_k))
+        self.shop_kl_depth = max(0, int(shop_kl_depth))
+        self.shop_conf_thresh = float(shop_conf_thresh)
+        self.max_shop_interior_steps = max(2, int(max_shop_interior_steps))
         self.round_samples = max(0, int(round_samples))
         self.min_worlds = max(1, int(min_worlds))
         self.max_final_worlds = max(2, int(max_final_worlds))
@@ -329,11 +380,18 @@ class BatchedSearchEngine:
         self.bootstrap_round_pwin = bool(bootstrap_round_pwin)
         self.value_source = str(value_source)
         self.critic_is_pwin = bool(critic_is_pwin)
+        self.critic_fold_models = list(critic_fold_models) if critic_fold_models else None
         self.lp_prior_mix = float(lp_prior_mix)
         self.q_span_floor = float(q_span_floor)
         self.combat_solver = bool(combat_solver or full_combat)
         self.full_combat = bool(full_combat)
         self.combat_weights = bool(combat_weights)
+        self.macro_vine_search = bool(macro_vine_search)
+        self.macro_search_max_ante = max(1, int(macro_search_max_ante))
+        self.macro_search_arms = max(2, int(macro_search_arms))
+        self.macro_search_worlds = max(2, int(macro_search_worlds))
+        self.macro_search_horizon_antes = max(0, int(macro_search_horizon_antes))
+        self.macro_search_ent_thresh = float(macro_search_ent_thresh)
         self.rng = np.random.default_rng(int(seed) + 123_457)
 
         self.gmap: dict[str, tuple[int, int, int]] = dict(getattr(self.model, "g", {}))
@@ -365,6 +423,7 @@ class BatchedSearchEngine:
         self.overrides = 0
         self.total_rollout_steps = 0
         self.total_leaf_evals = 0
+        self._last_root_decision: dict[int, tuple[int, int]] = {}  # game_id -> (decision_id, action_id)
 
     def _ensure_vec(self, target_slots: int) -> BalatroVecEnv:
         """Selects the smallest power-of-2-tiered `BalatroVecEnv` fitting `target_slots`."""
@@ -403,6 +462,7 @@ class BatchedSearchEngine:
         gmap: dict[str, tuple[int, int, int]] | None,
         *,
         allow_bs_skip: bool = False,
+        skip_prob: float = 0.0,
     ) -> bool:
         """Tight Stage D gating: trigger intra-shop beam search only on decision-critical states."""
         if obs_row is None or gmap is None:
@@ -432,9 +492,9 @@ class BatchedSearchEngine:
                     tag_id = int(round(float(obs_row[bt_off]))) if on_deck == 1 else (
                         int(round(float(obs_row[bt_off + 1]))) if on_deck == 2 else 0
                     )
-                    if tag_id in _STRONG_SKIP_TAG_IDS or (p_clear_boss < 0.85) or (p_clear_next < 0.85):
+                    if tag_id in _STRONG_SKIP_TAG_IDS or skip_prob >= 0.05:
                         return True
-                elif conf < 0.85:
+                elif skip_prob >= 0.05 or conf < 0.75:
                     return True
             if bool(mask_np[_REORDER_ID]) and has_utility_reorder_opp(obs_row, gmap):
                 return True
@@ -442,11 +502,7 @@ class BatchedSearchEngine:
 
     @staticmethod
     def _reorder_justified(obs_row: np.ndarray, gmap: dict[str, tuple[int, int, int]]) -> bool:
-        """True only when structural joker order is suboptimal or copy/at-blind utility reorder applies."""
-        if "shop_cap_ctx" in gmap:
-            sp_off = gmap["shop_cap_ctx"][0]
-            if float(obs_row[sp_off]) > 0.5 and float(obs_row[sp_off + 15]) > 0.5:
-                return True
+        """True when active `Blueprint`/`Brainstorm` utility copier alternatives exist (decoupled from `shop_cap_ctx`)."""
         return bool(has_utility_reorder_opp(obs_row, gmap))
 
     @staticmethod
@@ -532,46 +588,211 @@ class BatchedSearchEngine:
         shop_beam_round_gate: bool = True,
         allow_bs_skip: bool = False,
         conf: float = 0.0,
+        shop_conf_thresh: float = 0.80,
+        skip_prob: float = 0.0,
+        risk_gate: bool = True,
         obs_row: np.ndarray | None = None,
         gmap: dict[str, tuple[int, int, int]] | None = None,
+        macro_vine_search: bool = False,
+        macro_search_max_ante: int = 5,
+        macro_search_ent_thresh: float = 0.35,
+        ante: int = 1,
+        ent: float = 0.0,
     ) -> str | None:
-        """Returns `'round'`, `'shop'`, `'shop_beam'`, or `None` if state should run greedy directly."""
+        """Returns `'round'`, `'shop'`, `'shop_beam'`, `'macro_vine'`, or `None` if state should run greedy directly."""
         if is_term or run_won:
             return None
         legal_n = int(mask_np.sum())
         if legal_n <= 1:
             return None
         if st_name == "SelectingHand" and search_rounds:
-            if shop_beam and shop_beam_round_gate and obs_row is not None and gmap is not None:
-                # Targeted round lookahead ONLY when no guaranteed lethal is available AND hands_left <= 2
+            if obs_row is not None and gmap is not None:
                 tc_off = gmap["tactical_ctx"][0] if "tactical_ctx" in gmap else -1
                 sc_off = gmap["scalars"][0] if "scalars" in gmap else -1
                 lethal_avail = bool(tc_off >= 0 and float(obs_row[tc_off]) > 0.5)
                 hands_left = float(obs_row[sc_off + 13]) if sc_off >= 0 else 4.0
-                if lethal_avail or hands_left > 2.5:
-                    return None
+                if shop_beam and shop_beam_round_gate:
+                    if lethal_avail or hands_left > 2.5:
+                        return None
+                elif risk_gate and lethal_avail:
+                    if not (
+                        (bool(mask_np[_REORDER_ID]) and has_utility_reorder_opp(obs_row, gmap))
+                        or BatchedSearchEngine._has_hand1_dna_sixth_conflict(obs_row, gmap)
+                    ):
+                        return None
             return "round"
+        if macro_vine_search:
+            if st_name in ("Shop", "Pack", "BlindSelect") and int(ante) <= int(macro_search_max_ante):
+                is_boss_reroll = st_name == "BlindSelect" and bool(mask_np[_REROLL_BOSS_ID])
+                is_skip_opp = (
+                    st_name == "BlindSelect"
+                    and bool(mask_np[_SKIP_BLIND_ID])
+                    and (skip_prob >= 0.05 or ent >= macro_search_ent_thresh)
+                )
+                if ent >= macro_search_ent_thresh or is_boss_reroll or is_skip_opp:
+                    return "macro_vine"
+            return None
         if shop_beam:
             if st_name in ("Shop", "Pack", "BlindSelect") and BatchedSearchEngine._should_trigger_shop_beam(
-                st_name, mask_np, conf, obs_row, gmap, allow_bs_skip=allow_bs_skip
+                st_name, mask_np, conf, obs_row, gmap, allow_bs_skip=allow_bs_skip, skip_prob=skip_prob
             ):
                 return "shop_beam"
             return None
         if search_shops:
             if st_name in ("Shop", "Pack"):
-                return "shop"
-            if st_name == "BlindSelect" and (
-                bool(mask_np[_SKIP_BLIND_ID])
-                or bool(mask_np[_REROLL_BOSS_ID])
-                or (
+                if obs_row is None or gmap is None or conf < shop_conf_thresh:
+                    return "shop"
+                if bool(mask_np[_REORDER_ID]) and has_utility_reorder_opp(obs_row, gmap):
+                    return "shop"
+                return None
+            if st_name == "BlindSelect":
+                if bool(mask_np[_REROLL_BOSS_ID]):
+                    return "shop"
+                if (
                     bool(mask_np[_REORDER_ID])
                     and obs_row is not None
                     and gmap is not None
                     and has_utility_reorder_opp(obs_row, gmap)
-                )
-            ):
-                return "shop"
+                ):
+                    return "shop"
+                if bool(mask_np[_SKIP_BLIND_ID]):
+                    if obs_row is not None and gmap is not None and "blind_tags" in gmap and "scalars" in gmap:
+                        sc_off = gmap["scalars"][0]
+                        bt_off = gmap["blind_tags"][0]
+                        on_deck = int(round(float(obs_row[sc_off + 26])))
+                        tag_id = int(round(float(obs_row[bt_off]))) if on_deck == 1 else (
+                            int(round(float(obs_row[bt_off + 1]))) if on_deck == 2 else 0
+                        )
+                        if tag_id in _STRONG_SKIP_TAG_IDS or skip_prob >= 0.05:
+                            return "shop"
+                    elif skip_prob >= 0.05 or conf < min(0.75, shop_conf_thresh):
+                        return "shop"
         return None
+
+    @torch.no_grad()
+    def _kl_interior_shop_select(
+        self,
+        vec: BalatroVecEnv,
+        kl_locs: list[int],
+        cont_slots: list[int],
+        slot_task: list[_RolloutTask | None],
+        mask_cont_np: np.ndarray,
+        lp_cont_np: np.ndarray,
+        v_curr_kl: np.ndarray,
+        obs_t: torch.Tensor,
+        spec_t: torch.Tensor,
+        hctx_t: torch.Tensor,
+        hctx_np: np.ndarray,
+        hand_h: torch.Tensor,
+        glob_h: torch.Tensor,
+        hand_info: tuple[torch.Tensor, ...],
+        joker_h: torch.Tensor,
+        a_np: np.ndarray,
+        pk_np: np.ndarray,
+        *,
+        use_amp: bool,
+    ) -> None:
+        """Selects KL-regularized interior shop/pack actions via fast Rayon 1-step probes (`tau = shop_kl_tau`)."""
+        probe_locs: list[int] = []
+        probe_slots: list[int] = []
+        probe_aids: list[int] = []
+        loc_spans: list[tuple[int, int, int, int]] = []  # (k_pos, loc, s0, s1)
+
+        for k_pos, loc in enumerate(kl_locs):
+            m_row = mask_cont_np[loc]
+            legal = np.flatnonzero(m_row)
+            if len(legal) < 2:
+                continue
+            order = legal[np.argsort(-lp_cont_np[loc, legal])]
+            top_aids = [int(a) for a in order[: self.shop_kl_top_k]]
+            for exit_id in (_END_SHOP_ID, _SKIP_PACK_ID):
+                if exit_id < m_row.shape[0] and bool(m_row[exit_id]) and exit_id not in top_aids:
+                    top_aids[-1] = exit_id
+                    break
+            s0 = len(probe_slots)
+            s_i = cont_slots[loc]
+            for aid in top_aids:
+                probe_locs.append(loc)
+                probe_slots.append(s_i)
+                probe_aids.append(aid)
+            loc_spans.append((k_pos, loc, s0, len(probe_slots)))
+
+        if not probe_slots:
+            return
+
+        sel_vmap_np = self.model.sel_vmap.cpu().numpy()
+        need_ptr = [pos for pos, aid in enumerate(probe_aids) if int(sel_vmap_np[aid]) >= 0]
+        pk_probe_np = np.full((len(probe_slots), 5), -1, dtype=np.int32)
+        if need_ptr:
+            loc_t = torch.tensor([probe_locs[pos] for pos in need_ptr], device=self.device, dtype=torch.long)
+            aid_t = torch.tensor([probe_aids[pos] for pos in need_ptr], device=self.device, dtype=torch.long)
+            pk_sub_t, _, _ = decode_greedy_picks_batch(
+                self.model,
+                aid_t,
+                spec_t.index_select(0, loc_t),
+                hctx_t.index_select(0, loc_t),
+                hctx_np[np.asarray([probe_locs[pos] for pos in need_ptr], dtype=np.int64)],
+                hand_h.index_select(0, loc_t),
+                glob_h.index_select(0, loc_t),
+                tuple(t.index_select(0, loc_t) for t in hand_info),
+                joker_h.index_select(0, loc_t),
+                obs_t=obs_t.index_select(0, loc_t),
+                pick_fn=self.net.pick_roll,
+                amp=use_amp,
+            )
+            pk_sub_np = np.ascontiguousarray(pk_sub_t.cpu().numpy(), dtype=np.int32)
+            for sub_i, orig_pos in enumerate(need_ptr):
+                pk_probe_np[orig_pos] = pk_sub_np[sub_i]
+        slots_arr = np.asarray(probe_slots, dtype=np.int32)
+        acts_arr = np.asarray(probe_aids, dtype=np.int32)
+        o_c, s_c, term_c, won_c = vec.probe_children(slots_arr, acts_arr, pk_probe_np)
+
+        v_child = np.where(won_c, 1.0, 0.0).astype(np.float64)
+        alive = np.flatnonzero(~term_c)
+        if len(alive) > 0:
+            self.total_leaf_evals += len(alive)
+            raw_c = torch.from_numpy(o_c[alive]).to(self.device)
+            sel_c = torch.from_numpy(s_c[alive]).to(self.device)
+            obs_c_t = torch.cat([raw_c, sel_c], dim=1)
+            sf_c = None
+            if getattr(self.model, "critic_folds", None) is not None or self.critic_fold_models:
+                gids_c = [
+                    slot_task[probe_slots[idx]].game_id  # type: ignore[union-attr]
+                    for idx in alive
+                ]
+                sf_c = torch.tensor(gids_c, device=self.device, dtype=torch.long)
+            v_alive = predict_pwin_from_obs(
+                self.model,
+                obs_c_t,
+                amp=use_amp,
+                value_source=self.value_source,
+                critic_is_pwin=self.critic_is_pwin,
+                seed_folds=sf_c,
+                critic_fold_models=self.critic_fold_models,
+            )
+            v_child[alive] = v_alive.float().cpu().numpy()
+
+        inv_tau = 1.0 / max(1e-4, self.shop_kl_tau)
+        for k_pos, loc, s0, s1 in loc_spans:
+            s_i = cont_slots[loc]
+            t = slot_task[s_i]
+            assert t is not None
+            adv = np.clip(v_child[s0:s1] - float(v_curr_kl[k_pos]), -0.25, 0.25)
+            log_q = lp_cont_np[loc, acts_arr[s0:s1]].astype(np.float64) + adv * inv_tau
+            if not self.use_gumbel_noise:
+                pick_idx = int(np.argmax(log_q))
+            else:
+                log_q -= float(np.max(log_q))
+                p_q = np.exp(log_q)
+                p_sum = float(p_q.sum())
+                if p_sum > 0.0 and math.isfinite(p_sum):
+                    p_q /= p_sum
+                    u = _det_uniform(t.world_seed, t.steps_taken)
+                    pick_idx = min(len(p_q) - 1, int(np.searchsorted(np.cumsum(p_q), u, side="right")))
+                else:
+                    pick_idx = 0
+            a_np[s_i] = int(acts_arr[s0 + pick_idx])
+            pk_np[s_i] = pk_probe_np[s0 + pick_idx]
 
     @torch.no_grad()
     def _run_rollout_tasks(
@@ -596,9 +817,44 @@ class BatchedSearchEngine:
         prev_buckets = getattr(self.model, "len_buckets", 1)
         self.model.eval()
         use_amp = bool(self.amp and self.device.type == "cuda")
+        sc_off = self._sc_off
+        has_folds = getattr(self.model, "critic_folds", None) is not None
 
         def record(t: _RolloutTask, q_score: float, cleared: bool, frac: float) -> None:
             out.setdefault((t.game_slot, t.cand_idx), []).append((float(q_score), bool(cleared), float(frac)))
+
+        pending_leaves: list[tuple[_RolloutTask, np.ndarray, np.ndarray, bool, float]] = []
+
+        def flush_leaves() -> None:
+            if not pending_leaves:
+                return
+            self.total_leaf_evals += len(pending_leaves)
+            raw_l = torch.from_numpy(np.stack([x[1] for x in pending_leaves], axis=0)).to(self.device)
+            sel_l = torch.from_numpy(np.stack([x[2] for x in pending_leaves], axis=0)).to(self.device)
+            obs_l = torch.cat([raw_l, sel_l], dim=1)
+            sf_leaf = None
+            if has_folds or self.critic_fold_models:
+                sf_leaf = torch.tensor(
+                    [x[0].game_id for x in pending_leaves],
+                    device=self.device,
+                    dtype=torch.long,
+                )
+            pwin_t = predict_pwin_from_obs(
+                self.model,
+                obs_l,
+                amp=use_amp,
+                value_source=self.value_source,
+                critic_is_pwin=self.critic_is_pwin,
+                seed_folds=sf_leaf,
+                critic_fold_models=self.critic_fold_models,
+            )
+            for (t_l, _, _, cl_l, fr_l), pv in zip(pending_leaves, pwin_t.tolist()):
+                if t_l.mode == "round":
+                    q_val_l = (0.05 + 0.95 * float(pv)) if cl_l else (0.04 * float(pv) + 1e-3 * float(fr_l))
+                else:
+                    q_val_l = float(pv)
+                record(t_l, q_val_l, cl_l, fr_l)
+            pending_leaves.clear()
 
         try:
             while cursor < len(tasks) or any(t is not None for t in slot_task):
@@ -626,10 +882,12 @@ class BatchedSearchEngine:
                 if not active_slots:
                     break
 
-                # 2. Prepare actions: first-step uses exact root candidate, continuing steps use batched GPU greedy policy
+                # 2. Prepare actions: first-step uses exact root candidate, continuing steps use policy / KL lookahead
                 a_np = np.zeros(cap, dtype=np.int32)
                 pk_np = np.full((cap, 5), -1, dtype=np.int32)
                 cont_slots: list[int] = []
+                obs_buf = vec.obs_buffer
+                vec_masks = vec._masks.view(bool)
 
                 for i in active_slots:
                     t = slot_task[i]
@@ -639,47 +897,181 @@ class BatchedSearchEngine:
                         for k_p, pv in enumerate(t.picks[:5]):
                             pk_np[i, k_p] = pv
                         t.just_loaded = False
-                    elif t.force_cashout and bool(vec._masks[i, _CASH_OUT_ID]):
+                        continue
+                    if t.force_cashout and vec_masks[i, _CASH_OUT_ID]:
                         a_np[i] = _CASH_OUT_ID
                         t.force_cashout = False
-                    else:
-                        t.force_cashout = False
-                        cont_slots.append(i)
+                        continue
+                    t.force_cashout = False
+
+                    st_i, _, _, _ = _blind_progress(obs_buf[i], sc_off)
+                    if st_i not in (3, 4, 5, 6, 7, 8):
+                        t.shop_steps = 0
+                    elif t.mode == "shop" and t.shop_steps >= self.max_shop_interior_steps:
+                        if vec_masks[i, _END_SHOP_ID]:
+                            a_np[i] = _END_SHOP_ID
+                            t.shop_steps += 1
+                            continue
+                        if vec_masks[i, _SKIP_PACK_ID]:
+                            a_np[i] = _SKIP_PACK_ID
+                            t.shop_steps += 1
+                            continue
+                    cont_slots.append(i)
 
                 if cont_slots:
-                    # Avoid splitting small micro-batches into tiny len_buckets kernels
                     if hasattr(self.model, "len_buckets"):
                         self.model.len_buckets = 1 if len(cont_slots) <= 64 else prev_buckets
                     c_arr = np.asarray(cont_slots, dtype=np.int64)
-                    raw_t = torch.from_numpy(vec.obs_buffer[c_arr]).to(self.device)
+                    mask_cont_np = vec_masks[c_arr].copy()
+                    kl_locs: list[int] = []
+                    combat_mask_arr = np.zeros(cap, dtype=np.uint8)
+
+                    for loc, s_i in enumerate(cont_slots):
+                        t = slot_task[s_i]
+                        assert t is not None
+                        st_i, prog_now, _, _ = _blind_progress(obs_buf[s_i], sc_off)
+                        if t.mode == "shop":
+                            if st_i == 0 and t.forbid_first_skip and prog_now == t.prog_0 and mask_cont_np[loc, _SELECT_BLIND_ID]:
+                                mask_cont_np[loc, _SKIP_BLIND_ID] = False
+                                if t.steps_taken >= 1:
+                                    mask_cont_np[loc, _REORDER_ID] = False
+                                if not mask_cont_np[loc].any():
+                                    mask_cont_np[loc] = vec_masks[s_i]
+                            if (
+                                self.shop_kl_tau > 0.0
+                                and prog_now == t.prog_0
+                                and st_i in (3, 4, 5, 6, 7, 8)
+                                and t.shop_steps < self.shop_kl_depth
+                                and int(mask_cont_np[loc].sum()) >= 2
+                            ):
+                                kl_locs.append(loc)
+                            if st_i in (3, 4, 5, 6, 7, 8):
+                                t.shop_steps += 1
+                        # Prevent back-to-back REORDER_JOKERS compositions inside rollouts immediately after root reorder
+                        if t.action == _REORDER_ID and t.steps_taken == 1 and _REORDER_ID < mask_cont_np.shape[1] and int(mask_cont_np[loc].sum()) > 1:
+                            mask_cont_np[loc, _REORDER_ID] = False
+                        want_rollout_solver = (
+                            (st_i == 1 and (t.mode == "round" or self.full_combat))
+                            or (st_i == 0 and bool(mask_cont_np[loc, _REORDER_ID]) and has_utility_reorder_opp(obs_buf[s_i], self.gmap))
+                        )
+                        if want_rollout_solver and not (
+                            t.mode == "shop" and st_i == 0 and prog_now == t.prog_0 and t.action == _REORDER_ID
+                        ):
+                            combat_mask_arr[s_i] = 1
+
+                    raw_t = torch.from_numpy(obs_buf[c_arr]).to(self.device)
                     sel_t = torch.from_numpy(vec._sel[c_arr]).to(self.device)
                     obs_t = torch.cat([raw_t, sel_t], dim=1)
-                    mask_t = torch.from_numpy(vec._masks.view(bool)[c_arr]).to(self.device)
+                    mask_t = torch.from_numpy(mask_cont_np).to(self.device)
                     spec_t = torch.from_numpy(vec._specs[c_arr]).to(self.device).long()
                     hctx_np = vec._hctx[c_arr]
                     hctx_t = torch.from_numpy(hctx_np).to(self.device)
 
-                    a_sub, _, _, pk_sub, _, _ = self.model.act(
-                        obs_t,
-                        mask_t,
-                        spec_t,
-                        hctx_t,
-                        hctx_np,
-                        amp=use_amp,
-                        pick_fn=self.net.pick_roll,
-                        greedy=True,
-                    )
-                    apk = torch.cat([a_sub[:, None], pk_sub], dim=1).cpu().numpy()
-                    a_np[c_arr] = apk[:, 0]
-                    pk_np[c_arr] = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
-                    if self.combat_solver:
-                        act_u8 = np.zeros(cap, dtype=np.uint8)
-                        act_u8[c_arr] = 1
+                    if kl_locs:
+                        with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+                            out_c = (
+                                self.model(obs_t, extra=True, return_folds=True)
+                                if has_folds
+                                else self.model(obs_t, extra=True)
+                            )
+                            logits_c, val_c, hand_h_c, glob_h_c, hand_info_c, joker_h_c = out_c[:6]
+                            fold_lg_c = out_c[6] if (has_folds and len(out_c) > 6) else None
+                            lp_c, _ = self.model.action_dist(logits_c, glob_h_c, mask_t)
+                        a_sub = lp_c.argmax(-1)
+                        pk_sub, _, _, _ = self.model.decode_action_picks(
+                            obs_t,
+                            a_sub,
+                            spec_t,
+                            hctx_t,
+                            hctx_np,
+                            hand_h_c,
+                            glob_h_c,
+                            hand_info_c,
+                            joker_h_c,
+                            amp=use_amp,
+                            pick_fn=self.net.pick_roll,
+                            greedy=True,
+                            record=True,
+                        )
+                        apk = torch.cat([a_sub[:, None], pk_sub], dim=1).cpu().numpy()
+                        a_np[c_arr] = apk[:, 0]
+                        pk_np[c_arr] = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
+
+                        kl_idx_t = torch.tensor(kl_locs, device=self.device, dtype=torch.long)
+                        if self.critic_fold_models:
+                            sf_kl = torch.tensor(
+                                [slot_task[cont_slots[l]].game_id for l in kl_locs],  # type: ignore[union-attr]
+                                device=self.device,
+                                dtype=torch.long,
+                            )
+                            v_curr_t = predict_pwin_from_obs(
+                                self.model,
+                                obs_t.index_select(0, kl_idx_t),
+                                amp=use_amp,
+                                value_source=self.value_source,
+                                critic_is_pwin=self.critic_is_pwin,
+                                seed_folds=sf_kl,
+                                critic_fold_models=self.critic_fold_models,
+                            )
+                        elif has_folds and fold_lg_c is not None and (
+                            self.value_source == "value" or self.critic_is_pwin or getattr(self.model, "critic_type", "") == "hl_gauss_pwin"
+                        ):
+                            sf_kl = torch.tensor(
+                                [slot_task[cont_slots[l]].game_id for l in kl_locs],  # type: ignore[union-attr]
+                                device=self.device,
+                                dtype=torch.long,
+                            )
+                            v_f_c = self.model.critic_folds.values_from_logits(fold_lg_c.index_select(0, kl_idx_t))
+                            v_curr_t = self.model.critic_folds.aggregate_oof(v_f_c, sf_kl).clamp(0.0, 1.0)
+                        else:
+                            v_curr_t = extract_pwin(
+                                self.model,
+                                glob_h_c.index_select(0, kl_idx_t)[:, 0],
+                                val_c.index_select(0, kl_idx_t),
+                                value_source=self.value_source,
+                                critic_is_pwin=self.critic_is_pwin,
+                            )
+                        self._kl_interior_shop_select(
+                            vec,
+                            kl_locs,
+                            cont_slots,
+                            slot_task,
+                            mask_cont_np,
+                            lp_c.float().cpu().numpy(),
+                            v_curr_t.float().cpu().numpy(),
+                            obs_t,
+                            spec_t,
+                            hctx_t,
+                            hctx_np,
+                            hand_h_c,
+                            glob_h_c,
+                            hand_info_c,
+                            joker_h_c,
+                            a_np,
+                            pk_np,
+                            use_amp=use_amp,
+                        )
+                    else:
+                        a_sub, _, _, pk_sub, _, _ = self.model.act(
+                            obs_t,
+                            mask_t,
+                            spec_t,
+                            hctx_t,
+                            hctx_np,
+                            amp=use_amp,
+                            pick_fn=self.net.pick_roll,
+                            greedy=True,
+                        )
+                        apk = torch.cat([a_sub[:, None], pk_sub], dim=1).cpu().numpy()
+                        a_np[c_arr] = apk[:, 0]
+                        pk_np[c_arr] = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
+
+                    if self.combat_solver and combat_mask_arr.any():
                         w_np = (
                             self._weights_est.get_weights(
                                 vec.obs_buffer,
                                 vec._sel,
-                                active_mask=(act_u8 > 0),
+                                active_mask=(combat_mask_arr > 0),
                             )
                             if self._weights_est is not None
                             else None
@@ -687,7 +1079,7 @@ class BatchedSearchEngine:
                         vec.apply_combat_solver(
                             a_np,
                             pk_np,
-                            act_u8,
+                            combat_mask_arr,
                             full_combat=self.full_combat,
                             weights=w_np,
                         )
@@ -695,14 +1087,10 @@ class BatchedSearchEngine:
                 # 3. Step all active workers in parallel on Rayon
                 self.total_rollout_steps += len(active_slots)
                 o, _, term, trunc, info = vec.step(a_np, pk_np)
-                statuses = vec.game_statuses() if self._sc_off is None else None
+                statuses = vec.game_statuses() if sc_off is None else None
 
-                # 4. Detect finished workers & queue non-terminal leaf states for unified GPU P(win) evaluation
-                leaf_slots: list[int] = []
-                leaf_cleared: list[bool] = []
-                leaf_frac: list[float] = []
+                # 4. Detect finished workers & batch non-terminal leaf states for unified GPU P(win) evaluation
                 obs_buf = vec.obs_buffer
-                sc_off = self._sc_off
 
                 for i in active_slots:
                     t = slot_task[i]
@@ -721,17 +1109,21 @@ class BatchedSearchEngine:
 
                     if sc_off is not None:
                         st_idx = int(np.argmax(obs_buf[i, sc_off : sc_off + 10]))
+                        prog_now = int(round(float(obs_buf[i, sc_off + 11]))) + int(round(float(obs_buf[i, sc_off + 33])))
                         chips = float(obs_buf[i, sc_off + 15])
                         blind_chips = float(obs_buf[i, sc_off + 16])
                         rwon = bool(obs_buf[i, sc_off + 45] > 0.5)
                         is_term = st_idx == 9
                         is_selecting = st_idx == 1
                         is_round_eval = st_idx == 2
+                        is_shop_state = st_idx == 3
                     else:
                         assert statuses is not None
-                        st_name, _, _, chips, blind_chips, rwon, is_term = statuses[i]
+                        st_name, _, rnd_s, chips, blind_chips, rwon, is_term = statuses[i]
+                        prog_now = int(rnd_s)
                         is_selecting = st_name == "SelectingHand"
                         is_round_eval = st_name == "RoundEval"
+                        is_shop_state = st_name == "Shop"
 
                     if rwon:
                         record(t, 1.0, True, 1.0)
@@ -753,50 +1145,34 @@ class BatchedSearchEngine:
                         hit_limit = t.steps_taken >= t.max_steps
                         if cleared or hit_limit:
                             if self.bootstrap_round_pwin:
-                                leaf_slots.append(i)
-                                leaf_cleared.append(cleared)
-                                leaf_frac.append(1.0 if cleared else frac)
+                                pending_leaves.append((t, obs_buf[i].copy(), o["selection"][i].copy(), cleared, 1.0 if cleared else frac))
                             else:
                                 q_val = (1.0 if cleared else 0.0) + 0.01 * (1.0 if cleared else frac)
                                 record(t, q_val, cleared, 1.0 if cleared else frac)
-                                slot_task[i] = None
-                                free_slots.append(i)
+                            slot_task[i] = None
+                            free_slots.append(i)
                     else:
-                        # Short-horizon Shop Search advances past RoundEval CASH_OUT before leaf eval
-                        reached_horizon = t.blinds_gained >= t.shop_horizon_blinds
-                        if reached_horizon and is_round_eval and t.steps_taken < t.max_steps + 4:
-                            t.force_cashout = True
-                            continue
+                        # Symmetric POST_BLIND / POST_BOSS_CASHOUT checkpoint: `prog >= target_prog` and settled into Shop
+                        if t.target_prog > 0:
+                            prog_hit = prog_now >= t.target_prog
+                            if prog_hit and is_round_eval and t.steps_taken < t.max_steps + 4:
+                                t.force_cashout = True
+                                continue
+                            reached_horizon = (prog_hit and is_shop_state) or (prog_now > t.target_prog)
+                        else:
+                            reached_horizon = t.blinds_gained >= t.shop_horizon_blinds
+                            if reached_horizon and is_round_eval and t.steps_taken < t.max_steps + 4:
+                                t.force_cashout = True
+                                continue
                         hit_limit = t.steps_taken >= t.max_steps
                         if reached_horizon or hit_limit:
-                            leaf_slots.append(i)
-                            leaf_cleared.append(reached_horizon)
-                            leaf_frac.append(frac)
+                            pending_leaves.append((t, obs_buf[i].copy(), o["selection"][i].copy(), reached_horizon, frac))
+                            slot_task[i] = None
+                            free_slots.append(i)
 
-                if leaf_slots:
-                    self.total_leaf_evals += len(leaf_slots)
-                    l_arr = np.asarray(leaf_slots, dtype=np.int64)
-                    raw_l = torch.from_numpy(vec.obs_buffer[l_arr]).to(self.device)
-                    sel_l = torch.from_numpy(o["selection"][l_arr]).to(self.device)
-                    obs_l = torch.cat([raw_l, sel_l], dim=1)
-                    pwin_t = predict_pwin_from_obs(
-                        self.model,
-                        obs_l,
-                        amp=use_amp,
-                        value_source=self.value_source,
-                        critic_is_pwin=self.critic_is_pwin,
-                    )
-                    for s_i, pv, cl, fr in zip(leaf_slots, pwin_t.tolist(), leaf_cleared, leaf_frac):
-                        t = slot_task[s_i]
-                        assert t is not None
-                        if t.mode == "round":
-                            # Ensure every blind clear strictly beats every timeout failure across all P(win) ranges
-                            q_val = (0.05 + 0.95 * float(pv)) if cl else (0.04 * float(pv) + 1e-3 * float(fr))
-                        else:
-                            q_val = float(pv)
-                        record(t, q_val, cl, fr)
-                        slot_task[s_i] = None
-                        free_slots.append(s_i)
+                if len(pending_leaves) >= 128:
+                    flush_leaves()
+            flush_leaves()
         finally:
             if hasattr(self.model, "len_buckets"):
                 self.model.len_buckets = prev_buckets
@@ -826,6 +1202,13 @@ class BatchedSearchEngine:
         raw_np = np.stack([e.obs_buffer for e in envs], axis=0)
         sel_np = np.stack([e._selbuf for e in envs], axis=0)
         mask_np = np.stack([inf["action_mask"] for inf in infos], axis=0).astype(bool)
+        # Prevent infinite back-to-back REORDER_JOKERS loops (permutation composition makes consecutive reorders redundant)
+        for i in range(bsz):
+            gid_i = int(game_ids[i])
+            did_i = int(decision_ids[i])
+            prev = self._last_root_decision.get(gid_i)
+            if prev is not None and prev[0] == did_i - 1 and prev[1] == _REORDER_ID and int(mask_np[i].sum()) > 1:
+                mask_np[i, _REORDER_ID] = False
         spec_np = np.stack([inf["sel_spec"] for inf in infos], axis=0)
         hctx_np = np.stack([inf["hand_ctx"] for inf in infos], axis=0)
 
@@ -834,16 +1217,41 @@ class BatchedSearchEngine:
         spec_t = torch.from_numpy(spec_np).to(self.device).long()
         hctx_t = torch.from_numpy(hctx_np).to(self.device)
 
+        has_folds = getattr(self.model, "critic_folds", None) is not None
+        sf_root = torch.tensor([int(g) for g in game_ids], device=self.device, dtype=torch.long) if (has_folds or self.critic_fold_models) else None
+
         with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
-            logits, val_t, hand_h, glob_h, hand_info, joker_h = self.model(x_t, extra=True)
-            lp_a, _ = self.model.action_dist(logits, glob_h, mask_t)
-            pwin_t = extract_pwin(
-                self.model,
-                glob_h[:, 0],
-                val_t,
-                value_source=self.value_source,
-                critic_is_pwin=self.critic_is_pwin,
+            out_r = (
+                self.model(x_t, extra=True, return_folds=True)
+                if has_folds
+                else self.model(x_t, extra=True)
             )
+            logits, val_t, hand_h, glob_h, hand_info, joker_h = out_r[:6]
+            fold_lg_r = out_r[6] if (has_folds and len(out_r) > 6) else None
+            lp_a, _ = self.model.action_dist(logits, glob_h, mask_t)
+            if self.critic_fold_models:
+                pwin_t = predict_pwin_tensor(
+                    self.model,
+                    x_t,
+                    amp=use_amp,
+                    value_source=self.value_source,
+                    critic_is_pwin=self.critic_is_pwin,
+                    seed_folds=sf_root,
+                    critic_fold_models=self.critic_fold_models,
+                )
+            elif has_folds and fold_lg_r is not None and (
+                self.value_source == "value" or self.critic_is_pwin or getattr(self.model, "critic_type", "") == "hl_gauss_pwin"
+            ):
+                v_f_r = self.model.critic_folds.values_from_logits(fold_lg_r)
+                pwin_t = self.model.critic_folds.aggregate_oof(v_f_r, sf_root).clamp(0.0, 1.0)
+            else:
+                pwin_t = extract_pwin(
+                    self.model,
+                    glob_h[:, 0],
+                    val_t,
+                    value_source=self.value_source,
+                    critic_is_pwin=self.critic_is_pwin,
+                )
 
         probs_t = lp_a.exp()
         greedy_a_t = lp_a.argmax(dim=-1)
@@ -868,10 +1276,8 @@ class BatchedSearchEngine:
         probs_np = probs_t.float().cpu().numpy()
         lp_np = lp_a.float().cpu().numpy()
         pwin_np = pwin_t.float().cpu().numpy()
-        if self.shop_beam:
-            apply_blueprint_utility_swap_batch(raw_np, mask_np, greedy_a_np, g_pk_np, self.gmap)
 
-        # Classify games: bypass vs round search vs flat shop search vs Stage D intra-shop beam search
+        # Classify games: bypass vs round search vs E3 POST_BLIND shop/skip search vs legacy beam
         st_list = [envs[i].status() for i in range(bsz)]
         w_map: dict[int, np.ndarray] = {}
         if self.combat_solver and self.combat_weights:
@@ -894,13 +1300,14 @@ class BatchedSearchEngine:
         search_gi: list[int] = []
         search_modes: list[str] = []
         beam_gi: list[int] = []
+        macro_gi: list[int] = []
 
         for i in range(bsz):
-            st_name, _, _, _, _, run_won, is_term = st_list[i]
+            st_name, ante_i, _, _, _, run_won, is_term = st_list[i]
             ga = int(greedy_a_np[i])
 
-            # Phase E2 Full-Combat Oracle bypass: solve SelectingHand combat deterministically via Rust oracle
-            if self.combat_solver and self.full_combat and st_name == "SelectingHand" and not is_term and not run_won:
+            # Full-Combat Oracle bypass applies ONLY when round search is disabled (`search_rounds=False`)
+            if self.combat_solver and self.full_combat and (not self.search_rounds) and st_name == "SelectingHand" and not is_term and not run_won:
                 greedy_pks = [int(p) for p in g_pk_np[i] if int(p) >= 0]
                 sdec = envs[i].solve_combat(ga, greedy_pks, full_combat=True, weights=w_map.get(i))
                 if sdec is not None:
@@ -956,7 +1363,7 @@ class BatchedSearchEngine:
                         # (strong policies intentionally play non-lethal hands to farm Green Joker,
                         # Ride the Bus, Vagabond, Wee/Square Joker, Blue Seal, or Gold Cards).
                         chose_generic_play = (ga == _PLAY_ID)
-                        if (hands_left <= 1.5 and not conflict) or (
+                        if (hands_left <= 1.5 and (ga in _PLAY_ANY_IDS or chose_generic_play) and not conflict) or (
                             chose_generic_play and not (conflict and len(greedy_pks) == 1)
                         ):
                             self.lethal_guard_fixes += 1
@@ -991,6 +1398,24 @@ class BatchedSearchEngine:
                             )
                             continue
 
+            eff_conf = float(probs_np[i, ga])
+            if (
+                ga != _REORDER_ID
+                and bool(mask_np[i, _REORDER_ID])
+                and not has_utility_reorder_opp(raw_np[i], self.gmap)
+            ):
+                p_ro = float(probs_np[i, _REORDER_ID])
+                if p_ro < 0.95:
+                    eff_conf = min(1.0, eff_conf / max(1e-6, 1.0 - p_ro))
+
+            p_row = np.where(mask_np[i], probs_np[i], 0.0)
+            p_sum_i = float(p_row.sum())
+            ent_i = 0.0
+            if p_sum_i > 0.0:
+                p_norm = p_row / p_sum_i
+                nz = p_norm > 1e-12
+                ent_i = float(-np.sum(p_norm[nz] * np.log(p_norm[nz])))
+
             mode = self._classify_state(
                 st_name,
                 mask_np[i],
@@ -1001,9 +1426,17 @@ class BatchedSearchEngine:
                 shop_beam=self.shop_beam,
                 shop_beam_round_gate=self.shop_beam_round_gate,
                 allow_bs_skip=(self.shop_beam_verify_finalists > 0),
-                conf=float(probs_np[i, ga]),
+                conf=eff_conf,
+                shop_conf_thresh=self.shop_conf_thresh,
+                skip_prob=float(probs_np[i, _SKIP_BLIND_ID]) if bool(mask_np[i, _SKIP_BLIND_ID]) else 0.0,
+                risk_gate=self.risk_gate,
                 obs_row=raw_np[i],
                 gmap=self.gmap,
+                macro_vine_search=self.macro_vine_search,
+                macro_search_max_ante=self.macro_search_max_ante,
+                macro_search_ent_thresh=self.macro_search_ent_thresh,
+                ante=int(ante_i),
+                ent=ent_i,
             )
 
             if mode is None:
@@ -1030,11 +1463,41 @@ class BatchedSearchEngine:
                     distill_sel_spec=g_sp_np[i].copy(),
                     distill_pick_masks=g_pm_np[i].copy(),
                 )
+            elif mode == "macro_vine":
+                macro_gi.append(i)
             elif mode == "shop_beam":
                 beam_gi.append(i)
             else:
                 search_gi.append(i)
                 search_modes.append(mode)
+
+        if macro_gi:
+            macro_results = self._run_macro_vine_batch(
+                envs,
+                st_list,
+                game_ids,
+                decision_ids,
+                macro_gi,
+                raw_np,
+                mask_np,
+                spec_np,
+                hctx_np,
+                probs_np,
+                lp_np,
+                pwin_np,
+                greedy_a_np,
+                g_pk_np,
+                x_t,
+                spec_t,
+                hctx_t,
+                hand_h,
+                glob_h,
+                hand_info,
+                joker_h,
+                use_amp=use_amp,
+            )
+            for gi, mres in zip(macro_gi, macro_results):
+                results[gi] = mres
 
         if beam_gi:
             beam_results = self._run_shop_beam_batch(
@@ -1066,27 +1529,133 @@ class BatchedSearchEngine:
             for gi, bres in zip(beam_gi, beam_results):
                 results[gi] = bres
 
+        def _apply_bypass_combat_solver() -> None:
+            if not self.combat_solver:
+                return
+            for i in range(bsz):
+                r = results[i]
+                if r is None or r.solver_controlled or r.used_search:
+                    continue
+                sdec = envs[i].solve_combat(r.action, r.picks, full_combat=self.full_combat, weights=w_map.get(i))
+                if sdec is not None:
+                    s_act, s_pks_t, _ = sdec
+                    s_pks = [int(p) for p in s_pks_t if int(p) >= 0]
+                    if (int(s_act) != r.action) or (s_pks != r.picks):
+                        r.action = int(s_act)
+                        r.picks = s_pks
+                        r.overrode_greedy = True
+                        r.solver_controlled = True
+                        self.combat_solver_overrides += 1
+
         if not search_gi:
-            if self.combat_solver:
-                for i in range(bsz):
-                    r = results[i]
-                    if r is None or r.solver_controlled:
-                        continue
-                    sdec = envs[i].solve_combat(r.action, r.picks, full_combat=self.full_combat, weights=w_map.get(i))
-                    if sdec is not None:
-                        s_act, s_pks_t, _ = sdec
-                        s_pks = [int(p) for p in s_pks_t if int(p) >= 0]
-                        if (int(s_act) != r.action) or (s_pks != r.picks):
-                            r.action = int(s_act)
-                            r.picks = s_pks
-                            r.overrode_greedy = True
-                            r.solver_controlled = True
-                            self.combat_solver_overrides += 1
+            _apply_bypass_combat_solver()
+            for i, r in enumerate(results):
+                if r is not None:
+                    self._last_root_decision[int(game_ids[i])] = (int(decision_ids[i]), int(r.action))
             if was_training:
                 self.model.train()
             return [r for r in results if r is not None]
 
-        # 2. Extract macro-action candidates per searching game
+        # 1b. Pre-candidate unanimous-clear risk gate on `round` states (avoids candidate decoding on ~85% of combat steps)
+        gate_stats: dict[int, list[tuple[float, bool, float]]] = {}
+        gate_w = min(self.max_final_worlds, max(4, min(6, self.min_worlds * 2)))
+        if self.risk_gate and search_gi:
+            round_slots = [k for k, m in enumerate(search_modes) if m == "round"]
+            if round_slots:
+                gate_tasks: list[_RolloutTask] = []
+                src_envs_gate = [envs[gi] for gi in search_gi]
+                for k in round_slots:
+                    gi = search_gi[k]
+                    ga_g = int(greedy_a_np[gi])
+                    gp_g = tuple(int(p) for p in g_pk_np[gi] if int(p) >= 0)
+                    for w in range(gate_w):
+                        ws = _world_seed(game_ids[gi], decision_ids[gi], w, 0)
+                        gate_tasks.append(
+                            _RolloutTask(
+                                game_slot=k,
+                                cand_idx=0,
+                                action=ga_g,
+                                picks=gp_g,
+                                world_idx=w,
+                                world_seed=ws,
+                                mode="round",
+                                max_steps=self.round_max_steps,
+                                shop_horizon_blinds=self.shop_horizon_blinds,
+                                game_id=int(game_ids[gi]),
+                            )
+                        )
+                gres = self._run_rollout_tasks(gate_tasks, src_envs_gate)
+                passed_ks: set[int] = set()
+                for k in round_slots:
+                    gi = search_gi[k]
+                    vals = gres.get((k, 0), [])
+                    if vals and all(cl for _, cl, _ in vals):
+                        passed_ks.add(k)
+                        self.total_searches += 1
+                        self.round_searches += 1
+                        self.gate_skips += 1
+                        ga = int(greedy_a_np[gi])
+                        pks = [int(p) for p in g_pk_np[gi] if int(p) >= 0]
+                        p_vec = np.where(mask_np[gi], probs_np[gi], 0.0).astype(np.float32)
+                        s_p = float(p_vec.sum())
+                        if s_p > 0.0:
+                            p_vec /= s_p
+                        mean_q = float(sum(qv for qv, _, _ in vals) / len(vals))
+                        results[gi] = SearchResult(
+                            action=ga,
+                            picks=pks,
+                            sel_spec=g_sp_np[gi].copy(),
+                            pick_masks=g_pm_np[gi].copy(),
+                            pi_improved=p_vec,
+                            q_root=mean_q,
+                            v_prior=float(pwin_np[gi]),
+                            conf=float(probs_np[gi, ga]),
+                            used_search=True,
+                            overrode_greedy=False,
+                            cand_count=1,
+                            worlds_evaluated=len(vals),
+                            top3_str=_format_top3(probs_np[gi], mask_np[gi]),
+                            note=f"round q={mean_q:.3f} (v={pwin_np[gi]:.3f}, sims={len(vals)})",
+                            kl_prior=0.0,
+                            distill_action=ga,
+                            distill_picks=list(pks),
+                            distill_sel_spec=g_sp_np[gi].copy(),
+                            distill_pick_masks=g_pm_np[gi].copy(),
+                        )
+                    elif vals:
+                        gate_stats[gi] = vals
+                if passed_ks:
+                    keep = [(gi, m) for k, (gi, m) in enumerate(zip(search_gi, search_modes)) if k not in passed_ks]
+                    search_gi = [x[0] for x in keep]
+                    search_modes = [x[1] for x in keep]
+
+        if not search_gi:
+            _apply_bypass_combat_solver()
+            for i, r in enumerate(results):
+                if r is not None:
+                    self._last_root_decision[int(game_ids[i])] = (int(decision_ids[i]), int(r.action))
+            if was_training:
+                self.model.train()
+            return [r for r in results if r is not None]
+
+        # 2. Extract macro-action candidates per searching game (injecting solver decisions as competing arms)
+        extra_proposals_s: list[list[tuple[int, tuple[int, ...]]]] = [[] for _ in search_gi]
+        if self.combat_solver:
+            for k_s, gi_s in enumerate(search_gi):
+                ga_s = int(greedy_a_np[gi_s])
+                gp_s = [int(p) for p in g_pk_np[gi_s] if int(p) >= 0]
+                modes_to_try = (False, True) if search_modes[k_s] == "round" else (False,)
+                seen_ep: set[tuple[int, tuple[int, ...]]] = set()
+                for fc_flag in modes_to_try:
+                    sdec = envs[gi_s].solve_combat(ga_s, gp_s, full_combat=fc_flag, weights=w_map.get(gi_s))
+                    if sdec is not None:
+                        s_act, s_pks_t, _ = sdec
+                        s_pks = tuple(int(p) for p in s_pks_t if int(p) >= 0)
+                        key = (int(s_act), s_pks)
+                        if key not in seen_ep:
+                            seen_ep.add(key)
+                            extra_proposals_s[k_s].append(key)
+
         idx_s = torch.tensor(search_gi, device=self.device, dtype=torch.long)
         is_combat_s = [m == "round" for m in search_modes]
         cands_batch, gumbels_batch = build_macro_candidates_batch(
@@ -1106,6 +1675,7 @@ class BatchedSearchEngine:
             samples_per_state=self.round_samples,
             rng=self.rng,
             gmap=self.gmap,
+            extra_proposals=extra_proposals_s,
             amp=use_amp,
             pick_fn=self.net.pick_roll,
             use_gumbel_noise=self.use_gumbel_noise,
@@ -1126,42 +1696,39 @@ class BatchedSearchEngine:
         gate_passed = [False] * n_s
         world_cursor = [0] * n_s
 
-        # 2a. Optional risk gate on `round` states (skip trivial 100%-clear turns unless utility/seal opps exist)
-        if self.risk_gate:
-            gate_tasks: list[_RolloutTask] = []
-            gate_w = min(self.max_final_worlds, max(4, self.min_worlds * 2))
-            for k in range(n_s):
-                if search_modes[k] == "round" and len(cands_batch[k]) > 1:
-                    c0 = cands_batch[k][0]
-                    gi = search_gi[k]
-                    if should_hold_risk_gate(raw_np[gi], c0.action, c0.picks, self.gmap):
-                        continue
-                    for w in range(gate_w):
-                        ws = _world_seed(game_ids[gi], decision_ids[gi], w, 0)
-                        gate_tasks.append(
-                            _RolloutTask(
-                                game_slot=k,
-                                cand_idx=0,
-                                action=c0.action,
-                                picks=c0.picks,
-                                world_idx=w,
-                                world_seed=ws,
-                                mode="round",
-                                max_steps=self.round_max_steps,
-                                shop_horizon_blinds=self.shop_horizon_blinds,
-                            )
-                        )
-            if gate_tasks:
-                gres = self._run_rollout_tasks(gate_tasks, src_envs_s)
-                for (k, ci), vals in gres.items():
-                    for qv, cl, _ in vals:
-                        q_sums[k][ci] += qv
-                        q_cnts[k][ci] += 1
-                        clear_cnts[k][ci] += 1 if cl else 0
-                    world_cursor[k] = gate_w
-                    if clear_cnts[k][0] == len(vals):
-                        gate_passed[k] = True
-                        self.gate_skips += 1
+        # Compute root blind-progress metadata cleanly for exact POST_BLIND / matching boundary rollout horizons
+        root_meta: list[tuple[bool, int, int]] = []
+        bt_off_g = self.gmap["blind_tags"][0] if "blind_tags" in self.gmap else -1
+        for k in range(n_s):
+            gi = search_gi[k]
+            if self._sc_off is not None:
+                st_0, prog_0, on_deck_0, _ = _blind_progress(raw_np[gi], self._sc_off)
+            else:
+                st_0 = 3 if st_list[gi][0] in ("Shop", "Pack") else 0
+                prog_0 = int(st_list[gi][2])
+                on_deck_0 = 1
+            root_in_shop = st_0 in (3, 4, 5, 6, 7, 8)
+            if root_in_shop:
+                tgt_p = prog_0 + self.shop_horizon_blinds
+            else:
+                rem_boss = max(1, 4 - max(1, min(3, on_deck_0)))
+                if on_deck_0 == 1 and bt_off_g >= 0 and not has_utility_reorder_opp(raw_np[gi], self.gmap):
+                    tag_id = int(round(float(raw_np[gi, bt_off_g])))
+                    tgt_p = prog_0 + rem_boss if (tag_id in _BOSS_DELAYED_TAG_IDS) else prog_0 + 2
+                else:
+                    tgt_p = prog_0 + rem_boss
+            root_meta.append((root_in_shop, prog_0, tgt_p))
+
+        # Seed candidate 0 statistics from pre-candidate risk gate for remaining `round` games
+        for k in range(n_s):
+            gi = search_gi[k]
+            if search_modes[k] == "round" and gi in gate_stats:
+                vals = gate_stats[gi]
+                for qv, cl, _ in vals:
+                    q_sums[k][0] += qv
+                    q_cnts[k][0] += 1
+                    clear_cnts[k][0] += 1 if cl else 0
+                world_cursor[k] = gate_w
 
         # Compute Sequential Halving schedules for games not skipped by gate
         for k in range(n_s):
@@ -1198,7 +1765,13 @@ class BatchedSearchEngine:
                 _, delta_w = stages_list[k][st_idx]
                 gi = search_gi[k]
                 mode = search_modes[k]
-                max_st = self.round_max_steps if mode == "round" else self.shop_max_steps
+                root_in_shop, prog_0, tgt_p = root_meta[k]
+                if mode == "round":
+                    max_st = self.round_max_steps
+                elif root_in_shop:
+                    max_st = min(self.shop_max_steps, 45 * self.shop_horizon_blinds + 15)
+                else:
+                    max_st = self.shop_max_steps
                 # Shared CRN world seeds for this stage across all surviving candidates of game k
                 w_seeds = [
                     _world_seed(game_ids[gi], decision_ids[gi], world_cursor[k] + wi, st_idx + 1)
@@ -1206,6 +1779,8 @@ class BatchedSearchEngine:
                 ]
                 for ci in surviving[k]:
                     cand = cands_batch[k][ci]
+                    forbid_skip = bool(mode == "shop" and (root_in_shop or cand.action != _SKIP_BLIND_ID))
+                    shop_s0 = 1 if (root_in_shop and cand.action not in (_END_SHOP_ID, _SKIP_PACK_ID)) else 0
                     for wi, ws in enumerate(w_seeds):
                         stage_tasks.append(
                             _RolloutTask(
@@ -1218,6 +1793,12 @@ class BatchedSearchEngine:
                                 mode=mode,
                                 max_steps=max_st,
                                 shop_horizon_blinds=self.shop_horizon_blinds,
+                                prog_0=prog_0,
+                                target_prog=tgt_p if mode == "shop" else 0,
+                                forbid_first_skip=forbid_skip,
+                                root_in_shop=root_in_shop,
+                                shop_steps=shop_s0,
+                                game_id=int(game_ids[gi]),
                             )
                         )
                 world_cursor[k] += delta_w
@@ -1306,8 +1887,8 @@ class BatchedSearchEngine:
                 else:
                     dist_cand = chosen
 
-                overrode = (dist_cand.action != greedy_a) or (list(dist_cand.picks) != greedy_pks)
-                if dist_cand.action != greedy_a:
+                overrode = (chosen.action != greedy_a) or (list(chosen.picks) != greedy_pks)
+                if chosen.action != greedy_a:
                     self.overrides += 1
 
                 pos_kl = mask_np[gi] & (pi_imp > 1e-12)
@@ -1342,22 +1923,10 @@ class BatchedSearchEngine:
                 distill_pick_masks=np.asarray(dist_cand.pick_masks, dtype=np.int32),
             )
 
-        if self.combat_solver:
-            for i in range(bsz):
-                r = results[i]
-                if r is None or r.solver_controlled:
-                    continue
-                sdec = envs[i].solve_combat(r.action, r.picks, full_combat=self.full_combat, weights=w_map.get(i))
-                if sdec is not None:
-                    s_act, s_pks_t, _ = sdec
-                    s_pks = [int(p) for p in s_pks_t if int(p) >= 0]
-                    if (int(s_act) != r.action) or (s_pks != r.picks):
-                        r.action = int(s_act)
-                        r.picks = s_pks
-                        r.overrode_greedy = True
-                        r.solver_controlled = True
-                        self.combat_solver_overrides += 1
-
+        _apply_bypass_combat_solver()
+        for i, r in enumerate(results):
+            if r is not None:
+                self._last_root_decision[int(game_ids[i])] = (int(decision_ids[i]), int(r.action))
         if was_training:
             self.model.train()
         return [r for r in results if r is not None]
@@ -1385,27 +1954,22 @@ class BatchedSearchEngine:
                 seen.add(aid)
                 selected.append(int(aid))
 
-        allow_reorder = BatchedSearchEngine._reorder_justified(obs_row, gmap)
-        if greedy_a is not None and (int(greedy_a) != _REORDER_ID or allow_reorder):
+        if greedy_a is not None:
             add(int(greedy_a))
 
         order = legal[np.argsort(-lp_1d[legal])]
         cap = beam_width if is_root else max(3, min(4, beam_width))
         for aid_np in order:
             aid = int(aid_np)
-            if aid == _REORDER_ID and not allow_reorder:
-                continue
             add(aid)
             if len(selected) >= cap:
                 break
 
-        # Always compare against baseline shop exit (`END_SHOP`), Reroll (when affordable), and BlindSelect (`SELECT`/`SKIP`).
+        # Always compare against baseline shop exit (`END_SHOP`), Reroll, and BlindSelect (`SELECT`/`SKIP`).
         if bool(mask_1d[_END_SHOP_ID]):
             add(_END_SHOP_ID)
             if is_root and bool(mask_1d[_REROLL_ID]):
-                sc_off = gmap["scalars"][0] if "scalars" in gmap else -1
-                if sc_off < 0 or float(obs_row[sc_off + 12]) >= 8.0:
-                    add(_REROLL_ID)
+                add(_REROLL_ID)
             if not is_root:
                 # At depth >= 1 (e.g. right after Sell), explicitly include top legal BUY_0..7 by shop_preview gain
                 legal_buys = [aid for aid in _BUY_IDS if bool(mask_1d[aid])]
@@ -1420,31 +1984,27 @@ class BatchedSearchEngine:
                     )
                     for aid in legal_buys[:2]:
                         add(aid)
+        if bool(mask_1d[_SKIP_PACK_ID]):
+            add(_SKIP_PACK_ID)
         if bool(mask_1d[_SELECT_BLIND_ID]):
             add(_SELECT_BLIND_ID)
         if bool(mask_1d[_SKIP_BLIND_ID]):
             add(_SKIP_BLIND_ID)
 
-        # Explicitly include 1-2 SELL_JOKER candidates at root when slots are tight or cash is short so Sell->Buy is discovered.
+        # Include legal SELL_JOKER candidates at root without artificial slot/dollar gating
         if is_root and bool(mask_1d[_END_SHOP_ID]):
             legal_sells = [aid for aid in _SELL_JOKER_IDS if bool(mask_1d[aid])]
             if legal_sells:
-                sc_off = gmap["scalars"][0] if "scalars" in gmap else -1
-                dollars = float(obs_row[sc_off + 12]) if sc_off >= 0 else 0.0
-                jokers_free = 1.0
-                if "shop_cap_ctx" in gmap:
-                    jokers_free = float(obs_row[gmap["shop_cap_ctx"][0] + 14])
-                need_slot_or_cash = (jokers_free <= 0.05) or (dollars < 10.0)
-                if need_slot_or_cash:
-                    # Prefer jokers with smallest negative sell impact (highest gain in joker_preview), tie-breaking by lp
-                    jp_off = gmap["joker_preview"][0] if "joker_preview" in gmap else -1
-                    def _sell_key(aid: int) -> tuple[float, float]:
-                        slot = aid - _SELL_JOKER_IDS[0]
-                        g_val = float(obs_row[jp_off + slot * 4]) if jp_off >= 0 else 0.0
-                        return (g_val, float(lp_1d[aid]))
-                    legal_sells.sort(key=_sell_key, reverse=True)
-                    for aid in legal_sells[:2]:
-                        add(aid)
+                jp_off = gmap["joker_preview"][0] if "joker_preview" in gmap else -1
+
+                def _sell_key(aid: int) -> tuple[float, float]:
+                    slot = aid - _SELL_JOKER_IDS[0]
+                    g_val = float(obs_row[jp_off + slot * 4]) if jp_off >= 0 else 0.0
+                    return (g_val, float(lp_1d[aid]))
+
+                legal_sells.sort(key=_sell_key, reverse=True)
+                for aid in legal_sells[:2]:
+                    add(aid)
 
         return selected
 
@@ -1573,11 +2133,7 @@ class BatchedSearchEngine:
                         group_vals.append([])
                         group_meta.append((k, root_ci, new_pen, is_stoch))
                         for w in range(n_w):
-                            ws = (
-                                _world_seed(game_ids[gi], decision_ids[gi], w, depth * 31 + aid * 7 + root_ci)
-                                if is_stoch
-                                else None
-                            )
+                            ws = _world_seed(game_ids[gi], decision_ids[gi], w, depth + 1) if is_stoch else None
                             c_env = p_env.clone_env(resample_seed=ws)
                             owned_envs.append(c_env)
                             _, _, term, trunc, c_inf = c_env.step((aid, list(picks)))
@@ -1668,19 +2224,37 @@ class BatchedSearchEngine:
                         [torch.from_numpy(c_raw).to(self.device), torch.from_numpy(c_sel).to(self.device)],
                         dim=1,
                     )
+                    sf_alive = None
+                    if getattr(self.model, "critic_folds", None) is not None or self.critic_fold_models:
+                        sf_alive = torch.tensor(
+                            [int(game_ids[beam_gi[eval_det_meta[idx][0]]]) for idx in alive_idxs],
+                            device=self.device,
+                            dtype=torch.long,
+                        )
                     if need_next_expand:
                         c_mask = np.stack([eval_envs[i].action_masks() for i in alive_idxs], axis=0)
                         cmask_t = torch.from_numpy(c_mask).to(self.device)
                         with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
                             c_logits, c_val_t, c_hand_h, c_glob_h, c_hand_info, c_joker_h = self.model(cx_t, extra=True)
                             c_lp_a, _ = self.model.action_dist(c_logits, c_glob_h, cmask_t)
-                            c_pwin_t = extract_pwin(
-                                self.model,
-                                c_glob_h[:, 0],
-                                c_val_t,
-                                value_source=self.value_source,
-                                critic_is_pwin=self.critic_is_pwin,
-                            )
+                            if sf_alive is not None:
+                                c_pwin_t = predict_pwin_from_obs(
+                                    self.model,
+                                    cx_t,
+                                    amp=use_amp,
+                                    value_source=self.value_source,
+                                    critic_is_pwin=self.critic_is_pwin,
+                                    seed_folds=sf_alive,
+                                    critic_fold_models=self.critic_fold_models,
+                                )
+                            else:
+                                c_pwin_t = extract_pwin(
+                                    self.model,
+                                    c_glob_h[:, 0],
+                                    c_val_t,
+                                    value_source=self.value_source,
+                                    critic_is_pwin=self.critic_is_pwin,
+                                )
                         c_pwin_np = c_pwin_t.float().cpu().numpy()
                         c_lp_np = c_lp_a.float().cpu().numpy()
                     else:
@@ -1690,17 +2264,14 @@ class BatchedSearchEngine:
                             amp=use_amp,
                             value_source=self.value_source,
                             critic_is_pwin=self.critic_is_pwin,
+                            seed_folds=sf_alive,
+                            critic_fold_models=self.critic_fold_models,
                         ).float().cpu().numpy()
                         c_mask = None
                         c_lp_np = None
 
-                    sp_cap_off = self.gmap["shop_cap_ctx"][0] if "shop_cap_ctx" in self.gmap else -1
                     for loc_i, idx in enumerate(alive_idxs):
                         pv = float(c_pwin_np[loc_i])
-                        # Gentle Rust BuildPreview tie-breaker (`cap_next` + `cap_boss` clear prob)
-                        if sp_cap_off >= 0 and float(c_raw[loc_i, sp_cap_off]) > 0.5:
-                            p_clr = 0.5 * (float(c_raw[loc_i, sp_cap_off + 3]) + float(c_raw[loc_i, sp_cap_off + 6]))
-                            pv = min(1.0, pv + 0.02 * p_clr)
                         group_vals[eval_gids[idx]].append(pv)
                         child_scores[idx] = pv
                         if need_next_expand and eval_is_det_expandable[idx]:
@@ -1820,11 +2391,25 @@ class BatchedSearchEngine:
                         if skip_ci is not None and skip_ci not in finalists:
                             finalists.append(skip_ci)
                     self.shop_beam_verifications += 1
-                    horizon_b = 2 if is_bs_skip else self.shop_beam_verify_blinds
+                    st_b0, prog_b0, on_deck_b0, _ = _blind_progress(raw_np[gi], self._sc_off)
+                    root_in_shop_b = st_b0 in (3, 4, 5, 6, 7, 8)
+                    bt_off_b = self.gmap["blind_tags"][0] if "blind_tags" in self.gmap else -1
+                    if root_in_shop_b:
+                        tgt_prog_b = prog_b0 + self.shop_beam_verify_blinds
+                    else:
+                        rem_boss_b = max(1, 4 - max(1, min(3, on_deck_b0)))
+                        if on_deck_b0 == 1 and bt_off_b >= 0 and not has_utility_reorder_opp(raw_np[gi], self.gmap):
+                            tag_id_b = int(round(float(raw_np[gi, bt_off_b])))
+                            tgt_prog_b = prog_b0 + rem_boss_b if (tag_id_b in _BOSS_DELAYED_TAG_IDS) else prog_b0 + 2
+                        else:
+                            tgt_prog_b = prog_b0 + rem_boss_b
+                    max_st_b = 110 if is_bs_skip else min(self.shop_max_steps, 45 * self.shop_beam_verify_blinds + 15)
                     for ci in finalists:
                         cand = cands[ci]
+                        forbid_skip_b = bool(root_in_shop_b or cand.action != _SKIP_BLIND_ID)
+                        shop_s0_b = 1 if (root_in_shop_b and cand.action not in (_END_SHOP_ID, _SKIP_PACK_ID)) else 0
                         for w in range(self.shop_beam_verify_worlds):
-                            ws = _world_seed(game_ids[gi], decision_ids[gi], w, 991 + ci)
+                            ws = _world_seed(game_ids[gi], decision_ids[gi], w, 991)
                             verify_tasks.append(
                                 _RolloutTask(
                                     game_slot=k,
@@ -1834,8 +2419,14 @@ class BatchedSearchEngine:
                                     world_idx=w,
                                     world_seed=ws,
                                     mode="shop",
-                                    max_steps=48,
-                                    shop_horizon_blinds=horizon_b,
+                                    max_steps=max_st_b,
+                                    shop_horizon_blinds=self.shop_beam_verify_blinds,
+                                    prog_0=prog_b0,
+                                    target_prog=tgt_prog_b,
+                                    forbid_first_skip=forbid_skip_b,
+                                    root_in_shop=root_in_shop_b,
+                                    shop_steps=shop_s0_b,
+                                    game_id=int(game_ids[gi]),
                                 )
                             )
                 if verify_tasks:
@@ -1975,6 +2566,357 @@ class BatchedSearchEngine:
                 self.model.len_buckets = prev_buckets
             for ev in owned_envs:
                 ev.close()
+
+    @torch.no_grad()
+    def _run_macro_vine_batch(
+        self,
+        envs: Sequence[BalatroEnv],
+        st_list: Sequence[tuple[Any, ...]],
+        game_ids: Sequence[int],
+        decision_ids: Sequence[int],
+        macro_gi: list[int],
+        raw_np: np.ndarray,
+        mask_np: np.ndarray,
+        spec_np: np.ndarray,
+        hctx_np: np.ndarray,
+        probs_np: np.ndarray,
+        lp_np: np.ndarray,
+        pwin_np: np.ndarray,
+        greedy_a_np: np.ndarray,
+        g_pk_np: np.ndarray,
+        x_t: torch.Tensor,
+        spec_t: torch.Tensor,
+        hctx_t: torch.Tensor,
+        hand_h: torch.Tensor,
+        glob_h: torch.Tensor,
+        hand_info: tuple[torch.Tensor, ...],
+        joker_h: torch.Tensor,
+        *,
+        use_amp: bool,
+    ) -> list[SearchResult]:
+        """Step E: +H-Ante / Full-Run CRN Macro Search across top macro arms on pivotal Shop/Pack/BlindSelect states."""
+        n_m = len(macro_gi)
+        prev_buckets = getattr(self.model, "len_buckets", 1)
+        has_folds = getattr(self.model, "critic_folds", None) is not None
+        try:
+            root_cands: list[list[MacroCandidate]] = [[] for _ in range(n_m)]
+            dec_rows: list[int] = []
+            dec_aids: list[int] = []
+            dec_meta: list[tuple[int, int]] = []
+
+            for k, gi in enumerate(macro_gi):
+                self.total_searches += 1
+                self.shop_searches += 1
+                ga = int(greedy_a_np[gi])
+                aids = self._select_shop_beam_actions(
+                    mask_np[gi],
+                    lp_np[gi],
+                    raw_np[gi],
+                    self.gmap,
+                    beam_width=self.macro_search_arms,
+                    greedy_a=ga,
+                    is_root=True,
+                )
+                for aid in aids:
+                    dec_rows.append(gi)
+                    dec_aids.append(aid)
+                    dec_meta.append((k, aid))
+
+            if dec_rows:
+                r_idx = torch.tensor(dec_rows, device=self.device, dtype=torch.long)
+                a_dec = torch.tensor(dec_aids, device=self.device, dtype=torch.long)
+                pk_d, sp_d, pm_d = decode_greedy_picks_batch(
+                    self.model,
+                    a_dec,
+                    spec_t.index_select(0, r_idx),
+                    hctx_t.index_select(0, r_idx),
+                    hctx_np[np.asarray(dec_rows, dtype=np.int64)],
+                    hand_h.index_select(0, r_idx),
+                    glob_h.index_select(0, r_idx),
+                    tuple(t.index_select(0, r_idx) for t in hand_info),
+                    joker_h.index_select(0, r_idx),
+                    obs_t=x_t.index_select(0, r_idx),
+                    amp=use_amp,
+                )
+                pk_d_np = pk_d.cpu().numpy()
+                sp_d_np = sp_d.cpu().numpy()
+                pm_d_np = pm_d.cpu().numpy()
+                for row_i, (k, aid) in enumerate(dec_meta):
+                    pks = tuple(int(p) for p in pk_d_np[row_i] if int(p) >= 0)
+                    root_cands[k].append(
+                        MacroCandidate(
+                            action=aid,
+                            picks=pks,
+                            sel_spec=tuple(int(x) for x in sp_d_np[row_i]),
+                            pick_masks=tuple(int(x) for x in pm_d_np[row_i]),
+                        )
+                    )
+
+            tasks: list[tuple[int, int, int, int, int, int]] = []
+            for k, gi in enumerate(macro_gi):
+                start_ante = int(st_list[gi][1])
+                tgt_ante = (start_ante + self.macro_search_horizon_antes) if self.macro_search_horizon_antes > 0 else 99
+                gid_i = int(game_ids[gi])
+                did_i = int(decision_ids[gi])
+                for ci in range(len(root_cands[k])):
+                    for w in range(self.macro_search_worlds):
+                        ws = _world_seed(gid_i, did_i, w, 777)
+                        tasks.append((k, ci, gi, ws, tgt_ante, gid_i))
+
+            q_sums: list[list[float]] = [[0.0] * len(root_cands[k]) for k in range(n_m)]
+            q_cnts: list[list[int]] = [[0] * len(root_cands[k]) for k in range(n_m)]
+
+            if tasks:
+                vec = self._ensure_vec(min(self.max_workers, len(tasks)))
+                cap = vec.n
+                slot_meta: list[list[Any] | None] = [None] * cap
+                free_slots = list(range(cap))
+                cursor = 0
+                max_vine_steps = 450 if self.macro_search_horizon_antes == 0 else (160 * self.macro_search_horizon_antes)
+                pending_leaves: list[tuple[int, int, int, np.ndarray, np.ndarray]] = []
+
+                def flush_vine_leaves() -> None:
+                    if not pending_leaves:
+                        return
+                    self.total_leaf_evals += len(pending_leaves)
+                    raw_l = torch.from_numpy(np.stack([x[3] for x in pending_leaves], axis=0)).to(self.device)
+                    sel_l = torch.from_numpy(np.stack([x[4] for x in pending_leaves], axis=0)).to(self.device)
+                    obs_l = torch.cat([raw_l, sel_l], dim=1)
+                    sf_leaf = (
+                        torch.tensor([x[2] for x in pending_leaves], device=self.device, dtype=torch.long)
+                        if (has_folds or self.critic_fold_models)
+                        else None
+                    )
+                    pwin_t = predict_pwin_from_obs(
+                        self.model,
+                        obs_l,
+                        amp=use_amp,
+                        value_source=self.value_source,
+                        critic_is_pwin=self.critic_is_pwin,
+                        seed_folds=sf_leaf,
+                        critic_fold_models=self.critic_fold_models,
+                    )
+                    pv_np = pwin_t.float().cpu().numpy()
+                    for idx_p, (k_p, ci_p, _, _, _) in enumerate(pending_leaves):
+                        q_sums[k_p][ci_p] += float(pv_np[idx_p])
+                        q_cnts[k_p][ci_p] += 1
+                    pending_leaves.clear()
+
+                while cursor < len(tasks) or any(m is not None for m in slot_meta):
+                    if free_slots and cursor < len(tasks):
+                        load_idx: list[int] = []
+                        load_envs: list[BalatroEnv] = []
+                        load_seeds: list[int] = []
+                        while free_slots and cursor < len(tasks):
+                            s_i = free_slots.pop()
+                            k_t, ci_t, gi_t, ws_t, tgt_a, gid_t = tasks[cursor]
+                            cand = root_cands[k_t][ci_t]
+                            cursor += 1
+                            slot_meta[s_i] = [k_t, ci_t, gi_t, tgt_a, gid_t, 0, True, cand.action, cand.picks, -1]
+                            load_idx.append(s_i)
+                            load_envs.append(envs[gi_t])
+                            load_seeds.append(ws_t)
+                        vec.load_slots(load_idx, load_envs, load_seeds)
+
+                    active_slots = [i for i, m in enumerate(slot_meta) if m is not None]
+                    if not active_slots:
+                        break
+
+                    a_np = np.zeros(cap, dtype=np.int32)
+                    pk_np = np.full((cap, 5), -1, dtype=np.int32)
+                    cont_slots: list[int] = []
+                    obs_buf = vec.obs_buffer
+                    vec_masks = vec._masks.view(bool)
+
+                    for i in active_slots:
+                        sm = slot_meta[i]
+                        assert sm is not None
+                        if sm[6]:
+                            a_np[i] = int(sm[7])
+                            for k_p, pv in enumerate(sm[8][:5]):
+                                pk_np[i, k_p] = pv
+                            sm[6] = False
+                            sm[9] = int(sm[7])
+                        else:
+                            cont_slots.append(i)
+
+                    if cont_slots:
+                        if hasattr(self.model, "len_buckets"):
+                            self.model.len_buckets = 1 if len(cont_slots) <= 64 else prev_buckets
+                        c_arr = np.asarray(cont_slots, dtype=np.int64)
+                        mask_c = vec_masks[c_arr].copy()
+                        for loc, s_i in enumerate(cont_slots):
+                            sm = slot_meta[s_i]
+                            if sm is not None and sm[9] == _REORDER_ID and int(mask_c[loc].sum()) > 1:
+                                mask_c[loc, _REORDER_ID] = False
+                        obs_c = torch.cat(
+                            [
+                                torch.from_numpy(obs_buf[c_arr]).to(self.device),
+                                torch.from_numpy(vec._sel[c_arr]).to(self.device),
+                            ],
+                            dim=1,
+                        )
+                        m_c_t = torch.from_numpy(mask_c).to(self.device)
+                        spec_c_t = torch.from_numpy(vec._specs[c_arr]).to(self.device).long()
+                        hctx_c_np = vec._hctx[c_arr]
+                        hctx_c_t = torch.from_numpy(hctx_c_np).to(self.device)
+                        acts_c, _, _, pks_c, _, _ = self.model.act(
+                            obs_c,
+                            m_c_t,
+                            spec_c_t,
+                            hctx_c_t,
+                            hctx_np=hctx_c_np,
+                            amp=use_amp,
+                            pick_fn=self.net.pick_roll,
+                            greedy=True,
+                        )
+                        acts_c_np = acts_c.cpu().numpy()
+                        pks_c_np = pks_c.cpu().numpy()
+                        combat_mask_arr = np.zeros(cap, dtype=np.uint8)
+                        for loc, s_i in enumerate(cont_slots):
+                            a_np[s_i] = int(acts_c_np[loc])
+                            pk_np[s_i] = pks_c_np[loc]
+                            sm = slot_meta[s_i]
+                            if sm is not None:
+                                sm[9] = int(acts_c_np[loc])
+                            if self.combat_solver and self._sc_off is not None and int(np.argmax(obs_buf[s_i, self._sc_off : self._sc_off + 10])) == 1:
+                                combat_mask_arr[s_i] = 1
+                        if self.combat_solver and combat_mask_arr.any():
+                            vec.apply_combat_solver(
+                                a_np,
+                                pk_np,
+                                combat_mask_arr,
+                                full_combat=self.full_combat,
+                                fast_guard=True,
+                            )
+
+                    self.total_rollout_steps += len(active_slots)
+                    o, _, term, trunc, info = vec.step(a_np, pk_np)
+                    statuses = vec.game_statuses()
+                    obs_buf = vec.obs_buffer
+
+                    for i in active_slots:
+                        sm = slot_meta[i]
+                        assert sm is not None
+                        sm[5] += 1
+                        k_t, ci_t, _, tgt_a, gid_t, steps_t = int(sm[0]), int(sm[1]), int(sm[2]), int(sm[3]), int(sm[4]), int(sm[5])
+                        is_done = bool(term[i] or trunc[i])
+                        if is_done:
+                            won = bool(info["won"][i])
+                            q_sums[k_t][ci_t] += 1.0 if won else 0.0
+                            q_cnts[k_t][ci_t] += 1
+                            slot_meta[i] = None
+                            free_slots.append(i)
+                            continue
+                        st_s, ante_s, _, _, _, rwon_s, term_s = statuses[i]
+                        if rwon_s or ante_s > 8:
+                            q_sums[k_t][ci_t] += 1.0
+                            q_cnts[k_t][ci_t] += 1
+                            slot_meta[i] = None
+                            free_slots.append(i)
+                            continue
+                        if term_s:
+                            q_cnts[k_t][ci_t] += 1
+                            slot_meta[i] = None
+                            free_slots.append(i)
+                            continue
+                        if (ante_s >= tgt_a and st_s == "Shop") or steps_t >= max_vine_steps:
+                            pending_leaves.append((k_t, ci_t, gid_t, obs_buf[i].copy(), o["selection"][i].copy()))
+                            slot_meta[i] = None
+                            free_slots.append(i)
+                    if len(pending_leaves) >= 128:
+                        flush_vine_leaves()
+                flush_vine_leaves()
+
+            out_results: list[SearchResult] = []
+            for k, gi in enumerate(macro_gi):
+                cands = root_cands[k]
+                ga = int(greedy_a_np[gi])
+                greedy_pks = [int(p) for p in g_pk_np[gi] if int(p) >= 0]
+                if not cands:
+                    p_vec = np.where(mask_np[gi], probs_np[gi], 0.0).astype(np.float32)
+                    s_p = float(p_vec.sum())
+                    if s_p > 0.0:
+                        p_vec /= s_p
+                    out_results.append(
+                        SearchResult(
+                            action=ga,
+                            picks=greedy_pks,
+                            sel_spec=np.zeros((4,), dtype=np.int32),
+                            pick_masks=np.zeros((5,), dtype=np.int32),
+                            pi_improved=p_vec,
+                            q_root=float(pwin_np[gi]),
+                            v_prior=float(pwin_np[gi]),
+                            conf=float(probs_np[gi, ga]),
+                            used_search=False,
+                            overrode_greedy=False,
+                            top3_str=_format_top3(probs_np[gi], mask_np[gi]),
+                        )
+                    )
+                    continue
+
+                cand_q = [
+                    (q_sums[k][ci] / q_cnts[k][ci]) if q_cnts[k][ci] > 0 else float(pwin_np[gi])
+                    for ci in range(len(cands))
+                ]
+                cand_n = [int(q_cnts[k][ci]) for ci in range(len(cands))]
+                greedy_ci = next((ci for ci, c in enumerate(cands) if c.action == ga), 0)
+                best_ci = max(range(len(cands)), key=lambda ci: (cand_q[ci], lp_np[gi, cands[ci].action]))
+                req_margin = 0.025 if cands[best_ci].action == _SKIP_BLIND_ID else 0.012
+                if best_ci != greedy_ci and cand_q[best_ci] < cand_q[greedy_ci] + req_margin:
+                    best_ci = greedy_ci
+                chosen = cands[best_ci]
+                overrode = (chosen.action != ga) or (list(chosen.picks) != greedy_pks)
+                if chosen.action != ga:
+                    self.overrides += 1
+
+                visited_acts = np.asarray([c.action for c in cands], dtype=np.int64)
+                pi_imp = improved_policy_from_q(
+                    lp_np[gi],
+                    mask_np[gi],
+                    float(pwin_np[gi]),
+                    visited_acts,
+                    cand_q,
+                    cand_n,
+                    c_visit=self.c_visit,
+                    c_scale=self.c_scale,
+                    prior_mix=self.lp_prior_mix,
+                    q_span_floor=self.q_span_floor,
+                )
+                pos_kl = mask_np[gi] & (pi_imp > 1e-12)
+                kl_val = (
+                    float(np.clip(np.sum(pi_imp[pos_kl].astype(np.float64) * (np.log(pi_imp[pos_kl].astype(np.float64)) - np.maximum(-30.0, lp_np[gi][pos_kl].astype(np.float64)))), 0.0, 20.0))
+                    if pos_kl.any()
+                    else 0.0
+                )
+                total_evals = sum(cand_n)
+                out_results.append(
+                    SearchResult(
+                        action=int(chosen.action),
+                        picks=list(chosen.picks),
+                        sel_spec=np.asarray(chosen.sel_spec, dtype=np.int32),
+                        pick_masks=np.asarray(chosen.pick_masks, dtype=np.int32),
+                        pi_improved=pi_imp,
+                        q_root=float(cand_q[best_ci]),
+                        v_prior=float(pwin_np[gi]),
+                        conf=float(probs_np[gi, chosen.action]),
+                        used_search=True,
+                        overrode_greedy=overrode,
+                        cand_count=len(cands),
+                        worlds_evaluated=total_evals,
+                        top3_str=_format_top3(probs_np[gi], mask_np[gi]),
+                        note=f"macro_vine(H={self.macro_search_horizon_antes},A={len(cands)},W={self.macro_search_worlds}) q={cand_q[best_ci]:.3f} (v={pwin_np[gi]:.3f})",
+                        kl_prior=kl_val,
+                        distill_action=int(chosen.action),
+                        distill_picks=list(chosen.picks),
+                        distill_sel_spec=np.asarray(chosen.sel_spec, dtype=np.int32),
+                        distill_pick_masks=np.asarray(chosen.pick_masks, dtype=np.int32),
+                    )
+                )
+            return out_results
+        finally:
+            if hasattr(self.model, "len_buckets"):
+                self.model.len_buckets = prev_buckets
 
 
 def _format_top3(probs_1d: np.ndarray, mask_1d: np.ndarray) -> str:
@@ -2503,14 +3445,14 @@ def evaluate_batched_search(
     decks: Sequence[str] = DECKS,
     seed: int = 200_000,
     batch_games: int = 128,
-    max_workers: int = 1024,
+    max_workers: int = 512,
     search_rounds: bool = True,
     search_shops: bool = True,
     shop_beam: bool = False,
     shop_beam_width: int = 6,
     shop_beam_depth: int = 2,
     shop_beam_worlds: int = 4,
-    shop_beam_round_gate: bool = True,
+    shop_beam_round_gate: bool = False,
     shop_beam_verify_finalists: int = 3,
     shop_beam_verify_worlds: int = 3,
     shop_beam_verify_blinds: int = 1,
@@ -2518,20 +3460,33 @@ def evaluate_batched_search(
     gumbel_m: int = 10,
     round_sim_budget: int = 48,
     shop_sim_budget: int = 64,
-    shop_horizon_blinds: int = 2,
+    shop_horizon_blinds: int = 1,
+    shop_kl_tau: float = 0.08,
+    shop_kl_top_k: int = 3,
+    shop_kl_depth: int = 1,
+    shop_conf_thresh: float = 0.80,
     samples: int = 4,
     max_steps: int = 2000,
     reorder_mask: bool = True,
     threads: int = 16,
     amp: bool = True,
     critic_is_pwin: bool = False,
+    critic_fold_models: Sequence[Any] | None = None,
+    risk_gate: bool = True,
     lp_prior_mix: float = 0.005,
     q_span_floor: float = 0.0,
     c_scale: float = 2.0,
     min_worlds: int = 4,
+    max_final_worlds: int = 8,
     combat_solver: bool = False,
     full_combat: bool = False,
     combat_weights: bool = False,
+    macro_vine_search: bool = False,
+    macro_search_max_ante: int = 5,
+    macro_search_arms: int = 4,
+    macro_search_worlds: int = 8,
+    macro_search_horizon_antes: int = 3,
+    macro_search_ent_thresh: float = 0.35,
 ) -> dict[str, Any]:
     """High-throughput multiplexed search benchmark over `episodes` full games (15 decks balanced)."""
     t0 = time.perf_counter()
@@ -2540,7 +3495,7 @@ def evaluate_batched_search(
     eng = BatchedSearchEngine(
         net,
         device,
-        max_workers=max_workers,
+        max_workers=max(64, int(max_workers)),
         threads=threads,
         amp=amp,
         reorder_mask=reorder_mask,
@@ -2559,17 +3514,29 @@ def evaluate_batched_search(
         round_sim_budget=round_sim_budget,
         shop_sim_budget=shop_sim_budget,
         shop_horizon_blinds=shop_horizon_blinds,
+        shop_kl_tau=shop_kl_tau,
+        shop_kl_top_k=shop_kl_top_k,
+        shop_kl_depth=shop_kl_depth,
+        shop_conf_thresh=shop_conf_thresh,
         round_samples=samples,
         min_worlds=min_worlds,
+        max_final_worlds=max_final_worlds,
         c_scale=c_scale,
-        risk_gate=True,
+        risk_gate=risk_gate,
         use_gumbel_noise=False,
         critic_is_pwin=critic_is_pwin,
+        critic_fold_models=critic_fold_models,
         lp_prior_mix=lp_prior_mix,
         q_span_floor=q_span_floor,
         combat_solver=combat_solver,
         full_combat=full_combat,
         combat_weights=combat_weights,
+        macro_vine_search=macro_vine_search,
+        macro_search_max_ante=macro_search_max_ante,
+        macro_search_arms=macro_search_arms,
+        macro_search_worlds=macro_search_worlds,
+        macro_search_horizon_antes=macro_search_horizon_antes,
+        macro_search_ent_thresh=macro_search_ent_thresh,
         seed=seed,
     )
 
@@ -2586,6 +3553,8 @@ def evaluate_batched_search(
     next_gi = 0
 
     try:
+        from tqdm import tqdm
+
         for slot in range(n_conc):
             dk = decks_list[next_gi % len(decks_list)]
             ev = BalatroEnv(
@@ -2613,59 +3582,74 @@ def evaluate_batched_search(
         rerolls_tot = 0
         reorders_tot = 0
         generic_play_lethal_misses = 0
+        done_games = 0
+        wins_live = 0
         tc_off = eng.gmap["tactical_ctx"][0] if "tactical_ctx" in eng.gmap else -1
-        while active_slots:
-            sub_envs = [envs[s] for s in active_slots]
-            sub_infs = [infos[s] for s in active_slots]
-            sub_gids = [game_ids[s] for s in active_slots]
-            sub_dids = [dec_ids[s] for s in active_slots]
+        pbar = tqdm(total=episodes, desc=f"Eval Search (S{stake})", unit="game", dynamic_ncols=True)
+        try:
+            while active_slots:
+                sub_envs = [envs[s] for s in active_slots]
+                sub_infs = [infos[s] for s in active_slots]
+                sub_gids = [game_ids[s] for s in active_slots]
+                sub_dids = [dec_ids[s] for s in active_slots]
 
-            sres_list = eng.search_batch(sub_envs, sub_infs, sub_gids, sub_dids)
-            next_active: list[int] = []
-            for s, sres in zip(active_slots, sres_list):
-                dec_ids[s] += 1
-                pre_mask = infos[s]["action_mask"]
-                pre_lethal = bool(tc_off >= 0 and float(envs[s].obs_buffer[tc_off]) > 0.5)
-                if bool(pre_mask[_SKIP_BLIND_ID]) and bool(pre_mask[_SELECT_BLIND_ID]):
-                    skip_opps += 1
-                    if sres.action == _SKIP_BLIND_ID:
-                        skip_blinds += 1
-                if sres.action == _REROLL_ID:
-                    rerolls_tot += 1
-                elif sres.action == _REORDER_ID:
-                    reorders_tot += 1
-                _, _, term, trunc, inf = envs[s].step((sres.action, sres.picks))
-                if pre_lethal and sres.action == _PLAY_ID and int(inf.get("blinds", 0)) == 0:
-                    generic_play_lethal_misses += 1
-                rnd = int(inf.get("round", prev_rounds[s]))
-                if rnd > prev_rounds[s]:
-                    ep_blinds[s] += rnd - prev_rounds[s]
-                prev_rounds[s] = rnd
+                sres_list = eng.search_batch(sub_envs, sub_infs, sub_gids, sub_dids)
+                next_active: list[int] = []
+                batch_fin = 0
+                for s, sres in zip(active_slots, sres_list):
+                    dec_ids[s] += 1
+                    pre_mask = infos[s]["action_mask"]
+                    pre_lethal = bool(tc_off >= 0 and float(envs[s].obs_buffer[tc_off]) > 0.5)
+                    if bool(pre_mask[_SKIP_BLIND_ID]) and bool(pre_mask[_SELECT_BLIND_ID]):
+                        skip_opps += 1
+                        if sres.action == _SKIP_BLIND_ID:
+                            skip_blinds += 1
+                    if sres.action == _REROLL_ID:
+                        rerolls_tot += 1
+                    elif sres.action == _REORDER_ID:
+                        reorders_tot += 1
+                    _, _, term, trunc, inf = envs[s].step((sres.action, sres.picks))
+                    if pre_lethal and sres.action == _PLAY_ID and int(inf.get("blinds", 0)) == 0:
+                        generic_play_lethal_misses += 1
+                    rnd = int(inf.get("round", prev_rounds[s]))
+                    if rnd > prev_rounds[s]:
+                        ep_blinds[s] += rnd - prev_rounds[s]
+                    prev_rounds[s] = rnd
 
-                if term or trunc:
-                    dk = ep_decks[s]
-                    ds = per_deck[dk]
-                    ds["games"] += 1.0
-                    ds["wins"] += 1.0 if bool(inf.get("won", False)) else 0.0
-                    ds["ante_sum"] += float(inf.get("ante", 1))
-                    ds["blinds_sum"] += float(ep_blinds[s])
+                    if term or trunc:
+                        done_games += 1
+                        batch_fin += 1
+                        won_f = bool(inf.get("won", False))
+                        if won_f:
+                            wins_live += 1
+                        dk = ep_decks[s]
+                        ds = per_deck[dk]
+                        ds["games"] += 1.0
+                        ds["wins"] += 1.0 if won_f else 0.0
+                        ds["ante_sum"] += float(inf.get("ante", 1))
+                        ds["blinds_sum"] += float(ep_blinds[s])
 
-                    if next_gi < episodes:
-                        ndk = decks_list[next_gi % len(decks_list)]
-                        envs[s].set_deck(ndk, stake)
-                        _, ninf = envs[s].reset(seed=int(seed) + next_gi)
-                        infos[s] = ninf
-                        game_ids[s] = next_gi
-                        dec_ids[s] = 0
-                        ep_decks[s] = ndk
-                        prev_rounds[s] = 0
-                        ep_blinds[s] = 0
-                        next_gi += 1
+                        if next_gi < episodes:
+                            ndk = decks_list[next_gi % len(decks_list)]
+                            envs[s].set_deck(ndk, stake)
+                            _, ninf = envs[s].reset(seed=int(seed) + next_gi)
+                            infos[s] = ninf
+                            game_ids[s] = next_gi
+                            dec_ids[s] = 0
+                            ep_decks[s] = ndk
+                            prev_rounds[s] = 0
+                            ep_blinds[s] = 0
+                            next_gi += 1
+                            next_active.append(s)
+                    else:
+                        infos[s] = inf
                         next_active.append(s)
-                else:
-                    infos[s] = inf
-                    next_active.append(s)
-            active_slots = next_active
+                active_slots = next_active
+                if batch_fin:
+                    pbar.update(batch_fin)
+                    pbar.set_postfix_str(f"win={wins_live / done_games:.1%} act={len(active_slots)} ro={reorders_tot}", refresh=False)
+        finally:
+            pbar.close()
     finally:
         for ev in envs:
             ev.close()
@@ -2738,7 +3722,17 @@ def evaluate_with_search(
     shop_beam_verify_worlds: int = 3,
     shop_beam_verify_blinds: int = 1,
     lethal_verb_guard: bool = True,
-    shop_horizon_blinds: int = 2,
+    shop_horizon_blinds: int = 1,
+    shop_kl_tau: float = 0.08,
+    shop_kl_top_k: int = 3,
+    shop_kl_depth: int = 1,
+    shop_conf_thresh: float = 0.80,
+    min_worlds: int = 4,
+    max_final_worlds: int = 8,
+    c_scale: float = 2.0,
+    lp_prior_mix: float = 0.005,
+    risk_gate: bool = True,
+    search_rounds: bool = True,
     gumbel_m: int = 10,
     batched: bool = False,
     batch_games: int = 128,
@@ -2746,12 +3740,19 @@ def evaluate_with_search(
     threads: int = 16,
     amp: bool = True,
     critic_is_pwin: bool = False,
+    critic_fold_models: Sequence[Any] | None = None,
     combat_solver: bool = False,
     full_combat: bool = False,
     combat_weights: bool = False,
+    macro_vine_search: bool = False,
+    macro_search_max_ante: int = 5,
+    macro_search_arms: int = 4,
+    macro_search_worlds: int = 8,
+    macro_search_horizon_antes: int = 3,
+    macro_search_ent_thresh: float = 0.35,
 ) -> dict[str, Any]:
-    """Benchmarks lookahead search across `episodes` full games (dispatches batched Gumbel/Shop/Beam when requested)."""
-    if shop_beam or shop_search or batched:
+    """Benchmarks lookahead search across `episodes` full games (dispatches batched Gumbel/Shop/Beam/MacroVine when requested)."""
+    if shop_beam or shop_search or batched or macro_vine_search:
         return evaluate_batched_search(
             net,
             device,
@@ -2760,29 +3761,45 @@ def evaluate_with_search(
             decks=decks,
             seed=seed,
             batch_games=batch_games,
-            search_rounds=bool(shop_beam_rounds) if shop_beam else True,
+            search_rounds=bool(shop_beam_rounds) if shop_beam else (False if macro_vine_search else bool(search_rounds)),
             search_shops=bool(shop_search),
             shop_beam=bool(shop_beam),
             shop_beam_width=shop_beam_width,
             shop_beam_depth=shop_beam_depth,
             shop_beam_worlds=shop_beam_worlds,
-            shop_beam_round_gate=True,
+            shop_beam_round_gate=False,
             shop_beam_verify_finalists=shop_beam_verify_finalists,
             shop_beam_verify_worlds=shop_beam_verify_worlds,
             shop_beam_verify_blinds=shop_beam_verify_blinds,
             lethal_verb_guard=lethal_verb_guard,
             gumbel_m=gumbel_m,
             round_sim_budget=max(32, gate * 3),
-            shop_sim_budget=max(48, final * 2),
+            shop_sim_budget=max(32, final * 2),
             shop_horizon_blinds=shop_horizon_blinds,
+            shop_kl_tau=shop_kl_tau,
+            shop_kl_top_k=shop_kl_top_k,
+            shop_kl_depth=shop_kl_depth,
+            shop_conf_thresh=shop_conf_thresh,
+            min_worlds=min_worlds,
+            max_final_worlds=max_final_worlds,
+            c_scale=c_scale,
+            lp_prior_mix=lp_prior_mix,
+            risk_gate=risk_gate,
             samples=min(6, samples),
             reorder_mask=reorder_mask,
             threads=threads,
             amp=amp,
             critic_is_pwin=critic_is_pwin,
+            critic_fold_models=critic_fold_models,
             combat_solver=combat_solver,
             full_combat=full_combat,
             combat_weights=combat_weights,
+            macro_vine_search=macro_vine_search,
+            macro_search_max_ante=macro_search_max_ante,
+            macro_search_arms=macro_search_arms,
+            macro_search_worlds=macro_search_worlds,
+            macro_search_horizon_antes=macro_search_horizon_antes,
+            macro_search_ent_thresh=macro_search_ent_thresh,
         )
 
     t0 = time.perf_counter()

@@ -543,11 +543,31 @@ def hydrate_state_with_action_obs(
         and post_state is not None
         and action is not None
         and action.type
-        in (ActionType.BUY_CARD, ActionType.BUY_AND_USE, ActionType.OPEN_PACK, ActionType.REDEEM_VOUCHER)
+        in (
+            ActionType.BUY_CARD,
+            ActionType.BUY_AND_USE,
+            ActionType.OPEN_PACK,
+            ActionType.REDEEM_VOUCHER,
+            ActionType.USE_CONSUMABLE,
+            ActionType.SELL_CARD,
+            ActionType.NEXT_ROUND,
+        )
         and (
-            (not need_shop_cards and not state.shop_cards and (bool(post_state.shop_cards) or action.type in (ActionType.BUY_CARD, ActionType.BUY_AND_USE)))
-            or (not need_shop_vouchers and not state.shop_vouchers and (bool(post_state.shop_vouchers) or action.type == ActionType.REDEEM_VOUCHER))
-            or (not need_shop_packs and not state.shop_packs and (bool(post_state.shop_packs) or action.type == ActionType.OPEN_PACK))
+            (
+                not need_shop_cards
+                and not state.shop_cards
+                and (bool(post_state.shop_cards) or action.type in (ActionType.BUY_CARD, ActionType.BUY_AND_USE))
+            )
+            or (
+                not need_shop_vouchers
+                and not state.shop_vouchers
+                and (bool(post_state.shop_vouchers) or action.type == ActionType.REDEEM_VOUCHER)
+            )
+            or (
+                not need_shop_packs
+                and not state.shop_packs
+                and (bool(post_state.shop_packs) or action.type == ActionType.OPEN_PACK)
+            )
         )
     )
     need_pack = (
@@ -827,12 +847,14 @@ def _estimate_round_dollars(state: GameState) -> float:
     return float(max(0.0, dollars))
 
 
-def build_state_dump(state: GameState) -> dict[str, Any]:
+def build_state_dump(state: GameState, *, bosses_used: dict[str, int] | None = None) -> dict[str, Any]:
     """Converts a Python `GameState` into a valid `antezero_sim.Game.from_dump` JSON dict."""
     cache = get_cache()
     deck_key = DECK_TO_KEY.get(state.deck, "b_red")
     stake_int = STAKE_TO_INT.get(state.stake, 1)
     dump = cache.base_dump(deck_key, stake_int)
+    if bosses_used is not None:
+        dump["bosses_used"] = {str(k): int(v) for k, v in bosses_used.items() if k and int(v) > 0}
 
     # Determine canonical sim State name
     if state.location == Location.SELECT:
@@ -1311,7 +1333,7 @@ def _match_selected_hand_indices(state: GameState, selected: list[PlayingCard]) 
 class EncodedTransition:
     """Single validated transition ready for Behavior Cloning."""
 
-    x: np.ndarray            # float32 (8326,)
+    x: np.ndarray            # float32 (full_obs_dim,)
     mask: np.ndarray         # bool (152,)
     action: int              # 0..151
     specs: np.ndarray        # int32 (32, 3)
@@ -1321,6 +1343,7 @@ class EncodedTransition:
     ante: int
     action_name: str
     value_target: float
+    shop_clean: bool = True
 
 
 def compute_pick_masks(
@@ -1374,6 +1397,7 @@ def encode_step(
     sel_vmap: torch.Tensor,
     sel_ht: torch.Tensor,
     skip_forced: bool = True,
+    bosses_used: dict[str, int] | None = None,
 ) -> tuple[list[EncodedTransition], str | None]:
     """Converts `(pre_state, action)` into 0, 1, or 2 validated `EncodedTransition` steps.
 
@@ -1395,7 +1419,7 @@ def encode_step(
 
     working_state = hydrated
     if j_picks is not None:
-        dump_j = build_state_dump(hydrated)
+        dump_j = build_state_dump(hydrated, bosses_used=bosses_used)
         try:
             _, info_j = env.load_state_json(json.dumps(dump_j))
         except Exception as exc:
@@ -1411,6 +1435,12 @@ def encode_step(
                 sp_j, pm_j = compute_pick_masks(
                     sel_vmap, sel_ht, _ACT_REORDER_JOKERS, j_picks, info_j["sel_spec"], info_j["hand_ctx"]
                 )
+                obs_shop_meta = ((action.metadata or {}).get("observed_shop") or {})
+                is_shop_clean_j = bool(
+                    hydrated.location != Location.SHOP
+                    or hydrated.shop_cards
+                    or obs_shop_meta.get("cards")
+                )
                 transitions.append(
                     EncodedTransition(
                         x=env.full_obs.astype(np.float32),
@@ -1423,6 +1453,7 @@ def encode_step(
                         ante=int(hydrated.ante),
                         action_name=ACTIONS[_ACT_REORDER_JOKERS],
                         value_target=float(value_target),
+                        shop_clean=is_shop_clean_j,
                     )
                 )
                 # Mutate shallow copy of jokers so main action sees updated order
@@ -1432,7 +1463,7 @@ def encode_step(
                 working_state.inventory.jokers = [hydrated.inventory.jokers[i] for i in j_picks + rest]
 
     # 2. Main action
-    dump = build_state_dump(working_state)
+    dump = build_state_dump(working_state, bosses_used=bosses_used)
     try:
         _, info = env.load_state_json(json.dumps(dump))
     except Exception as exc:
@@ -1588,6 +1619,13 @@ def encode_step(
     # In RL, BalEnv::auto_advance skips states with a single parameter-free legal action.
     if skip_forced and int(mask_pre.sum()) <= 1 and int(sp_vec[0]) < 0:
         return transitions, None
+    obs_shop_meta = ((action.metadata or {}).get("observed_shop") or {})
+    is_shop_clean = bool(
+        working_state.location != Location.SHOP
+        or working_state.shop_cards
+        or obs_shop_meta.get("cards")
+        or (at == ActionType.NEXT_ROUND and working_state.shop_packs)
+    )
     transitions.append(
         EncodedTransition(
             x=x_pre,
@@ -1600,6 +1638,7 @@ def encode_step(
             ante=int(working_state.ante),
             action_name=ACTIONS[act_id],
             value_target=float(value_target),
+            shop_clean=is_shop_clean,
         )
     )
     return transitions, None

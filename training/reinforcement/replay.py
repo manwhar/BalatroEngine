@@ -48,6 +48,7 @@ class SearchReplayDataset:
         self.v_prior = torch.zeros(self.capacity, dtype=torch.float32)
         self.overrode = torch.zeros(self.capacity, dtype=torch.bool)
         self.actor_mask = torch.ones(self.capacity, dtype=torch.bool)
+        self.ep_seed = torch.full((self.capacity,), -1, dtype=torch.int64)
 
         self.priorities = np.zeros(self.capacity, dtype=np.float64)
         self.ptr = 0
@@ -89,6 +90,7 @@ class SearchReplayDataset:
         overrode: torch.Tensor | np.ndarray,
         priorities: np.ndarray | None = None,
         actor_mask: torch.Tensor | np.ndarray | None = None,
+        ep_seed: torch.Tensor | np.ndarray | None = None,
     ) -> int:
         """Inserts a batch of completed search-guided transitions into the ring buffer."""
         obs_t = torch.as_tensor(obs, dtype=torch.bfloat16).cpu()
@@ -127,6 +129,11 @@ class SearchReplayDataset:
             torch.ones(n, dtype=torch.bool)
             if actor_mask is None
             else torch.as_tensor(actor_mask, dtype=torch.bool).cpu()
+        )
+        self.ep_seed[idx_t] = (
+            torch.full((n,), -1, dtype=torch.int64)
+            if ep_seed is None
+            else torch.as_tensor(ep_seed, dtype=torch.int64).cpu()
         )
         self.priorities[idx] = prio
 
@@ -173,6 +180,7 @@ class SearchReplayDataset:
             "z_dlr": self.z_dlr[idx_t].to(device=device, non_blocking=True),
             "dlr_mask": self.dlr_mask[idx_t].to(device=device, non_blocking=True),
             "actor_mask": self.actor_mask[idx_t].to(device=device, non_blocking=True),
+            "ep_seed": self.ep_seed[idx_t].to(device=device, dtype=torch.long, non_blocking=True),
             "weights": torch.from_numpy(is_w).to(device=device, non_blocking=True),
         }
 
@@ -197,6 +205,7 @@ class SearchReplayDataset:
             "v_prior": self.v_prior[:n],
             "overrode": self.overrode[:n],
             "actor_mask": self.actor_mask[:n],
+            "ep_seed": self.ep_seed[:n],
             "priorities": self.priorities[:n],
             "size": n,
             "ptr": self.ptr,
@@ -236,6 +245,10 @@ class SearchReplayDataset:
             self.actor_mask[:n] = data["actor_mask"][src]
         else:
             self.actor_mask[:n].fill_(True)
+        if "ep_seed" in data:
+            self.ep_seed[:n] = data["ep_seed"][src].to(dtype=torch.int64)
+        else:
+            self.ep_seed[:n].fill_(-1)
         self.priorities[:n] = np.asarray(data["priorities"][src], dtype=np.float64)
         self.size = n
         self.ptr = n % self.capacity

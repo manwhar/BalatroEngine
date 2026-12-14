@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 from pathlib import Path
 import random
@@ -28,12 +29,17 @@ from game.balatro_models import ActionType, BlindName
 from game.trajectory_codec import _deserialize_initial_state, apply_delta, deserialize_delta
 
 from ..models.io import build_policy
-from ..sim.env import ACTIONS, BalatroEnv
-from ..sim.state_bridge import EncodedTransition, encode_step
+from ..sim.env import ACTIONS, BalatroEnv, DECKS, SEL_FEATURES, obs_layout
+from ..sim.state_bridge import BLIND_NAME_TO_KEY, DECK_TO_KEY, EncodedTransition, encode_step
 
-CACHE_SCHEMA_VERSION = 7
+CACHE_SCHEMA_VERSION = 8
 DEFAULT_TRAJECTORIES_DIR = Path("output/prod/trajectories")
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent / "cache"
+
+
+def _full_obs_dim() -> int:
+    _, obs_sz = obs_layout()
+    return int(obs_sz + len(SEL_FEATURES))
 
 ACTION_FAMILIES: tuple[str, ...] = (
     "PLAY_DECLARED",
@@ -132,7 +138,7 @@ _WORKER_HT: torch.Tensor | None = None
 def _get_worker_ctx() -> tuple[BalatroEnv, torch.Tensor, torch.Tensor]:
     global _WORKER_ENV, _WORKER_VMAP, _WORKER_HT
     if _WORKER_ENV is None:
-        _WORKER_ENV = BalatroEnv()
+        _WORKER_ENV = BalatroEnv(reorder_mask=True)
         net = build_policy(_WORKER_ENV.groups, "cpu", preset="d256", embed_from="", len_buckets=1)
         _WORKER_VMAP = net.model.sel_vmap
         _WORKER_HT = net.model.sel_ht
@@ -141,7 +147,7 @@ def _get_worker_ctx() -> tuple[BalatroEnv, torch.Tensor, torch.Tensor]:
 
 def _empty_vod_arrays() -> dict[str, np.ndarray]:
     return {
-        "x": np.zeros((0, 8326), dtype=np.float32),
+        "x": np.zeros((0, _full_obs_dim()), dtype=np.float32),
         "mask": np.zeros((0, len(ACTIONS)), dtype=np.bool_),
         "action": np.zeros((0,), dtype=np.int32),
         "specs": np.zeros((0, 32, 3), dtype=np.int32),
@@ -151,6 +157,8 @@ def _empty_vod_arrays() -> dict[str, np.ndarray]:
         "ante": np.zeros((0,), dtype=np.int32),
         "family_id": np.zeros((0,), dtype=np.int32),
         "value_target": np.zeros((0,), dtype=np.float32),
+        "shop_clean": np.zeros((0,), dtype=np.bool_),
+        "deck_id": np.zeros((0,), dtype=np.int32),
     }
 
 
@@ -227,8 +235,15 @@ def _compile_single_vod(args: tuple[str, str, bool]) -> CompiledVOD:
     clean_steps = 0
     skipped_steps = 0
     error_steps = 0
+    seen_bosses: dict[str, int] = {}
+    last_boss_ante = -1
 
     for idx, (pre, act, post) in enumerate(transitions_raw, 1):
+        if pre.boss_blind is not None and int(pre.ante) != last_boss_ante:
+            bkey = BLIND_NAME_TO_KEY.get(pre.boss_blind)
+            if bkey:
+                seen_bosses[bkey] = seen_bosses.get(bkey, 0) + 1
+            last_boss_ante = int(pre.ante)
         if act is None:
             continue
         if (act.metadata or {}).get("corrupted"):
@@ -242,6 +257,7 @@ def _compile_single_vod(args: tuple[str, str, bool]) -> CompiledVOD:
             value_target=suffix_returns[idx - 1],
             sel_vmap=sel_vmap,
             sel_ht=sel_ht,
+            bosses_used=dict(seen_bosses),
         )
         if err is not None:
             error_steps += 1
@@ -251,6 +267,8 @@ def _compile_single_vod(args: tuple[str, str, bool]) -> CompiledVOD:
         else:
             skipped_steps += 1
 
+    deck_key = DECK_TO_KEY.get(curr.deck, "b_red")
+    deck_idx = DECKS.index(deck_key) if deck_key in DECKS else 0
     if encoded:
         arrays = {
             "x": np.stack([t.x for t in encoded]).astype(np.float32),
@@ -263,6 +281,8 @@ def _compile_single_vod(args: tuple[str, str, bool]) -> CompiledVOD:
             "ante": np.array([t.ante for t in encoded], dtype=np.int32),
             "family_id": ACTION_TO_FAMILY_ID[np.array([t.action for t in encoded], dtype=np.int32)],
             "value_target": np.array([t.value_target for t in encoded], dtype=np.float32),
+            "shop_clean": np.array([bool(t.shop_clean) for t in encoded], dtype=np.bool_),
+            "deck_id": np.full((len(encoded),), deck_idx, dtype=np.int32),
         }
     else:
         arrays = _empty_vod_arrays()
@@ -314,6 +334,8 @@ class BCBatch:
     ante: torch.Tensor
     family_id: torch.Tensor
     value_target: torch.Tensor
+    shop_clean: torch.Tensor
+    deck_id: torch.Tensor
 
 
 class BCDataset:
@@ -324,9 +346,10 @@ class BCDataset:
         total = sum(v.num_samples for v in self.vods)
         self.n = total
         n_act = len(ACTIONS)
+        obs_dim = _full_obs_dim()
 
         pin = bool(pin_memory and torch.cuda.is_available())
-        self.x = torch.empty((total, 8326), dtype=torch.float32, pin_memory=pin)
+        self.x = torch.empty((total, obs_dim), dtype=torch.float32, pin_memory=pin)
         self.mask = torch.empty((total, n_act), dtype=torch.bool)
         self.action = torch.empty((total,), dtype=torch.long)
         self.picks = torch.empty((total, 5), dtype=torch.long)
@@ -335,6 +358,8 @@ class BCDataset:
         self.ante = torch.empty((total,), dtype=torch.long)
         self.family_id = torch.empty((total,), dtype=torch.long)
         self.value_target = torch.empty((total,), dtype=torch.float32)
+        self.shop_clean = torch.ones((total,), dtype=torch.bool)
+        self.deck_id = torch.zeros((total,), dtype=torch.long)
 
         off = 0
         for v in self.vods:
@@ -351,6 +376,10 @@ class BCDataset:
                 self.ante[off : off + m].copy_(torch.from_numpy(z["ante"].astype(np.int64)))
                 self.family_id[off : off + m].copy_(torch.from_numpy(z["family_id"].astype(np.int64)))
                 self.value_target[off : off + m].copy_(torch.from_numpy(z["value_target"]))
+                if "shop_clean" in z:
+                    self.shop_clean[off : off + m].copy_(torch.from_numpy(z["shop_clean"].astype(np.bool_)))
+                if "deck_id" in z:
+                    self.deck_id[off : off + m].copy_(torch.from_numpy(z["deck_id"].astype(np.int64)))
                 off += m
 
     def __len__(self) -> int:
@@ -369,6 +398,8 @@ class BCDataset:
             "ante",
             "family_id",
             "value_target",
+            "shop_clean",
+            "deck_id",
         ):
             t: torch.Tensor = getattr(self, name)
             tmp = bundle_dir / f"{prefix}_{name}.bin.tmp"
@@ -383,9 +414,10 @@ class BCDataset:
         obj.vods = []
         obj.n = int(n)
         n_act = len(ACTIONS)
+        obs_dim = _full_obs_dim()
         pin = bool(pin_memory and torch.cuda.is_available())
         specs: tuple[tuple[str, tuple[int, ...], torch.dtype, bool], ...] = (
-            ("x", (obj.n, 8326), torch.float32, pin),
+            ("x", (obj.n, obs_dim), torch.float32, pin),
             ("mask", (obj.n, n_act), torch.bool, False),
             ("action", (obj.n,), torch.long, False),
             ("picks", (obj.n, 5), torch.long, False),
@@ -394,6 +426,8 @@ class BCDataset:
             ("ante", (obj.n,), torch.long, False),
             ("family_id", (obj.n,), torch.long, False),
             ("value_target", (obj.n,), torch.float32, False),
+            ("shop_clean", (obj.n,), torch.bool, False),
+            ("deck_id", (obj.n,), torch.long, False),
         )
         for name, shape, dtype, use_pin in specs:
             t = torch.empty(shape, dtype=dtype, pin_memory=use_pin)
@@ -425,6 +459,8 @@ class BCDataset:
             ante=self.ante[idx_cpu].to(device, non_blocking=True),
             family_id=self.family_id[idx_cpu].to(device, non_blocking=True),
             value_target=self.value_target[idx_cpu].to(device, non_blocking=True),
+            shop_clean=self.shop_clean[idx_cpu].to(device, non_blocking=True),
+            deck_id=self.deck_id[idx_cpu].to(device, non_blocking=True),
         )
 
 
@@ -449,9 +485,9 @@ def _dataset_fingerprint(
     seed: int,
     max_runs: int | None,
 ) -> str:
-    """Computes a fast SHA-256 fingerprint over schema, split config, and trajectory mtimes/sizes."""
+    """Computes a fast SHA-256 fingerprint over schema, obs dim, reorder_mask, split config, and trajectories."""
     h = hashlib.sha256()
-    h.update(f"v={CACHE_SCHEMA_VERSION}|val={val_split:.6f}|seed={int(seed)}|max={max_runs}\n".encode("utf-8"))
+    h.update(f"v={CACHE_SCHEMA_VERSION}|obs={_full_obs_dim()}|rm=1|val={val_split:.6f}|seed={int(seed)}|max={max_runs}\n".encode("utf-8"))
     for p in tfiles:
         st = p.stat()
         h.update(f"{p.name}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
@@ -513,7 +549,7 @@ def build_bc_datasets(
         for t in tasks:
             compiled.append(_compile_single_vod(t))
     else:
-        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        with ProcessPoolExecutor(max_workers=n_workers, mp_context=multiprocessing.get_context("spawn")) as pool:
             futs = [pool.submit(_compile_single_vod, t) for t in tasks]
             for f in as_completed(futs):
                 compiled.append(f.result())

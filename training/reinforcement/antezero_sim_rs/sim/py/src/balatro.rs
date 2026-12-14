@@ -1088,6 +1088,16 @@ impl PyBalatroVecEnv {
 		Ok(())
 	}
 
+	/// Returns a standalone single-env snapshot cloned from slot `idx`.
+	fn snapshot_slot(&self, idx: usize) -> PyResult<PyBalatroEnv> {
+		let n = self.envs.len();
+		let env = self
+			.envs
+			.get(idx)
+			.ok_or_else(|| PyValueError::new_err(format!("slot index {idx} out of range 0..{n}")))?;
+		Ok(PyBalatroEnv { env: env.clone() })
+	}
+
 	/// Returns `(state_name, ante, round, chips, blind_chips, run_won, is_terminal)` for every slot.
 	fn game_statuses(&self) -> Vec<(&'static str, i32, i32, f64, f64, bool, bool)> {
 		self.envs.iter().map(BalEnv::status_tuple).collect()
@@ -1097,16 +1107,20 @@ impl PyBalatroVecEnv {
 	/// overriding `actions` (`(num_envs,)`) and `picks` (`(num_envs, 5)`) in-place when active
 	/// and `(action, picks)` genuinely changes. Set `full_combat=True` for full Regime A+B oracle
 	/// mode (Phase E2 teacher); default `False` uses policy-aligned surgical guards.
+	/// Set `fast_guard=True` to skip Ante `<= 2` CRN-24 discard simulation for high-throughput
+	/// vectorized rollouts while retaining utility swaps, `DNA`/`Sixth`, `h==1` lethal/rescue,
+	/// and `Trading Card` Disc-1.
+	///
 	/// Optional `weights` (`(num_envs, 6)` or `(num_envs, 8)` float64) supplies per-slot
 	/// neural critic `CombatEconWeights`.
 	///
 	/// If `active_slots` (`(num_envs,)` uint8/bool as u8) is supplied, skips slots whose
 	/// entry is `0` (already finished quota). Returns `(utility_swaps, plays, discards, reorders)`.
-	#[pyo3(signature = (actions, picks, active_slots = None, full_combat = false, weights = None))]
+	#[pyo3(signature = (actions, picks, active_slots = None, full_combat = false, weights = None, fast_guard = false))]
 	fn apply_combat_solver<'py>(
 		&self, py: Python<'py>, actions: &Bound<'py, PyArray1<i32>>,
 		picks: &Bound<'py, PyArray2<i32>>, active_slots: Option<PyReadonlyArray1<'py, u8>>,
-		full_combat: bool, weights: Option<PyReadonlyArray2<'py, f64>>,
+		full_combat: bool, weights: Option<PyReadonlyArray2<'py, f64>>, fast_guard: bool,
 	) -> PyResult<(usize, usize, usize, usize)> {
 		let n = self.envs.len();
 		let active_slice = active_slots
@@ -1151,7 +1165,7 @@ impl PyBalatroVecEnv {
 						pol_pk.copy_from_slice(pk_slot);
 						let row_w = w_spec.map(|(ws, cols)| &ws[i * cols..(i + 1) * cols]);
 						if let Some(dec) =
-							env.solve_combat_with_slice(*a_slot, Some(pol_pk), full_combat, row_w)
+							env.solve_combat_with_slice_mode(*a_slot, Some(pol_pk), full_combat, row_w, fast_guard)
 							&& (dec.action != *a_slot || dec.picks != pol_pk)
 						{
 							*a_slot = dec.action;
@@ -1184,6 +1198,91 @@ impl PyBalatroVecEnv {
 			}
 		}
 		Ok((utility_swaps, plays, discards, reorders))
+	}
+
+	/// Clones `(slot_indices[j])`, optionally resamples hidden state if `resample_seeds[j] > 0`,
+	/// steps `(actions[j], picks[j])` in parallel on Rayon without mutating live slots,
+	/// and writes post-step `(obs, sel, term, won)` rows for fast interior rollout probes.
+	#[expect(
+		clippy::too_many_arguments,
+		clippy::needless_pass_by_value,
+		reason = "PyO3 extracts numpy array views by value and writes preallocated output arrays"
+	)]
+	#[pyo3(signature = (slot_indices, actions, picks, obs, sel, term, won, resample_seeds = None))]
+	fn probe_children<'py>(
+		&self, py: Python<'py>, slot_indices: PyReadonlyArray1<'py, i32>,
+		actions: PyReadonlyArray1<'py, i32>, picks: PyReadonlyArray2<'py, i32>,
+		obs: &Bound<'py, PyArrayDyn<f32>>, sel: &Bound<'py, PyArrayDyn<f32>>,
+		term: &Bound<'py, PyArrayDyn<u8>>, won: &Bound<'py, PyArrayDyn<u8>>,
+		resample_seeds: Option<PyReadonlyArray1<'py, u64>>,
+	) -> PyResult<()> {
+		let p = slot_indices.shape().first().copied().unwrap_or(0);
+		let slot_s = input(&slot_indices, "slot_indices", &[p])?;
+		let act_s = input(&actions, "actions", &[p])?;
+		let pk_s = input(&picks, "picks", &[p, MAX_PICKS])?;
+		let rseed_s = resample_seeds
+			.as_ref()
+			.map(|s| input(s, "resample_seeds", &[p]))
+			.transpose()?;
+		let n = self.envs.len();
+		for &sl in slot_s {
+			if sl < 0 || (sl as usize) >= n {
+				return Err(PyValueError::new_err(format!(
+					"slot_indices entry {sl} out of range 0..{n}"
+				)));
+			}
+		}
+		if p == 0 {
+			return Ok(());
+		}
+		let mut obs_rw = borrow(obs.as_unbound(), py, &[p, OBS_SIZE])?;
+		let mut sel_rw = borrow(sel.as_unbound(), py, &[p, SEL_F])?;
+		let mut term_rw = borrow(term.as_unbound(), py, &[p])?;
+		let mut won_rw = borrow(won.as_unbound(), py, &[p])?;
+		let obs_out = slice(&mut obs_rw)?;
+		let sel_out = slice(&mut sel_rw)?;
+		let term_out = slice(&mut term_rw)?;
+		let won_out = slice(&mut won_rw)?;
+		let (pool, envs) = (&self.pool, &self.envs);
+
+		py.detach(|| {
+			pool.install(|| {
+				obs_out
+					.par_chunks_mut(OBS_SIZE)
+					.zip(sel_out.par_chunks_mut(SEL_F))
+					.zip(term_out.par_iter_mut())
+					.zip(won_out.par_iter_mut())
+					.zip(slot_s.par_iter())
+					.zip(act_s.par_iter())
+					.zip(pk_s.par_chunks(MAX_PICKS))
+					.enumerate()
+					.for_each(
+						|(j, ((((((o_row, s_row), t_out), w_out), &sl), &action), pk_row))| {
+							let rseed = rseed_s
+								.and_then(|rs| if rs[j] != 0 { Some(rs[j]) } else { None });
+							let mut child = envs[sl as usize].clone_resampled(rseed);
+							let k = pk_row.iter().take_while(|&&c| c >= 0).count();
+							let info = child.step_select(action, &pk_row[..k]);
+							let is_t = info.terminated != 0 || info.truncated != 0;
+							*t_out = u8::from(is_t);
+							*w_out = info.won;
+							if !is_t {
+								let mut dummy_mask = [0u8; N_ACTIONS];
+								let mut dummy_specs = [0i32; N_SEL_VERBS * 3];
+								let mut dummy_hctx = [0i32; HS_CTX];
+								child.write_all_obs(
+									o_row,
+									s_row,
+									&mut dummy_mask,
+									&mut dummy_specs,
+									&mut dummy_hctx,
+								);
+							}
+						},
+					);
+			});
+		});
+		Ok(())
 	}
 }
 

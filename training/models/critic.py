@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .layers import symlog
+from .layers import ZeroLinear, symlog
 
 
 def symexp(x: torch.Tensor) -> torch.Tensor:
@@ -193,4 +193,127 @@ class AuxiliaryHeads(nn.Module):
             total = total + 0.30 * surv_bce
             metrics["aux_surv_bce"] = float(surv_bce.detach().item())
         return total, metrics
+
+
+def make_hl_gauss_head(d: int, critic_type: str = "hl_gauss_pwin") -> HLGaussValueHead:
+    """Builds the canonical `HLGaussValueHead` matching `critic_type`."""
+    if critic_type == "hl_gauss_pwin":
+        return HLGaussValueHead(
+            d, n_bins=51, v_min=-0.06, v_max=1.06, sigma_ratio=0.75, use_symlog=False
+        )
+    return HLGaussValueHead(d)
+
+
+class _FoldCritic(nn.Module):
+    """Lightweight cross-attention readout on mid-trunk tokens + distributional head for one fold."""
+
+    def __init__(self, d: int, heads: int, critic_type: str = "hl_gauss_pwin") -> None:
+        super().__init__()
+        self.d = int(d)
+        self.h = int(heads)
+        self.dh = self.d // self.h
+        self.q = nn.Parameter(torch.randn(1, self.d) * 0.02)
+        self.norm_kv = nn.LayerNorm(self.d)
+        self.k_proj = nn.Linear(self.d, self.d)
+        self.v_proj = nn.Linear(self.d, self.d)
+        self.out_proj = ZeroLinear(self.d, self.d)
+        self.head = make_hl_gauss_head(self.d, critic_type=critic_type)
+
+    def forward_logits(
+        self, h_mid: torch.Tensor, pad: torch.Tensor, ro_base: torch.Tensor
+    ) -> torch.Tensor:
+        """Pools mid-trunk entity tokens `(B, L, d)` into residual `ro_e` and returns bin logits."""
+        bsz, seq_len, d = h_mid.shape
+        kv = self.norm_kv(h_mid)
+        k = self.k_proj(kv).view(bsz, seq_len, self.h, self.dh).transpose(1, 2)
+        v = self.v_proj(kv).view(bsz, seq_len, self.h, self.dh).transpose(1, 2)
+        q = self.q.view(1, 1, self.h, self.dh).expand(bsz, 1, self.h, self.dh).transpose(1, 2)
+        attn = F.scaled_dot_product_attention(q, k, v, attn_mask=~pad[:, None, None, :])
+        ro_delta = self.out_proj(attn.transpose(1, 2).reshape(bsz, d))
+        return self.head.forward_logits(ro_base.detach() + ro_delta)
+
+
+class CrossFittedCriticEnsemble(nn.Module):
+    """E-fold cross-fitted critic heads branched off mid-trunk layer `max(0, L - 2)`.
+
+    Each fold `e` is trained strictly out-of-fold (`seed_fold != e`) so search leaf evaluations
+    along seed `s` (fold `s % E`) never Goodhart an in-sample overfitted critic.
+    """
+
+    def __init__(
+        self,
+        d: int,
+        heads: int,
+        *,
+        n_folds: int = 4,
+        critic_type: str = "hl_gauss_pwin",
+    ) -> None:
+        super().__init__()
+        self.n_folds = max(2, int(n_folds))
+        self.critic_type = str(critic_type)
+        self.folds = nn.ModuleList(
+            [_FoldCritic(d, heads, critic_type=self.critic_type) for _ in range(self.n_folds)]
+        )
+
+    def forward_logits(
+        self, h_mid: torch.Tensor, pad: torch.Tensor, ro_base: torch.Tensor
+    ) -> torch.Tensor:
+        """Returns `(B, E, n_bins)` categorical critic logits across all folds."""
+        return torch.stack(
+            [f.forward_logits(h_mid, pad, ro_base) for f in self.folds], dim=1
+        )
+
+    def values_from_logits(self, fold_logits: torch.Tensor) -> torch.Tensor:
+        """Converts `(B, E, n_bins)` logits into expected scalar values `(B, E)`."""
+        probs = F.softmax(fold_logits.float(), dim=-1)
+        bv = self.folds[0].head.bin_values.to(device=fold_logits.device, dtype=torch.float32)
+        return (probs * bv[None, None, :]).sum(dim=-1)
+
+    def aggregate_oof(
+        self,
+        fold_values: torch.Tensor,
+        seed_folds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Averages fold values strictly out-of-fold when `seed_folds` (`0..E-1`) is provided."""
+        if seed_folds is None:
+            return fold_values.mean(dim=1)
+        e_idx = torch.arange(self.n_folds, device=fold_values.device, dtype=seed_folds.dtype)
+        oof = (seed_folds[:, None] % self.n_folds) != e_idx[None, :]
+        oof = torch.where(seed_folds[:, None] < 0, torch.ones_like(oof), oof)
+        oof_f = oof.float()
+        return (fold_values * oof_f).sum(dim=1) / oof_f.sum(dim=1).clamp(min=1.0)
+
+    def loss(
+        self,
+        fold_logits: torch.Tensor,
+        targets: torch.Tensor,
+        seed_folds: torch.Tensor,
+        weights: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, float]:
+        """Strict out-of-fold HL-Gauss cross-entropy (`grad == 0` when `seed_fold == e`).
+
+        Weights each active `(sample, fold)` pair by `1 / n_active_folds` so shared trunk gradient
+        magnitude matches a single un-replicated value head. Returns `(loss, mean_oof_brier)`.
+        """
+        tgt_probs = self.folds[0].head.target_probs(targets.float())  # (B, n_bins)
+        log_p = F.log_softmax(fold_logits.float(), dim=-1)  # (B, E, n_bins)
+        ce_be = -(tgt_probs[:, None, :] * log_p).sum(dim=-1)  # (B, E)
+
+        e_idx = torch.arange(self.n_folds, device=fold_logits.device, dtype=seed_folds.dtype)
+        oof = (seed_folds[:, None] % self.n_folds) != e_idx[None, :]
+        oof = torch.where(seed_folds[:, None] < 0, torch.ones_like(oof), oof)
+        oof_f = oof.float()
+        per_sample_ce = (ce_be * oof_f).sum(dim=1) / oof_f.sum(dim=1).clamp(min=1.0)
+
+        if weights is not None:
+            w = weights.float()
+            loss_t = (per_sample_ce * w).sum() / w.sum().clamp(min=1e-6)
+        else:
+            loss_t = per_sample_ce.mean()
+
+        with torch.no_grad():
+            v_oof = self.aggregate_oof(self.values_from_logits(fold_logits), seed_folds).clamp(0.0, 1.0)
+            oof_brier = float(((v_oof - targets.float()) ** 2).mean().item())
+        return loss_t, oof_brier
+
 

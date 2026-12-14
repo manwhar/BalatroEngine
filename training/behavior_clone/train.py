@@ -37,6 +37,24 @@ from .dataset import (
 TRAINING_DIR = Path(__file__).resolve().parent.parent
 
 
+_MACRO_FAMILY_NAMES: tuple[str, ...] = (
+    "SELECT_BLIND",
+    "SKIP_BLIND",
+    "REROLL_BOSS",
+    "BUY",
+    "BUY_USE",
+    "REROLL_SHOP",
+    "END_SHOP",
+    "REDEEM",
+    "OPEN_PACK",
+    "PICK_PACK",
+    "SKIP_PACK",
+    "SELL",
+    "USE_CONS",
+)
+_MACRO_FAM_ID_SET = frozenset(ACTION_FAMILIES.index(n) for n in _MACRO_FAMILY_NAMES)
+
+
 @dataclass
 class BCConfig:
     name: str = "default"
@@ -63,12 +81,93 @@ class BCConfig:
 
     label_smoothing: float = 0.02
     pick_weight: float = 1.0
+    macro_only: bool = False
+    deck_reweight: bool = False
+    slot_perm_aug: bool = False
+    early_stop_patience: int = 0
     bf16: bool = True
     len_buckets: int = 4
     eval_every: int = 5
     eval_episodes: int = 120
     eval_threads: int = 16
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _apply_slot_perm_aug(batch, groups, sel_vmap: torch.Tensor) -> None:
+    """In-place exact random slot permutation across Shop (0..7), Boosters (0..3), and Pack (0..7) slots."""
+    gmap = {name: (off, r, c) for name, off, r, c in groups}
+    if "shop" not in gmap:
+        return
+    dev = batch.x.device
+    bsz = batch.x.shape[0]
+    from ..sim.env import ACTION_INDEX
+
+    def _perm_slice(gname: str, perm: torch.Tensor) -> None:
+        if gname not in gmap:
+            return
+        off, rows, cols = gmap[gname]
+        sl = batch.x[:, off : off + rows * cols].reshape(bsz, rows, cols)
+        batch.x[:, off : off + rows * cols] = sl.gather(1, perm[:, :, None].expand(-1, -1, cols)).reshape(bsz, rows * cols)
+
+    # 1. Permute occupied shop card slots (0..7) preserving empty positions at the right
+    s_off, s_rows, s_cols = gmap["shop"]
+    shop_mat = batch.x[:, s_off : s_off + s_rows * s_cols].reshape(bsz, s_rows, s_cols)
+    occ_s = shop_mat[..., 0] > 0.5
+    rnd_s = torch.rand(bsz, s_rows, device=dev).masked_fill(~occ_s, 2.0)
+    inv_s = rnd_s.argsort(dim=1)  # inv_s[b, new_i] = old_i
+    fwd_s = inv_s.argsort(dim=1)  # fwd_s[b, old_i] = new_i
+    _perm_slice("shop", inv_s)
+    _perm_slice("shop_preview", inv_s)
+    _perm_slice("shop_econ_items", inv_s)
+
+    b0 = ACTION_INDEX["BUY_0"]
+    bu0 = ACTION_INDEX["BUY_USE_0"]
+    new_buy_m = batch.mask[:, b0 : b0 + s_rows].gather(1, inv_s)
+    new_bu_m = batch.mask[:, bu0 : bu0 + s_rows].gather(1, inv_s)
+    batch.mask[:, b0 : b0 + s_rows] = new_buy_m
+    batch.mask[:, bu0 : bu0 + s_rows] = new_bu_m
+    is_b = (batch.action >= b0) & (batch.action < b0 + s_rows)
+    if bool(is_b.any().item()):
+        old_s = (batch.action - b0).clamp(0, s_rows - 1)
+        batch.action.copy_(torch.where(is_b, b0 + fwd_s.gather(1, old_s[:, None]).squeeze(1), batch.action))
+    is_bu = (batch.action >= bu0) & (batch.action < bu0 + s_rows)
+    if bool(is_bu.any().item()):
+        old_s = (batch.action - bu0).clamp(0, s_rows - 1)
+        batch.action.copy_(torch.where(is_bu, bu0 + fwd_s.gather(1, old_s[:, None]).squeeze(1), batch.action))
+
+    # 2. Permute occupied booster slots (0..3)
+    bo_off, bo_rows, bo_cols = gmap["boosters"]
+    bo_mat = batch.x[:, bo_off : bo_off + bo_rows * bo_cols].reshape(bsz, bo_rows, bo_cols)
+    occ_bo = bo_mat[..., 0] > 0.5
+    rnd_bo = torch.rand(bsz, bo_rows, device=dev).masked_fill(~occ_bo, 2.0)
+    inv_bo = rnd_bo.argsort(dim=1)
+    fwd_bo = inv_bo.argsort(dim=1)
+    _perm_slice("boosters", inv_bo)
+    _perm_slice("booster_econ", inv_bo)
+    o0 = ACTION_INDEX["OPEN_0"]
+    batch.mask[:, o0 : o0 + bo_rows] = batch.mask[:, o0 : o0 + bo_rows].gather(1, inv_bo)
+    is_op = (batch.action >= o0) & (batch.action < o0 + bo_rows)
+    if bool(is_op.any().item()):
+        old_s = (batch.action - o0).clamp(0, bo_rows - 1)
+        batch.action.copy_(torch.where(is_op, o0 + fwd_bo.gather(1, old_s[:, None]).squeeze(1), batch.action))
+
+    # 3. Permute occupied pack card slots (0..7)
+    p_off, p_rows, p_cols = gmap["pack"]
+    pk_mat = batch.x[:, p_off : p_off + p_rows * p_cols].reshape(bsz, p_rows, p_cols)
+    occ_pk = pk_mat[..., 0] > 0.5
+    rnd_pk = torch.rand(bsz, p_rows, device=dev).masked_fill(~occ_pk, 2.0)
+    inv_pk = rnd_pk.argsort(dim=1)
+    fwd_pk = inv_pk.argsort(dim=1)
+    _perm_slice("pack", inv_pk)
+    _perm_slice("pack_preview", inv_pk)
+    pk0 = ACTION_INDEX["PICK_0"]
+    batch.mask[:, pk0 : pk0 + p_rows] = batch.mask[:, pk0 : pk0 + p_rows].gather(1, inv_pk)
+    is_pk = (batch.action >= pk0) & (batch.action < pk0 + p_rows)
+    if bool(is_pk.any().item()):
+        old_s = (batch.action - pk0).clamp(0, p_rows - 1)
+        new_a = pk0 + fwd_pk.gather(1, old_s[:, None]).squeeze(1)
+        batch.action.copy_(torch.where(is_pk, new_a, batch.action))
+        batch.action_sp[:, 0] = torch.where(is_pk, sel_vmap.to(dev)[new_a], batch.action_sp[:, 0])
 
 
 def _cosine_lr(step: int, total_steps: int, base_lr: float, min_lr: float, warmup_steps: int) -> float:
@@ -97,11 +196,13 @@ def _evaluate_validation(
     pick_weight: float,
     amp: bool,
     pgather,
+    indices: torch.Tensor | None = None,
 ) -> tuple[dict[str, float], dict[str, dict[str, float]], dict[int, dict[str, float]]]:
     """Runs full validation pass and breaks down accuracy across Action Families and Antes."""
     model = net.model
     model.eval()
-    n = len(ds)
+    eval_idx = indices if indices is not None else torch.arange(len(ds), dtype=torch.long)
+    n = len(eval_idx)
     n_fam = len(ACTION_FAMILIES)
     fam_counts = torch.zeros(n_fam, dtype=torch.long, device=device)
     fam_top1 = torch.zeros(n_fam, dtype=torch.long, device=device)
@@ -117,7 +218,7 @@ def _evaluate_validation(
     tot_pick_ok = tot_pick_cnt = 0
 
     for i0 in range(0, n, batch_size):
-        idx = torch.arange(i0, min(i0 + batch_size, n), dtype=torch.long)
+        idx = eval_idx[i0 : min(i0 + batch_size, n)]
         b = ds.slice_to(idx, device, pgather=pgather)
         res = model.bc_loss(
             b.x,
@@ -236,6 +337,38 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
     if len(train_ds) == 0:
         raise RuntimeError("No training samples extracted from trajectories.")
 
+    if cfg.macro_only:
+        tr_mask = (
+            torch.tensor([int(f) in _MACRO_FAM_ID_SET for f in train_ds.family_id.tolist()], dtype=torch.bool)
+            & train_ds.shop_clean
+        )
+        train_pool_idx = torch.nonzero(tr_mask, as_tuple=False).squeeze(1)
+        if len(val_ds) > 0:
+            va_mask = (
+                torch.tensor([int(f) in _MACRO_FAM_ID_SET for f in val_ds.family_id.tolist()], dtype=torch.bool)
+                & val_ds.shop_clean
+            )
+            val_pool_idx = torch.nonzero(va_mask, as_tuple=False).squeeze(1)
+        else:
+            val_pool_idx = torch.empty((0,), dtype=torch.long)
+    else:
+        train_pool_idx = torch.arange(len(train_ds), dtype=torch.long)
+        val_pool_idx = torch.arange(len(val_ds), dtype=torch.long)
+
+    train_sample_weights: torch.Tensor | None = None
+    if cfg.deck_reweight and len(train_pool_idx) > 0:
+        d_sub = train_ds.deck_id[train_pool_idx]
+        d_cnt = torch.bincount(d_sub, minlength=16).float().clamp(min=1.0)
+        inv_w = (1.0 / d_cnt)[d_sub]
+        train_sample_weights = inv_w / inv_w.mean().clamp(min=1e-6)
+
+    print(
+        f"[BC:{cfg.name}] Active pool: train={len(train_pool_idx):,}/{len(train_ds):,} | "
+        f"val={len(val_pool_idx):,}/{len(val_ds):,} | macro_only={cfg.macro_only} deck_rew={cfg.deck_reweight} "
+        f"slot_perm={cfg.slot_perm_aug} early_stop={cfg.early_stop_patience}",
+        flush=True,
+    )
+
     (metrics_dir / "dataset_split.json").write_text(
         json.dumps(
             {
@@ -278,7 +411,7 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
     )
     pgather = SP.PinnedGather(device) if device.type == "cuda" else None
 
-    steps_per_epoch = max(1, math.ceil(len(train_ds) / cfg.batch_size))
+    steps_per_epoch = max(1, math.ceil(len(train_pool_idx) / cfg.batch_size))
     total_opt_steps = max(1, cfg.epochs * steps_per_epoch)
     warmup_steps = int(round(total_opt_steps * cfg.warmup_frac))
 
@@ -286,12 +419,14 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
     history: list[dict[str, Any]] = []
     sim_eval_history: list[dict[str, Any]] = []
     best_val_full = -1.0
+    best_val_ce = float("inf")
+    no_improve = 0
     global_step = 0
 
     for epoch in range(1, cfg.epochs + 1):
         t_ep0 = time.perf_counter()
         model.train()
-        perm = torch.randperm(len(train_ds))
+        perm = torch.randperm(len(train_pool_idx))
         freeze_emb = epoch <= cfg.embed_freeze_epochs and bool(emb_ids)
 
         tr_loss = tr_ace = tr_pce = tr_grad = 0.0
@@ -299,8 +434,9 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
         seen = 0
         last_lr = cfg.lr
 
-        for b_i, i0 in enumerate(range(0, len(train_ds), cfg.batch_size)):
-            idx = perm[i0 : i0 + cfg.batch_size]
+        for b_i, i0 in enumerate(range(0, len(train_pool_idx), cfg.batch_size)):
+            p_sub = perm[i0 : i0 + cfg.batch_size]
+            idx = train_pool_idx[p_sub]
             lr_now = _cosine_lr(global_step, total_opt_steps, cfg.lr, cfg.lr_min, warmup_steps)
             for gp in opt.param_groups:
                 is_emb = freeze_emb and any(id(p) in emb_ids for p in gp["params"])
@@ -308,6 +444,9 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
             last_lr = lr_now
 
             batch = train_ds.slice_to(idx, device, pgather=pgather)
+            if cfg.slot_perm_aug:
+                _apply_slot_perm_aug(batch, groups, model.sel_vmap)
+            sw_mb = train_sample_weights[p_sub].to(device, non_blocking=True) if train_sample_weights is not None else None
             opt.zero_grad(set_to_none=True)
             out = model.bc_loss(
                 batch.x,
@@ -320,6 +459,7 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
                 pick_weight=cfg.pick_weight,
                 amp=amp,
                 pick_fn=net.pick_train,
+                sample_weights=sw_mb,
             )
             out["loss"].backward()
             gnorm = float(nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip).item())
@@ -338,7 +478,7 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
         ep_train_sec = max(1e-6, time.perf_counter() - t_ep0)
         sps = seen / ep_train_sec
 
-        if len(val_ds) > 0:
+        if len(val_pool_idx) > 0:
             val_metrics, fam_stats, ante_stats = _evaluate_validation(
                 net,
                 val_ds,
@@ -347,6 +487,7 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
                 pick_weight=cfg.pick_weight,
                 amp=amp,
                 pgather=pgather,
+                indices=val_pool_idx,
             )
         else:
             val_metrics = {
@@ -399,14 +540,22 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
         history.append(row)
 
         val_score = row["val_full_acc"] if math.isfinite(row["val_full_acc"]) else row["train_full_acc"]
+        val_ce = row["val_action_ce"] if math.isfinite(row["val_action_ce"]) else row["train_action_ce"]
+        improved = (val_ce < best_val_ce - 1e-4) if cfg.macro_only else (val_score >= best_val_full)
+        if val_ce < best_val_ce - 1e-4:
+            best_val_ce = val_ce
+            no_improve = 0
+        else:
+            no_improve += 1
         if val_score >= best_val_full:
             best_val_full = val_score
+        if improved:
             save_checkpoint(
                 weights_dir / "best.pt",
                 model,
                 net.config,
                 opt=opt,
-                state={"epoch": epoch, "best_val_full": best_val_full},
+                state={"epoch": epoch, "best_val_full": best_val_full, "best_val_ce": best_val_ce},
                 extra={"bc_metrics": row},
             )
         save_checkpoint(
@@ -471,6 +620,12 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
             f"{sps:,.0f} samp/s{sim_note}",
             flush=True,
         )
+        if cfg.early_stop_patience > 0 and len(val_pool_idx) > 0 and no_improve >= cfg.early_stop_patience:
+            print(
+                f"[BC:{cfg.name}] Early-stopping at epoch {epoch}: val_action_ce stalled for {no_improve} epochs (best={best_val_ce:.4f}).",
+                flush=True,
+            )
+            break
 
     return {
         "weights_dir": str(weights_dir),
@@ -507,6 +662,10 @@ def parse_args(argv: list[str] | None = None) -> BCConfig:
     p.add_argument("--embed-freeze-epochs", type=int, default=1)
     p.add_argument("--label-smoothing", type=float, default=0.02)
     p.add_argument("--pick-weight", type=float, default=1.0)
+    p.add_argument("--macro-only", action="store_true", help="Train strictly on clean Shop/Pack/BlindSelect macro steps (actor-only).")
+    p.add_argument("--deck-reweight", action="store_true", help="Inverse-frequency balance per-deck weights.")
+    p.add_argument("--slot-perm-aug", action="store_true", help="Randomly permute shop/booster/pack slot positions & matching action masks/IDs.")
+    p.add_argument("--early-stop-patience", type=int, default=0, help="Stop when val_action_ce stalls for K epochs (saves best at min val CE).")
     p.add_argument("--no-bf16", action="store_true", help="Disable bfloat16 autocast.")
     p.add_argument("--len-buckets", type=int, default=4)
     p.add_argument("--eval-every", type=int, default=5, help="Run live Gold-Stake sim eval every N epochs (0 disables).")
@@ -538,6 +697,10 @@ def parse_args(argv: list[str] | None = None) -> BCConfig:
         embed_freeze_epochs=ns.embed_freeze_epochs,
         label_smoothing=ns.label_smoothing,
         pick_weight=ns.pick_weight,
+        macro_only=ns.macro_only,
+        deck_reweight=ns.deck_reweight,
+        slot_perm_aug=ns.slot_perm_aug,
+        early_stop_patience=ns.early_stop_patience,
         bf16=not ns.no_bf16,
         len_buckets=ns.len_buckets,
         eval_every=ns.eval_every,

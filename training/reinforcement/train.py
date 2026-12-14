@@ -63,6 +63,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         critic_type=cfg.critic_type,
         aux_heads=cfg.aux_heads,
         aux_version=cfg.aux_version,
+        critic_folds=cfg.critic_folds or None,
         weights=init_weights,
         len_buckets=cfg.len_buckets,
         compile_model=cfg.compile_model,
@@ -86,7 +87,16 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             flush=True,
         )
 
-    trainer = PPOTrainer(cfg, net, device, anchor=anchor)
+    bu_anchor: AnchorPolicy | None = None
+    if cfg.bu_kl_coef > 0.0 and cfg.bu_teacher_weights and not AnchorPolicy.should_release_bu(cfg, peek_update):
+        bu_anchor = AnchorPolicy(cfg.bu_teacher_weights, groups, device, len_buckets=cfg.len_buckets)
+        print(
+            f"[RL:{cfg.name}] Loaded frozen BU macro KL teacher from {cfg.bu_teacher_weights} "
+            f"(bu_kl={cfg.bu_kl_coef:.4g}->{cfg.bu_kl_end:.4g} over {cfg.bu_kl_anneal_updates}u)",
+            flush=True,
+        )
+
+    trainer = PPOTrainer(cfg, net, device, anchor=anchor, bu_anchor=bu_anchor)
     trainer.setup(obs_dim=obs_size + len(SEL_FEATURES), n_actions=len(ACTIONS), amp=amp)
 
     start_update = 0
@@ -192,6 +202,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             reward_lose=cfg.reward_lose,
             combat_solver=cfg.combat_solver,
             full_combat=cfg.full_combat,
+            fast_guard=cfg.fast_guard,
             combat_weights_estimator=w_est,
             mask_solver_actor=cfg.mask_solver_actor,
         )
@@ -216,6 +227,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             skip_explore_prob=cfg.skip_explore_prob,
             combat_solver=cfg.combat_solver,
             full_combat=cfg.full_combat,
+            fast_guard=cfg.fast_guard,
             combat_weights_estimator=w_est,
             mask_solver_actor=cfg.mask_solver_actor,
         )
@@ -516,6 +528,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--skip-explore-prob", type=float, default=0.0, help="Tag-targeted SKIP_BLIND exploration probability on Ante 1-3 strong tags.")
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument("--critic-type", choices=("scalar", "hl_gauss", "hl_gauss_pwin"), default=None)
+    p.add_argument("--critic-folds", type=int, default=0, help="Enable E-fold cross-fitted critic heads (>=2).")
     p.add_argument("--aux-heads", action="store_true", help="Enable unbiased P(win)/P(ante)/dollars aux heads.")
     p.add_argument("--aux-version", type=int, default=None, help="Aux head version (1=legacy, 2=7-Ante survival).")
     p.add_argument("--aux-coef", type=float, default=0.25)
@@ -538,7 +551,12 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--full-combat", action="store_true", help="Use full Regime A+B Rust combat oracle (masks solver-handled steps out of actor PG).")
     p.add_argument("--dynamic-combat-weights", action="store_true", help="Feed batched GPU critic finite-difference CombatEconWeights into Rust solver.")
     p.add_argument("--v-mc-blend", type=float, default=None, help="Direct MC outcome target blend weight for distributional/scalar value loss (0..1).")
-    p.add_argument("--no-mask-solver-actor", action="store_true", help="Do not mask actor PG/entropy on combat-solver-controlled steps.")
+    p.add_argument("--no-fast-guard", action="store_true", help="Disable fast_guard (enable slower Ante <= 2 CRN-24 discard sim).")
+    p.add_argument("--bu-teacher-weights", default="", help="Frozen BU Macro-BC teacher checkpoint for on-policy macro KL anchoring.")
+    p.add_argument("--bu-kl-coef", type=float, default=0.0)
+    p.add_argument("--bu-kl-end", type=float, default=0.0)
+    p.add_argument("--bu-kl-anneal-updates", type=int, default=200)
+    p.add_argument("--no-mask-solver-actor", action="store_true", help="Do not mask actor PG/entropy on combat-solver-controlled steps (default already unmasked).")
 
     # Phase 3: P(win) objective, reward annealing & anchor KL
     p.add_argument(
@@ -724,6 +742,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         skip_explore_prob=ns.skip_explore_prob,
         vf_coef=ns.vf_coef,
         critic_type=critic_type,
+        critic_folds=int(ns.critic_folds),
         aux_heads=aux_heads,
         aux_version=aux_version,
         aux_coef=ns.aux_coef,
@@ -740,9 +759,14 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         pool_b_frac=ns.pool_b_frac,
         combat_solver=bool(ns.combat_solver or ns.full_combat),
         full_combat=bool(ns.full_combat),
+        fast_guard=not ns.no_fast_guard,
         dynamic_combat_weights=bool(ns.dynamic_combat_weights),
         v_mc_blend=v_mc_blend,
-        mask_solver_actor=not ns.no_mask_solver_actor,
+        mask_solver_actor=False,
+        bu_teacher_weights=str(ns.bu_teacher_weights),
+        bu_kl_coef=float(ns.bu_kl_coef),
+        bu_kl_end=float(ns.bu_kl_end),
+        bu_kl_anneal_updates=int(ns.bu_kl_anneal_updates),
         anchor_weights=ns.anchor_weights,
         anchor_kl_coef=anchor_kl_coef,
         anchor_kl_end=anchor_kl_end,

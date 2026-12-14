@@ -31,6 +31,7 @@ class Batch(NamedTuple):
     group_id: torch.Tensor | None = None
     ep_len: torch.Tensor | None = None
     actor_mask: torch.Tensor | None = None
+    seed_folds: torch.Tensor | None = None
 
 
 def explained_variance(y_pred: torch.Tensor, y_true: torch.Tensor) -> float:

@@ -29,12 +29,22 @@ def new_share_ctl(cfg: RLConfig) -> dict:
 class PPOTrainer:
     """Clipped-surrogate PPO with `BatchedMuon + fused Adam`, KL/entropy/share controllers, and OOM fallback."""
 
-    def __init__(self, cfg: RLConfig, net, dev: torch.device, opt=None, *, anchor: AnchorPolicy | None = None) -> None:
+    def __init__(
+        self,
+        cfg: RLConfig,
+        net,
+        dev: torch.device,
+        opt=None,
+        *,
+        anchor: AnchorPolicy | None = None,
+        bu_anchor: AnchorPolicy | None = None,
+    ) -> None:
         self.cfg = cfg
         self.net = net
         self.model = net.model
         self.dev = dev
         self.anchor: AnchorPolicy | None = anchor
+        self.bu_anchor: AnchorPolicy | None = bu_anchor
         lr0, _, _ = cfg.resolved_lr()
         if opt is None:
             self.opt, self.emb_ids = build_optimizer(
@@ -146,6 +156,13 @@ class PPOTrainer:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             print(f"[PPO] Released frozen anchor policy at update {update} (schedule complete)", flush=True)
+        bu_kl_coef = float(self.cfg.bu_kl_at(update - 1)) if (self.bu_anchor is not None and hasattr(self.cfg, "bu_kl_at")) else 0.0
+        if self.bu_anchor is not None and AnchorPolicy.should_release_bu(self.cfg, update - 1):
+            self.bu_anchor = None
+            bu_kl_coef = 0.0
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            print(f"[PPO] Released BU macro KL teacher at update {update} (schedule complete)", flush=True)
 
         ent_target_now = float(self.cfg.ent_target_at(update - 1)) if hasattr(self.cfg, "ent_target_at") else float(self.cfg.ent_target)
         if self.share:
@@ -155,7 +172,7 @@ class PPOTrainer:
             if use_ent_target:
                 self.state["share_ctl"]["ent"] = float(self.state["ent_ctl"]["coef"])
             pg, vl, ent, kl, ev, gnorm, gnorm_m, gnorm_a, vf_used, ent_used, aux_m = self._optimize_batch(
-                b, None, share=do_share, critic_only=critic_only, anchor_coef=anchor_coef
+                b, None, share=do_share, critic_only=critic_only, anchor_coef=anchor_coef, bu_kl_coef=bu_kl_coef
             )
             if not critic_only:
                 update_kl_controller(self.cfg, update, kl, self.state["kl_ctl"])
@@ -178,11 +195,12 @@ class PPOTrainer:
                 "ent_target": ent_target_now,
                 "vf_coef": vf_used,
                 "anchor_kl_coef": anchor_coef if (self.anchor is not None and not critic_only) else 0.0,
+                "bu_kl_coef": bu_kl_coef if (self.bu_anchor is not None and not critic_only) else 0.0,
                 **aux_m,
             }
         ent_coef = float(self.state["ent_ctl"]["coef"])
         pg, vl, ent, kl, ev, gnorm, gnorm_m, gnorm_a, vf_used, _, aux_m = self._optimize_batch(
-            b, ent_coef, share=False, critic_only=critic_only, anchor_coef=anchor_coef
+            b, ent_coef, share=False, critic_only=critic_only, anchor_coef=anchor_coef, bu_kl_coef=bu_kl_coef
         )
         if not critic_only:
             update_kl_controller(self.cfg, update, kl, self.state["kl_ctl"])
@@ -202,6 +220,7 @@ class PPOTrainer:
             "ent_target": ent_target_now,
             "vf_coef": vf_used,
             "anchor_kl_coef": anchor_coef if (self.anchor is not None and not critic_only) else 0.0,
+            "bu_kl_coef": bu_kl_coef if (self.bu_anchor is not None and not critic_only) else 0.0,
             **aux_m,
         }
 
@@ -249,6 +268,7 @@ class PPOTrainer:
         share: bool = False,
         critic_only: bool = False,
         anchor_coef: float = 0.0,
+        bu_kl_coef: float = 0.0,
     ) -> tuple[float, float, float, float, float, float, float, float, float, float, dict[str, float]]:
         c = self.cfg
         vf_used = float(c.vf_coef)
@@ -286,7 +306,14 @@ class PPOTrainer:
                                 measured_share = True
                             vf_used, ent_used = float(ctl["vf"]), float(ctl["ent"])
                         acc, mb_aux = self._minibatch(
-                            jb, a_mb, b, ent_used, vf_used, critic_only=critic_only, anchor_coef=anchor_coef
+                            jb,
+                            a_mb,
+                            b,
+                            ent_used,
+                            vf_used,
+                            critic_only=critic_only,
+                            anchor_coef=anchor_coef,
+                            bu_kl_coef=bu_kl_coef,
                         )
                         break
                     except torch.OutOfMemoryError:
@@ -373,7 +400,8 @@ class PPOTrainer:
         nb: int,
         *,
         nb_actor: int | None = None,
-        compute_anchor: bool = False,
+        anchor_coef: float = 0.0,
+        bu_kl_coef: float = 0.0,
         critic_only: bool = False,
     ):
         if b.x.device.type == self.dev.type:
@@ -423,8 +451,9 @@ class PPOTrainer:
             return z, vl, z, ones, zeros, aux_loss, None, aux_m
 
         want_extras = (self.model.v_dist is not None) or (self.model.aux is not None)
+        use_folds = want_extras and (getattr(self.model, "critic_folds", None) is not None)
         if want_extras:
-            lp, v, ent_sum, v_logits, aux_preds = self.model.evaluate_actions(
+            eval_out = self.model.evaluate_actions(
                 xb,
                 b.mask[j],
                 b.actions[j],
@@ -435,7 +464,10 @@ class PPOTrainer:
                 pick_fn=self.pick_train,
                 return_extras=True,
                 ent_mask=am_j,
+                return_fold_logits=use_folds,
             )
+            lp, v, ent_sum, v_logits, aux_preds = eval_out[:5]
+            fold_logits = eval_out[5] if len(eval_out) > 5 else None
         else:
             lp, v, ent_sum = self.model.evaluate_actions(
                 xb,
@@ -450,6 +482,7 @@ class PPOTrainer:
             )
             v_logits = None
             aux_preds = None
+            fold_logits = None
 
         raw_d = (lp - b.logp[j]).clamp(-8.0, 8.0)
         d = torch.where(am_j, raw_d, torch.zeros_like(raw_d)) if am_j is not None else raw_d
@@ -467,6 +500,12 @@ class PPOTrainer:
 
         aux_loss = None
         aux_m: dict[str, float] = {}
+        if fold_logits is not None and b.ret_win is not None:
+            sf_b = getattr(b, "seed_folds", None)
+            sf_j = sf_b[j] if sf_b is not None else torch.full((len(j),), -1, device=self.dev, dtype=torch.long)
+            vl_f, oof_brier = self.model.critic_folds.loss(fold_logits, b.ret_win[j].clamp(0.0, 1.0), sf_j)
+            vl = 0.5 * (vl + vl_f * (len(j) / float(nb)))
+            aux_m["oof_brier"] = oof_brier
         if self.model.aux is not None and aux_preds is not None and b.ret_win is not None:
             al, aux_m = self.model.aux.loss(
                 aux_preds,
@@ -480,7 +519,7 @@ class PPOTrainer:
             aux_loss = al * (len(j) / float(nb))
 
         akl_loss = None
-        if compute_anchor and self.anchor is not None:
+        if anchor_coef > 0.0 and self.anchor is not None:
             akl, akl_val = self.anchor.kl_penalty(
                 xb,
                 b.mask[j],
@@ -492,8 +531,18 @@ class PPOTrainer:
                 amp=use_amp,
                 pick_fn=self.pick_train,
             )
-            akl_loss = akl * (len(j) / float(nb))
+            akl_loss = akl * (float(anchor_coef) * len(j) / float(nb))
             aux_m["anchor_kl"] = akl_val
+        if bu_kl_coef > 0.0 and self.bu_anchor is not None:
+            with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+                c_out = self.model(xb, extra=True)
+                c_lp_all, _ = self.model.action_dist(c_out[0], c_out[3], b.mask[j])
+            bu_kl, bu_kl_val = self.bu_anchor.macro_action_kl(
+                xb, b.mask[j], c_lp_all, amp=use_amp, row_mask=am_j
+            )
+            bu_term = bu_kl * (float(bu_kl_coef) * len(j) / float(nb))
+            akl_loss = bu_term if akl_loss is None else (akl_loss + bu_term)
+            aux_m["bu_macro_kl"] = bu_kl_val
         return pg, vl, ent_sum / n_act, ratio, d, aux_loss, akl_loss, aux_m
 
     def _share_measure(self, b, jb: torch.Tensor, a_mb: torch.Tensor) -> None:
@@ -527,6 +576,7 @@ class PPOTrainer:
         *,
         critic_only: bool = False,
         anchor_coef: float = 0.0,
+        bu_kl_coef: float = 0.0,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         c = self.cfg
         nb = len(jb)
@@ -538,11 +588,19 @@ class PPOTrainer:
         aux_sums: dict[str, float] = {}
         aux_w = 0.0
         aux_coef = float(getattr(c, "aux_coef", 0.25))
-        use_anchor = bool((not critic_only) and (self.anchor is not None) and (anchor_coef > 0.0))
+        a_eff = float(anchor_coef) if ((not critic_only) and (self.anchor is not None)) else 0.0
+        b_eff = float(bu_kl_coef) if ((not critic_only) and (self.bu_anchor is not None)) else 0.0
         for c0 in range(0, nb, cs):
             j = jb[c0 : c0 + cs]
             pg, vl, ent, ratio, d, aux_loss, akl_loss, aux_m = self._forward_losses(
-                b, j, a_mb[c0 : c0 + cs], nb, nb_actor=nb_actor, compute_anchor=use_anchor, critic_only=critic_only
+                b,
+                j,
+                a_mb[c0 : c0 + cs],
+                nb,
+                nb_actor=nb_actor,
+                anchor_coef=a_eff,
+                bu_kl_coef=b_eff,
+                critic_only=critic_only,
             )
             if critic_only:
                 loss = vf_coef * vl
@@ -550,8 +608,8 @@ class PPOTrainer:
                 loss = pg + vf_coef * vl - ent_coef * ent
             if aux_loss is not None and aux_coef > 0.0:
                 loss = loss + aux_coef * aux_loss
-            if akl_loss is not None and anchor_coef > 0.0:
-                loss = loss + anchor_coef * akl_loss
+            if akl_loss is not None:
+                loss = loss + akl_loss
             loss.backward()
             with torch.no_grad():
                 kl = ((ratio - 1.0) - d).clamp(min=0.0, max=0.5).sum() / float(nb_actor)

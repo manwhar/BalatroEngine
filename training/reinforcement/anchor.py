@@ -82,6 +82,39 @@ class AnchorPolicy:
         return kl_mean, float(kl_mean.detach().item())
 
     @staticmethod
+    def macro_state_mask(xb: torch.Tensor) -> torch.Tensor:
+        """True on macro decision states (`BlindSelect`, `Shop`, `*_Pack`) where BU priors apply."""
+        return (xb[:, 0] > 0.5) | (xb[:, 3] > 0.5) | (xb[:, 4:9].max(dim=1).values > 0.5)
+
+    def macro_action_kl(
+        self,
+        xb: torch.Tensor,
+        mb_mask: torch.Tensor,
+        cur_lp_all: torch.Tensor,
+        *,
+        amp: bool = False,
+        row_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, float]:
+        """Forward KL `KL(pi_BU(.|s) || pi_theta(.|s))` restricted to macro states (`Shop`/`Pack`/`BlindSelect`)."""
+        m_mac = self.macro_state_mask(xb)
+        if row_mask is not None:
+            m_mac = m_mac & row_mask.bool()
+        if not bool(m_mac.any().item()):
+            z = torch.zeros((), device=xb.device, dtype=torch.float32)
+            return z, 0.0
+        idx = torch.nonzero(m_mac, as_tuple=False).squeeze(1)
+        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=amp):
+            ref_out = self.model(xb.index_select(0, idx), extra=True)
+            ref_lp_all, _ = self.model.action_dist(ref_out[0], ref_out[3], mb_mask.index_select(0, idx))
+        sub_mask = mb_mask.index_select(0, idx)
+        cur_sub = cur_lp_all.index_select(0, idx).float().clamp(min=-30.0)
+        ref_sub = ref_lp_all.float().clamp(min=-30.0)
+        ref_p = torch.where(sub_mask, ref_sub.exp(), torch.zeros_like(ref_sub))
+        kl_rows = torch.where(sub_mask & (ref_p > 1e-12), ref_p * (ref_sub - cur_sub), torch.zeros_like(ref_sub)).sum(dim=1)
+        kl_mean = kl_rows.mean()
+        return kl_mean, float(kl_mean.detach().item())
+
+    @staticmethod
     def should_release(cfg: RLConfig, update: int) -> bool:
         """True once the anchor KL schedule has permanently annealed down to zero."""
         if cfg.anchor_kl_at(update) > 0.0:
@@ -89,3 +122,15 @@ class AnchorPolicy:
         if cfg.anchor_kl_coef <= 0.0:
             return True
         return cfg.anchor_kl_anneal_updates > 0 and update >= cfg.anchor_kl_anneal_updates
+
+    @staticmethod
+    def should_release_bu(cfg: RLConfig, update: int) -> bool:
+        """True once the Step B BU macro KL schedule has permanently annealed down to zero."""
+        if not hasattr(cfg, "bu_kl_at"):
+            return True
+        if cfg.bu_kl_at(update) > 0.0:
+            return False
+        if float(getattr(cfg, "bu_kl_coef", 0.0)) <= 0.0 or not str(getattr(cfg, "bu_teacher_weights", "")):
+            return True
+        ann = int(getattr(cfg, "bu_kl_anneal_updates", 0))
+        return ann > 0 and update >= ann

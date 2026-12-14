@@ -38,7 +38,7 @@ use crate::data::{Back, Edition, Seal, Spectral, Tarot};
 use crate::game::{Area, BlindSlot, Game, Phase, State};
 use crate::obs::BuildPreview;
 use crate::solver::{
-	CombatDecision, CombatEconWeights, solve_combat_step, solve_combat_step_with_picks,
+	CombatDecision, CombatEconWeights, solve_combat_step,
 };
 use crate::{SEED_CHARS, Stake, consumables, num};
 
@@ -1622,15 +1622,16 @@ impl BalEnv {
 	}
 
 	/// Runs Phase E1.5 combat solver given `(policy_action, policy_picks)` and
-	/// `full_combat` (`false` = surgical policy-guarded mode, `true` = full oracle).
+	/// `full_combat` (`false` = surgical policy-guarded mode, `true` = full oracle),
+	/// with optional `fast_guard` skipping Ante `<= 2` CRN-24 discard simulation.
 	#[must_use]
-	pub fn solve_combat_with_picks(
+	pub fn solve_combat_with_picks_mode(
 		&self, policy_action: i32, policy_picks: Option<[i32; MAX_PICKS]>, full_combat: bool,
-		weights: Option<CombatEconWeights>,
+		weights: Option<CombatEconWeights>, fast_guard: bool,
 	) -> Option<CombatDecision> {
 		let mut m = [0u8; N_ACTIONS];
 		self.mask(&mut m);
-		solve_combat_step_with_picks(
+		crate::solver::solve_combat_step_with_mode(
 			&self.g,
 			self.cfg.hide_face_down,
 			self.jokers_reordered,
@@ -1639,7 +1640,18 @@ impl BalEnv {
 			policy_picks,
 			full_combat,
 			weights,
+			fast_guard,
 		)
+	}
+
+	/// Runs Phase E1.5 combat solver given `(policy_action, policy_picks)` and
+	/// `full_combat` (`false` = surgical policy-guarded mode, `true` = full oracle).
+	#[must_use]
+	pub fn solve_combat_with_picks(
+		&self, policy_action: i32, policy_picks: Option<[i32; MAX_PICKS]>, full_combat: bool,
+		weights: Option<CombatEconWeights>,
+	) -> Option<CombatDecision> {
+		self.solve_combat_with_picks_mode(policy_action, policy_picks, full_combat, weights, false)
 	}
 
 	/// Convenience wrapper overriding game heuristic weights from a 6- or 8-element slice.
@@ -1648,7 +1660,16 @@ impl BalEnv {
 		&self, policy_action: i32, policy_picks: Option<[i32; MAX_PICKS]>, full_combat: bool,
 		weights_row: Option<&[f64]>,
 	) -> Option<CombatDecision> {
+		self.solve_combat_with_slice_mode(policy_action, policy_picks, full_combat, weights_row, false)
+	}
+
+	/// Convenience wrapper with `fast_guard` mode toggle for high-throughput vectorized rollouts.
+	#[must_use]
+	pub fn solve_combat_with_slice_mode(
+		&self, policy_action: i32, policy_picks: Option<[i32; MAX_PICKS]>, full_combat: bool,
+		weights_row: Option<&[f64]>, fast_guard: bool,
+	) -> Option<CombatDecision> {
 		let w = weights_row.map(|s| CombatEconWeights::from_game_with_slice(&self.g, s));
-		self.solve_combat_with_picks(policy_action, policy_picks, full_combat, w)
+		self.solve_combat_with_picks_mode(policy_action, policy_picks, full_combat, w, fast_guard)
 	}
 }

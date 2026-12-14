@@ -122,6 +122,8 @@ class CriticWarmupConfig:
     lr_min: float = 5e-5
     weight_decay: float = 0.0
     max_grad_norm: float = 0.5
+    muon_max_grad_norm: float = 2.0
+    adam_max_grad_norm: float = 1.0
     gamma: float = 1.0
     gae_lambda: float = 0.95
 
@@ -211,8 +213,9 @@ class RLConfig:
     muon_max_grad_norm: float = 2.0
     adam_max_grad_norm: float = 1.0
 
-    # Phase 1 / E1: Distributional critic (`hl_gauss` | `hl_gauss_pwin`) & auxiliary heads
+    # Phase 1 / E1 / E3: Distributional critic (`hl_gauss` | `hl_gauss_pwin`), cross-fitted folds & aux heads
     critic_type: str = "scalar"      # "scalar" | "hl_gauss" | "hl_gauss_pwin"
+    critic_folds: int = 0            # >=2 adds E-fold out-of-fold cross-fitted critic heads
     aux_heads: bool = False
     aux_version: int = 1             # 1 = legacy 3-head; 2 = 3-head + masked 7-Ante survival
     aux_coef: float = 0.25
@@ -230,12 +233,18 @@ class RLConfig:
     dr_grpo_adv_scale: float = 0.35
     pool_b_frac: float = 0.15
 
-    # Phase E2: Solver-Coupled Co-Training, Dynamic Critic Combat Weights & MC Critic Blend
+    # Phase E2 / Revamp: Solver-Coupled Co-Training, Fast Guard & On-Policy BU Macro KL
     combat_solver: bool = False
     full_combat: bool = False
+    fast_guard: bool = True
     dynamic_combat_weights: bool = False
     v_mc_blend: float = 0.0
-    mask_solver_actor: bool = True
+    mask_solver_actor: bool = False
+    bu_teacher_weights: str = ""
+    bu_kl_coef: float = 0.0
+    bu_kl_end: float = 0.0
+    bu_kl_anneal_updates: int = 200
+    bu_q_filter: bool = False
 
     # Phase 3: Frozen Phase-2 anchor KL guardrail during shaped -> P(win) reward transition
     anchor_weights: str | None = None
@@ -250,7 +259,7 @@ class RLConfig:
     share_every: int = 8
     share_ema: float = 0.1
     share_max_step: float = 0.05
-    share_vf_min: float = 0.005
+    share_vf_min: float = 0.05
     share_vf_max: float = 2.0
     share_ent_ctl: bool = False
     share_start: int = 0
@@ -317,6 +326,15 @@ class RLConfig:
         t = min(1.0, max(0.0, float(update) / float(self.anchor_kl_anneal_updates)))
         return max(0.0, float(self.anchor_kl_coef + t * (self.anchor_kl_end - self.anchor_kl_coef)))
 
+    def bu_kl_at(self, update: int) -> float:
+        """Linearly anneals `bu_kl_coef` toward `bu_kl_end` over `bu_kl_anneal_updates`."""
+        if self.bu_kl_coef <= 0.0 or not self.bu_teacher_weights:
+            return 0.0
+        if self.bu_kl_anneal_updates <= 0:
+            return float(self.bu_kl_coef)
+        t = min(1.0, max(0.0, float(update) / float(self.bu_kl_anneal_updates)))
+        return max(0.0, float(self.bu_kl_coef + t * (self.bu_kl_end - self.bu_kl_coef)))
+
     def ent_target_at(self, update: int) -> float:
         """Returns target entropy at `update` (linearly annealed when `ent_target_end >= 0`)."""
         if self.ent_target <= 0.0:
@@ -381,11 +399,17 @@ class ExItConfig:
     shop_preview_lr_mult: float = 1.0
     gumbel_m: int = 10
     round_sim_budget: int = 48
-    shop_sim_budget: int = 64
-    shop_horizon_blinds: int = 2
+    shop_sim_budget: int = 48
+    shop_horizon_blinds: int = 1
+    shop_kl_tau: float = 0.08
+    shop_kl_top_k: int = 3
+    shop_kl_depth: int = 1
+    shop_conf_thresh: float = 0.80
+    mask_solver_actor: bool = True
+    critic_fold_weights: str = ""
     round_samples: int = 4
     min_worlds: int = 4
-    max_final_worlds: int = 16
+    max_final_worlds: int = 8
     round_max_steps: int = 32
     shop_max_steps: int = 110
     c_visit: float = 50.0
@@ -412,6 +436,8 @@ class ExItConfig:
     weight_decay: float = 0.0
     embed_adam: bool = True
     max_grad_norm: float = 0.5
+    muon_max_grad_norm: float = 2.0
+    adam_max_grad_norm: float = 1.0
 
     pick_weight: float = 1.0
     value_weight: float = 0.10
@@ -431,8 +457,10 @@ class ExItConfig:
     ppo_anchor_kl: float = 0.05
     share_ctl: bool = True
 
-    critic_type: str = "hl_gauss"
+    critic_type: str | None = None
+    critic_folds: int | None = None
     aux_heads: bool = True
+    aux_version: int | None = None
     env_threads: int = 16
     reorder_mask: bool = True
     disable_softlocks: bool = True

@@ -8,7 +8,7 @@ via in-distribution counterfactual observation perturbations and caches them per
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import torch
@@ -76,11 +76,40 @@ def predict_pwin_tensor(
     amp: bool = False,
     value_source: str = "auto",
     critic_is_pwin: bool = False,
+    seed_folds: torch.Tensor | None = None,
+    critic_fold_models: Sequence[Any] | None = None,
 ) -> torch.Tensor:
-    """Evaluates `[0, 1]` `P(win)` cleanly across scalar, HL-Gauss, and P(win)-critic models."""
+    """Evaluates `[0, 1]` `P(win)` cleanly across scalar, HL-Gauss, and P(win)-critic / OOF models."""
     use_amp = bool(amp and obs_t.device.type == "cuda")
+    if critic_fold_models:
+        vals = torch.stack(
+            [
+                predict_pwin_tensor(
+                    fm,
+                    obs_t,
+                    amp=use_amp,
+                    value_source=value_source,
+                    critic_is_pwin=bool(critic_is_pwin or getattr(fm, "critic_type", "") == "hl_gauss_pwin"),
+                    seed_folds=None,
+                    critic_fold_models=None,
+                )
+                for fm in critic_fold_models
+            ],
+            dim=1,
+        )
+        m_cnt = len(critic_fold_models)
+        if seed_folds is None or m_cnt < 2:
+            return vals.mean(dim=1)
+        m_idx = torch.arange(m_cnt, device=vals.device, dtype=seed_folds.dtype)
+        oof = (seed_folds[:, None] % m_cnt) != m_idx[None, :]
+        oof = torch.where(seed_folds[:, None] < 0, torch.ones_like(oof), oof)
+        oof_f = oof.float()
+        return (vals * oof_f).sum(dim=1) / oof_f.sum(dim=1).clamp(min=1.0)
+
     is_pwin_head = bool(critic_is_pwin or getattr(model, "critic_type", "") == "hl_gauss_pwin")
     if value_source == "value" or (is_pwin_head and value_source == "auto"):
+        if getattr(model, "critic_folds", None) is not None:
+            return model.predict_value_oof(obs_t, seed_folds=seed_folds, amp=use_amp).clamp(0.0, 1.0)
         with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
             _, val_t = model(obs_t, extra=False)
         return val_t.float().clamp(0.0, 1.0)

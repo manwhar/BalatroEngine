@@ -88,7 +88,17 @@ class FastEncoder(nn.Module):
         super().__init__()
         self.layers = nn.ModuleList([copy.deepcopy(layer) for _ in range(n)])
 
-    def forward(self, x: torch.Tensor, src_key_padding_mask: torch.Tensor) -> torch.Tensor:
-        for layer in self.layers:
+    def forward(
+        self,
+        x: torch.Tensor,
+        src_key_padding_mask: torch.Tensor,
+        *,
+        return_mid: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        mid_idx = max(0, len(self.layers) - 2)
+        h_mid = x
+        for i, layer in enumerate(self.layers):
             x = layer(x, src_key_padding_mask)
-        return x
+            if return_mid and i == mid_idx:
+                h_mid = x
+        return (x, h_mid) if return_mid else x

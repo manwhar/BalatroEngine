@@ -598,6 +598,29 @@ pub fn solve_combat_step_with_picks(
 	policy_action: i32, policy_picks: Option<[i32; MAX_PICKS]>, full_combat: bool,
 	weights_opt: Option<CombatEconWeights>,
 ) -> Option<CombatDecision> {
+	solve_combat_step_with_mode(
+		g,
+		hide_face_down,
+		jokers_reordered,
+		mask,
+		policy_action,
+		policy_picks,
+		full_combat,
+		weights_opt,
+		false,
+	)
+}
+
+/// Same as [`solve_combat_step_with_picks`], with `fast_guard = true` skipping the expensive
+/// Ante `<= 2` CRN-24 `solve_regime_b` discard simulation (retaining utility swaps, `DNA`/`Sixth`,
+/// `h == 1` lethal/rescue, and `Trading Card` Disc-1 triggers for 5x+ rollout throughput).
+#[must_use]
+#[expect(clippy::too_many_arguments, reason = "policy action+picks+full_combat+fast_guard entrypoint")]
+pub fn solve_combat_step_with_mode(
+	g: &Game, hide_face_down: bool, jokers_reordered: bool, mask: &[u8; N_ACTIONS],
+	policy_action: i32, policy_picks: Option<[i32; MAX_PICKS]>, full_combat: bool,
+	weights_opt: Option<CombatEconWeights>, fast_guard: bool,
+) -> Option<CombatDecision> {
 	if g.is_terminal() {
 		return None;
 	}
@@ -641,8 +664,10 @@ pub fn solve_combat_step_with_picks(
 		&& g.round.discards_used < 0.5
 		&& !senv.has_hidden_joker
 		&& g.areas.jokers.iter().any(|j| !j.core.debuff && j.is_joker(Joker::Trading));
-	let want_disc_refine =
-		pol_is_disc && discards_left > 0.0 && mask[ACT_DISCARD] != 0 && (g.run.ante <= 2 || has_trading_disc1);
+	let want_disc_refine = pol_is_disc
+		&& discards_left > 0.0
+		&& mask[ACT_DISCARD] != 0
+		&& ((!fast_guard && g.run.ante <= 2) || has_trading_disc1);
 
 	if !want_dna_sixth && !want_last_hand && !want_disc_refine {
 		return None;
@@ -683,7 +708,7 @@ pub fn solve_combat_step_with_picks(
 	if want_disc_refine {
 		let has_1hand_lethal = need <= 0.0 || plays.first().is_some_and(|p| p.min_score >= need);
 		let kd = KnownDeck::from_game(g, hide_face_down);
-		if g.run.ante <= 2 && !has_1hand_lethal && !plays.is_empty() {
+		if !fast_guard && g.run.ante <= 2 && !has_1hand_lethal && !plays.is_empty() {
 			let (best_play, _) =
 				select_lethal_aligned_play(&plays, &w, policy_action, hands_left, need);
 			if let Some(dec) = solve_regime_b(

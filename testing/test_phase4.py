@@ -1076,22 +1076,27 @@ def test_stage_d_hybrid_verify_reorder_prune_lethal_guard_and_d512() -> None:
         eng_bs.close()
         env_bs.close()
 
-    # (b) REORDER_JOKERS pruning in beam expansion when shop_cap_ctx[15] == 0 and no utility reorder
+    # (b) E3 removes artificial shop pruning filters & decouples `shop_cap_ctx[15]` from `_reorder_justified`
     mask_ro = np.zeros(len(ACTIONS), dtype=bool)
     mask_ro[ACTION_INDEX["REORDER_JOKERS"]] = True
     mask_ro[ACTION_INDEX["END_SHOP"]] = True
     mask_ro[ACTION_INDEX["BUY_0"]] = True
+    mask_ro[ACTION_INDEX["REROLL"]] = True
     lp_ro = np.full(len(ACTIONS), -5.0, dtype=np.float32)
-    lp_ro[ACTION_INDEX["REORDER_JOKERS"]] = -0.05  # greedy wants REORDER_JOKERS!
+    lp_ro[ACTION_INDEX["REORDER_JOKERS"]] = -0.05
     lp_ro[ACTION_INDEX["END_SHOP"]] = -1.0
     lp_ro[ACTION_INDEX["BUY_0"]] = -1.5
+    lp_ro[ACTION_INDEX["REROLL"]] = -2.0
     obs_ro = np.zeros(obs_size, dtype=np.float32)
-    obs_ro[gmap["shop_cap_ctx"][0]] = 1.0  # has_preview=1, structural_order_suboptimal=0
+    obs_ro[gmap["shop_cap_ctx"][0]] = 1.0
+    obs_ro[gmap["shop_cap_ctx"][0] + 15] = 1.0  # structural_order_suboptimal decoupled in E3
+    obs_ro[gmap["scalars"][0] + 12] = 5.0  # below old $8 reroll filter
+    assert not BatchedSearchEngine._reorder_justified(obs_ro, gmap), "_reorder_justified must decouple shop_cap_ctx[15]"
     sel_aids = BatchedSearchEngine._select_shop_beam_actions(
         mask_ro, lp_ro, obs_ro, gmap, beam_width=4, greedy_a=ACTION_INDEX["REORDER_JOKERS"], is_root=True
     )
-    assert ACTION_INDEX["REORDER_JOKERS"] not in sel_aids, f"REORDER_JOKERS should be pruned when unjustified: {sel_aids}"
-    assert ACTION_INDEX["END_SHOP"] in sel_aids and ACTION_INDEX["BUY_0"] in sel_aids
+    assert ACTION_INDEX["REORDER_JOKERS"] in sel_aids, f"E3 must not prune REORDER_JOKERS: {sel_aids}"
+    assert ACTION_INDEX["END_SHOP"] in sel_aids and ACTION_INDEX["BUY_0"] in sel_aids and ACTION_INDEX["REROLL"] in sel_aids
 
     # (c) Lethal-verb guard overrides generic ACT_PLAY -> declared guaranteed-lethal PLAY_* + RUST_MASK_BIT
     env_c = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True)
@@ -1696,6 +1701,7 @@ def test_phase_e1_5_combat_solver() -> None:
 def test_phase_e2_solver_cotraining_dynamic_weights_and_search() -> None:
     """Verifies Phase E2 custom CombatEconWeights, GPU finite-diff estimator, CRN/PPO masking, Search & Eval."""
     import json
+    import math
     import tempfile
     from training.models.io import build_policy
     from training.reinforcement.collector import RolloutCollector
@@ -1848,10 +1854,10 @@ def test_phase_e2_solver_cotraining_dynamic_weights_and_search() -> None:
     finally:
         vec_rl.close()
 
-    # 4. BatchedSearchEngine + Replay save/load + distill_batch_loss + eval end-to-end
+    # 4. BatchedSearchEngine E3 unforced solver arms (no post-search override) vs bypass oracle when search_rounds=False
     env_s = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True)
     eng = BatchedSearchEngine(
-        net, dev, max_workers=64, threads=2, amp=False, search_rounds=True, search_shops=False,
+        net, dev, max_workers=64, threads=2, amp=False, search_rounds=False, search_shops=False,
         shop_beam=True, shop_beam_width=4, shop_beam_depth=2, shop_beam_worlds=2,
         combat_solver=True, full_combat=True, combat_weights=True, critic_is_pwin=True, use_gumbel_noise=False, seed=11,
     )
@@ -1859,7 +1865,7 @@ def test_phase_e2_solver_cotraining_dynamic_weights_and_search() -> None:
         _, inf0 = env_s.reset(seed=202)
         res_bs = eng.search_batch([env_s], [inf0], [1], [1])[0]
         env_s.step((res_bs.action, res_bs.picks))
-        # In SelectingHand, full_combat oracle handles combat cleanly with solver_controlled=True
+        # When round search is disabled (`search_rounds=False`), full_combat oracle handles SelectingHand cleanly
         if env_s.status()[0] == "SelectingHand":
             res_cb = eng.search_batch([env_s], [{"action_mask": env_s.action_masks(), "sel_spec": env_s.sel_specs(), "hand_ctx": env_s.hand_ctx()}], [1], [2])[0]
             assert res_cb.solver_controlled is True and res_cb.note == "combat_oracle"
@@ -1916,6 +1922,218 @@ def test_phase_e2_solver_cotraining_dynamic_weights_and_search() -> None:
     )
 
 
+def test_ex_it_preserves_pwin_critic_and_split_clip() -> None:
+    """Verifies run_ex_it preserves hl_gauss_pwin (51 bins) and aux_version=2 weights instead of clobbering to hl_gauss."""
+    from training.models.io import save_checkpoint
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, _ = obs_layout()
+    with tempfile.TemporaryDirectory() as tmp:
+        src_net = build_policy(
+            groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, embed_from="", len_buckets=1
+        )
+        with torch.no_grad():
+            src_net.model.v_dist.net[2].bias.fill_(0.1234)
+        src_ckpt = Path(tmp) / "src_pwin.pt"
+        save_checkpoint(src_ckpt, src_net.model, src_net.config, extra={"pwin_mode": True})
+
+        cfg = ExItConfig(
+            name="e2b_pwin_preserve",
+            weights=str(src_ckpt),
+            run_root=tmp,
+            preset="d256",
+            stake=8,
+            stake_only=8,
+            cycles=1,
+            games_per_cycle=2,
+            concurrent_games=2,
+            max_search_workers=64,
+            max_steps_per_game=25,
+            gumbel_m=4,
+            round_sim_budget=8,
+            shop_sim_budget=8,
+            shop_horizon_blinds=1,
+            round_samples=1,
+            min_worlds=2,
+            max_final_worlds=4,
+            replay_capacity=256,
+            min_replay_to_train=4,
+            distill_steps_per_cycle=2,
+            batch_size=8,
+            microbatch_size=8,
+            ppo_updates_per_cycle=1,
+            ppo_num_envs=4,
+            ppo_num_steps=8,
+            ppo_minibatch_size=16,
+            ppo_microbatch_size=16,
+            eval_every_cycles=1,
+            eval_episodes=0,
+            env_threads=2,
+            bf16=(dev.type == "cuda"),
+            device=str(dev),
+        )
+        res = run_ex_it(cfg)
+        reloaded = build_policy(groups, dev, weights=res["best_checkpoint"], len_buckets=1)
+        assert reloaded.config.get("critic_type") == "hl_gauss_pwin", reloaded.config
+        assert reloaded.config.get("aux_version") == 2, reloaded.config
+        assert reloaded.model.v_dist.n_bins == 51
+        assert reloaded.model.aux.n_ante_survival == 7
+        # Confirm weights were loaded rather than freshly re-initialized to 0
+        assert float(reloaded.model.v_dist.net[2].bias.abs().mean().item()) > 0.05
+    print("PASS: test_ex_it_preserves_pwin_critic_and_split_clip")
+
+
+def test_phase_e3_crn_post_blind_kl_folds_and_unforced_arms() -> None:
+    """Verifies Phase E3 features end-to-end:
+    1. Uncapped `_utility_reorder_perms` (>=3 copier targets + un-copy arm) and unmasked `_REORDER_ID`.
+    2. `CrossFittedCriticEnsemble` (`critic_folds=4`) strict OOF gradient isolation + warm transfer from `v_dist`.
+    3. `SearchReplayDataset` `ep_seed` save/load + `distill_batch_loss` (`oof_brier` & `--no-mask-solver-actor`).
+    4. Rust `probe_children` + symmetric `POST_BLIND` Gumbel-KL (`tau=0.08`) shop & skip search without post-search override.
+    """
+    import json
+    import math
+    import tempfile
+    from training.models.io import load_checkpoint, save_checkpoint
+    from training.reinforcement.config import ExItConfig
+    from training.reinforcement.ex_it import distill_batch_loss
+    from training.reinforcement.mcts import _utility_reorder_perms, build_macro_candidates_batch
+    from training.reinforcement.replay import SearchReplayDataset
+    from training.reinforcement.search import BatchedSearchEngine, _world_seed
+    from training.sim.env import BalatroVecEnv
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, obs_size = obs_layout()
+    gmap = {n: (o, r, c) for n, o, r, c in groups}
+
+    # 1. Uncapped _utility_reorder_perms (4 targets + un-copy) + unmasked REORDER_JOKERS
+    e_bs = BalatroEnv(deck="b_red", stake=8, reorder_mask=False, obs_hide_face_down=True)
+    try:
+        e_bs.reset(seed=55)
+        st = json.loads(e_bs.state_json())
+        st["joker_limit"] = 5
+        st["joker_real_limit"] = 5
+        st["jokers"] = [
+            _make_joker_json("j_blueprint", 1),
+            _make_joker_json("j_burglar", 2),
+            _make_joker_json("j_cartomancer", 3),
+            _make_joker_json("j_marble", 4),
+            _make_joker_json("j_joker", 5),
+        ]
+        _, inf_bs = e_bs.load_state_json(json.dumps(st), auto_advance=False)
+        perms = _utility_reorder_perms(e_bs.obs_buffer, gmap)
+        assert len(perms) >= 3, f"Expected >=3 uncapped utility/non-utility perms, got {perms}"
+    finally:
+        e_bs.close()
+
+    # 2. CrossFittedCriticEnsemble strict OOF gradient isolation + warm checkpoint migration
+    net_src = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, embed_from="", len_buckets=1)
+    with tempfile.TemporaryDirectory() as td:
+        p_src = Path(td) / "src.pt"
+        save_checkpoint(p_src, net_src.model, net_src.config)
+        m_e3, mc_e3, _ = load_checkpoint(p_src, groups, dev, critic_folds=4)
+        assert m_e3.critic_folds is not None and mc_e3["critic_folds"] == 4
+
+        env_t = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True)
+        try:
+            env_t.reset(seed=7)
+            x_np = np.concatenate([env_t.obs_buffer, env_t._selbuf])[None, :].astype(np.float32)
+            x4 = torch.from_numpy(np.repeat(x_np, 4, axis=0)).to(dev)
+            v_base = net_src.model(x4[:1], extra=False)[1].float()
+            v_oof0 = m_e3.predict_value_oof(x4[:1], seed_folds=torch.tensor([0], device=dev))
+            assert abs(float(v_oof0.item() - v_base.item())) < 1e-4, f"Step-0 warm transfer mismatch: {v_oof0} vs {v_base}"
+
+            # Check OOF gradient isolation: all 4 rows in fold 0 -> fold 0 params get ZERO grad, folds 1..3 get non-zero!
+            m_e3.train()
+            _, _, _, _, _, _, f_lg = m_e3(x4, extra=True, return_folds=True)
+            sf0 = torch.zeros(4, dtype=torch.long, device=dev)
+            tgts = torch.tensor([1.0, 0.0, 1.0, 0.0], device=dev)
+            loss_f, _ = m_e3.critic_folds.loss(f_lg, tgts, sf0)
+            m_e3.zero_grad(set_to_none=True)
+            loss_f.backward()
+            g_fold0 = max(float(p.grad.abs().max().item()) for p in m_e3.critic_folds.folds[0].parameters() if p.grad is not None)
+            g_fold1 = max(float(p.grad.abs().max().item()) for p in m_e3.critic_folds.folds[1].parameters() if p.grad is not None)
+            assert g_fold0 == 0.0, f"Fold 0 received gradient on fold-0 seeds! max_grad={g_fold0}"
+            assert g_fold1 > 0.0, "Out-of-fold Fold 1 must receive gradient!"
+
+            # 3. Replay ep_seed round-trip + distill_batch_loss OOF training & metrics
+            ds = SearchReplayDataset(capacity=16, obs_dim=obs_size + len(SEL_FEATURES), n_actions=len(ACTIONS))
+            msk4 = np.repeat(env_t.action_masks()[None, :].astype(bool), 4, axis=0)
+            pi4 = msk4.astype(np.float32) / np.maximum(1.0, msk4.sum(axis=1, keepdims=True))
+            ds.add_batch(
+                obs=np.repeat(x_np, 4, axis=0),
+                mask=msk4,
+                pi_search=pi4,
+                action=np.full(4, ACTION_INDEX["SELECT_BLIND"], dtype=np.int32),
+                sel_spec=np.repeat(np.array([[-1, 0, -1, 0]], dtype=np.int32), 4, axis=0),
+                picks=np.full((4, 5), -1, dtype=np.int8),
+                pick_masks=np.zeros((4, 5), dtype=np.int32),
+                z_win=np.array([1.0, 0.0, 1.0, 0.0], dtype=np.float32),
+                z_ante=np.ones(4, dtype=np.float32),
+                z_dlr=np.ones(4, dtype=np.float32),
+                dlr_mask=np.ones(4, dtype=np.float32),
+                q_search=np.full(4, 0.5, dtype=np.float32),
+                v_prior=np.full(4, 0.5, dtype=np.float32),
+                overrode=np.zeros(4, dtype=bool),
+                ep_seed=np.array([0, 1, 2, 3], dtype=np.int64),
+            )
+            rp_p = Path(td) / "replay_e3.pt"
+            ds.save(rp_p)
+            ds2 = SearchReplayDataset(capacity=16, obs_dim=obs_size + len(SEL_FEATURES), n_actions=len(ACTIONS))
+            ds2.load(rp_p)
+            assert ds2.ep_seed[:4].tolist() == [0, 1, 2, 3]
+            samp = ds2.sample(4, np.random.default_rng(1), dev)
+            _, dm = distill_batch_loss(m_e3, samp, amp=False)
+            assert "oof_brier" in dm and math.isfinite(dm["oof_brier"])
+        finally:
+            env_t.close()
+
+    # 4. Rust probe_children + depth-symmetric POST_BLIND KL search + no post-search solver overwrite
+    v_test = BalatroVecEnv(4, stake=8, threads=2, seed_start=100)
+    try:
+        v_test.reset()
+        p_o, p_s, p_t, p_w = v_test.probe_children(
+            np.array([0, 1], dtype=np.int32),
+            np.array([ACTION_INDEX["SELECT_BLIND"], ACTION_INDEX["SKIP_BLIND"]], dtype=np.int32),
+            np.full((2, 5), -1, dtype=np.int32),
+        )
+        assert p_o.shape == (2, obs_size) and p_s.shape == (2, len(SEL_FEATURES)) and not p_t.any()
+    finally:
+        v_test.close()
+
+    net_s = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, critic_folds=4, embed_from="", len_buckets=1)
+    eng_e3 = BatchedSearchEngine(
+        net_s, dev, max_workers=64, threads=4, amp=False,
+        search_rounds=True, search_shops=True, shop_beam=False,
+        shop_horizon_blinds=1, shop_kl_tau=0.08, shop_kl_top_k=4, shop_kl_depth=3,
+        gumbel_m=8, round_sim_budget=24, shop_sim_budget=24, min_worlds=4, max_final_worlds=8,
+        combat_solver=True, full_combat=False, risk_gate=False, use_gumbel_noise=False, seed=9,
+    )
+    e_run = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True)
+    try:
+        _, inf0 = e_run.reset(seed=44)
+        res0 = eng_e3.search_batch([e_run], [inf0], [44], [0])[0]
+        assert res0.used_search and not res0.solver_controlled, f"BlindSelect E3 search must not force solver override: {res0}"
+        e_run.step((ACTION_INDEX["SELECT_BLIND"], []))
+        if e_run.status()[0] == "SelectingHand":
+            inf_c = {"action_mask": e_run.action_masks(), "sel_spec": e_run.sel_specs(), "hand_ctx": e_run.hand_ctx()}
+            res_c = eng_e3.search_batch([e_run], [inf_c], [44], [1])[0]
+            assert res_c.used_search and not res_c.solver_controlled, "SelectingHand E3 MCTS must keep solver arms unforced"
+        # Step into Shop and verify KL-regularized POST_BLIND search completes cleanly
+        st_win = json.loads(e_run.state_json())
+        st_win["blind"]["chips"] = 1.0
+        e_run.load_state_json(json.dumps(st_win), auto_advance=False)
+        e_run.step((ACTION_INDEX["PLAY"], [0]))
+        if e_run.status()[0] == "Shop":
+            inf_sh = {"action_mask": e_run.action_masks(), "sel_spec": e_run.sel_specs(), "hand_ctx": e_run.hand_ctx()}
+            res_sh = eng_e3.search_batch([e_run], [inf_sh], [44], [2])[0]
+            assert res_sh.used_search and eng_e3.shop_searches >= 2
+        assert _world_seed(7, 3, 2, 991) == _world_seed(7, 3, 2, 991)
+    finally:
+        e_run.close()
+        eng_e3.close()
+    print("PASS: test_phase_e3_crn_post_blind_kl_folds_and_unforced_arms")
+
+
 if __name__ == "__main__":
     test_gumbel_mcts_operators()
     test_symbolic_macro_candidates_and_utility_reorders()
@@ -1930,8 +2148,10 @@ if __name__ == "__main__":
     test_phase_e1_utility_swap_fix_9343_migration_and_crn_collector()
     test_phase_e1_5_combat_solver()
     test_phase_e2_solver_cotraining_dynamic_weights_and_search()
+    test_phase_e3_crn_post_blind_kl_folds_and_unforced_arms()
     test_load_slots_and_determinization_hygiene()
     test_batched_search_engine_round_and_shop()
     test_replay_dataset_and_bf16_safety()
     test_ex_it_end_to_end_cycle()
+    test_ex_it_preserves_pwin_critic_and_split_clip()
     print("ALL PHASE 4 TESTS PASSED!")

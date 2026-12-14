@@ -885,9 +885,26 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--shop-beam-verify-worlds", type=int, default=6, help="Resampled worlds per Stage-2 finalist.")
     p.add_argument("--shop-beam-verify-blinds", type=int, default=1, help="Rollout horizon in blinds for Shop Stage-2 verification.")
     p.add_argument("--no-lethal-verb-guard", action="store_true", help="Disable tactical guaranteed-lethal declared-verb guard.")
+    p.add_argument("--no-search-rounds", action="store_true", help="Disable round search during --search-shop (uses combat solver/greedy on combat).")
     p.add_argument("--no-beam-round-search", action="store_true", help="Disable targeted round lookahead during --shop-beam.")
-    p.add_argument("--search-shop-horizon", type=int, default=4, help="Shop search lookahead horizon in blinds.")
+    p.add_argument("--search-shop-horizon", type=int, default=1, help="Shop search lookahead horizon in blinds (default 1 = POST_NEXT_BLIND_CASHOUT).")
+    p.add_argument("--shop-kl-tau", type=float, default=0.08, help="KL temperature tau for interior shop rollouts (0 disables).")
+    p.add_argument("--shop-kl-top-k", type=int, default=3, help="Top-K interior shop actions probed via probe_children.")
+    p.add_argument("--shop-kl-depth", type=int, default=1, help="Max interior shop steps with KL probe lookahead.")
+    p.add_argument("--shop-conf-thresh", type=float, default=0.80, help="Policy confidence threshold below which Shop/Pack triggers search.")
+    p.add_argument("--search-min-worlds", type=int, default=4, help="Minimum paired CRN worlds per stage.")
+    p.add_argument("--search-max-worlds", type=int, default=8, help="Maximum paired CRN worlds for finalists (M_crn=8..16).")
+    p.add_argument("--search-c-scale", type=float, default=2.0, help="Gumbel sigma Q-value scale factor.")
+    p.add_argument("--search-prior-mix", type=float, default=0.005, help="Uniform smoothing floor mixed into prior log-probs during search.")
+    p.add_argument("--no-risk-gate", action="store_true", help="Disable unanimous-clear risk gate on round search.")
+    p.add_argument("--critic-fold-weights", default="", help="Optional comma-separated cross-fitted fold checkpoints.")
     p.add_argument("--search-m", type=int, default=16, help="Gumbel Top-K macro-action budget per state.")
+    p.add_argument("--macro-vine-search", action="store_true", help="Enable Step E +H-Ante / Full-Run CRN Macro Search on pivotal Ante <= max_ante macro steps.")
+    p.add_argument("--macro-search-max-ante", type=int, default=5)
+    p.add_argument("--macro-search-arms", type=int, default=4)
+    p.add_argument("--macro-search-worlds", type=int, default=8)
+    p.add_argument("--macro-search-horizon-antes", type=int, default=3, help="0 = full-run to win/loss; >0 = +H Antes leaf critic bootstrap.")
+    p.add_argument("--macro-search-ent-thresh", type=float, default=0.35)
     p.add_argument("--search-batched", action="store_true", help="Multiplex games concurrently via BatchedSearchEngine.")
     p.add_argument("--search-batch-games", type=int, default=128)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -982,8 +999,18 @@ def main(argv: list[str] | None = None) -> None:
             f"win={res['sampled_win']:.2%} [95% CI {slo:.2%}..{shi:.2%}] "
             f"mean_ante={res['sampled_ante']:.2f} blinds={res['sampled_blinds']:.2f}"
         )
-    if args.search or args.shop_beam:
+    if args.search or args.search_shop or args.shop_beam or args.search_batched or args.macro_vine_search:
         from .search import detect_critic_is_pwin, evaluate_with_search
+
+        fold_models: list[Any] | None = None
+        if args.critic_fold_weights:
+            fold_paths = [fp.strip() for fp in args.critic_fold_weights.split(",") if fp.strip()]
+            if fold_paths:
+                fold_models = []
+                for fp in fold_paths:
+                    fm = build_policy(groups, dev, weights=fp, len_buckets=4).model
+                    fm.eval()
+                    fold_models.append(fm)
 
         sres = evaluate_with_search(
             net,
@@ -1006,16 +1033,33 @@ def main(argv: list[str] | None = None) -> None:
             shop_beam_verify_blinds=args.shop_beam_verify_blinds,
             lethal_verb_guard=not args.no_lethal_verb_guard,
             shop_horizon_blinds=args.search_shop_horizon,
+            shop_kl_tau=args.shop_kl_tau,
+            shop_kl_top_k=args.shop_kl_top_k,
+            shop_kl_depth=args.shop_kl_depth,
+            shop_conf_thresh=args.shop_conf_thresh,
+            min_worlds=args.search_min_worlds,
+            max_final_worlds=args.search_max_worlds,
+            c_scale=args.search_c_scale,
+            lp_prior_mix=args.search_prior_mix,
+            risk_gate=not args.no_risk_gate,
+            search_rounds=not args.no_search_rounds,
             gumbel_m=args.search_m,
-            batched=args.search_batched or args.shop_beam,
+            batched=args.search_batched or args.shop_beam or args.search_shop,
             batch_games=args.search_batch_games,
             reorder_mask=args.reorder_mask,
             threads=args.threads,
             amp=(dev.type == "cuda"),
             critic_is_pwin=detect_critic_is_pwin(args.weights),
+            critic_fold_models=fold_models,
             combat_solver=bool(args.combat_solver or args.full_combat),
             full_combat=bool(args.full_combat),
             combat_weights=bool(args.combat_weights),
+            macro_vine_search=bool(args.macro_vine_search),
+            macro_search_max_ante=int(args.macro_search_max_ante),
+            macro_search_arms=int(args.macro_search_arms),
+            macro_search_worlds=int(args.macro_search_worlds),
+            macro_search_horizon_antes=int(args.macro_search_horizon_antes),
+            macro_search_ent_thresh=float(args.macro_search_ent_thresh),
         )
         slo2, shi2 = sres["search_ci"]
         spg = sres["elapsed_sec"] / max(1, sres["search_games"])

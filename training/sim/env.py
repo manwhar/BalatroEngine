@@ -504,6 +504,10 @@ class BalatroVecEnv:
         self._specs = np.zeros((self.n, len(self.sel_verbs), 3), dtype=np.int32)
         self._hctx = np.zeros((self.n, HS_CTX), dtype=np.int32)
         self._cards = np.full((self.n, 5), -1, dtype=np.int32)
+        self._probe_obs: np.ndarray | None = None
+        self._probe_sel: np.ndarray | None = None
+        self._probe_term: np.ndarray | None = None
+        self._probe_won: np.ndarray | None = None
         self.next_seed = int(seed_start)
         self.reset_seeds = np.zeros(self.n, dtype=np.uint64)
         self._seed_ar = np.arange(self.n, dtype=np.uint64)
@@ -608,6 +612,27 @@ class BalatroVecEnv:
         )
         return self._obs_dict(), self._infos_now({})
 
+    def snapshot_slot(self, idx: int) -> BalatroEnv:
+        """Returns a lightweight standalone `BalatroEnv` snapshot cloned directly from VecEnv slot `idx`."""
+        core = self._core.snapshot_slot(int(idx))
+        snap = object.__new__(BalatroEnv)
+        snap.deck = "b_red"
+        snap.stake = 8
+        snap.max_steps = 3000
+        snap.groups = self.groups
+        snap.obs_size = self.obs_size
+        snap.actions = self.actions
+        snap.n_actions = self.n_actions
+        snap.sel_verbs = self.sel_verbs
+        snap._core = core
+        snap._buf = np.zeros(self.obs_size, dtype=np.float32)
+        snap._selbuf = np.zeros(len(SEL_FEATURES), dtype=np.float32)
+        snap._mask = np.zeros(self.n_actions, dtype=np.uint8)
+        snap._specs = np.zeros((len(self.sel_verbs), 3), dtype=np.int32)
+        snap._hctx = np.zeros(HS_CTX, dtype=np.int32)
+        snap._seed_counter = 0
+        return snap
+
     def game_statuses(self) -> list[tuple[str, int, int, float, float, bool, bool]]:
         """Returns `(state_name, ante, round, chips, blind_chips, run_won, is_terminal)` per slot."""
         return [tuple(s) for s in self._core.game_statuses()]
@@ -620,21 +645,56 @@ class BalatroVecEnv:
         *,
         full_combat: bool = False,
         weights: np.ndarray | None = None,
+        fast_guard: bool = False,
     ) -> tuple[int, int, int, int]:
         """Runs Phase E1.5/E2 Rust combat solver in parallel across slots, mutating `actions`/`picks` in place."""
         a = np.ascontiguousarray(actions, dtype=np.int32)
         p = np.ascontiguousarray(picks, dtype=np.int32)
         act_u8 = None if active_slots is None else np.ascontiguousarray(active_slots, dtype=np.uint8)
         w_f64 = None if weights is None else np.ascontiguousarray(weights, dtype=np.float64)
-        if w_f64 is None:
-            counts = self._core.apply_combat_solver(a, p, act_u8, bool(full_combat))
-        else:
-            counts = self._core.apply_combat_solver(a, p, act_u8, bool(full_combat), w_f64)
+        counts = self._core.apply_combat_solver(a, p, act_u8, bool(full_combat), w_f64, bool(fast_guard))
         if a is not actions:
             actions[:] = a
         if p is not picks:
             picks[:] = p
         return int(counts[0]), int(counts[1]), int(counts[2]), int(counts[3])
+
+    def probe_children(
+        self,
+        slot_indices: np.ndarray | Sequence[int],
+        actions: np.ndarray | Sequence[int],
+        picks: np.ndarray,
+        resample_seeds: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Clones `slot_indices`, steps `(actions, picks)` in parallel without mutating live slots.
+
+        Returns temporary buffer views `(obs, sel, term_u8, won_u8)` valid until the next `probe_children` call.
+        """
+        sl = np.ascontiguousarray(slot_indices, dtype=np.int32)
+        act = np.ascontiguousarray(actions, dtype=np.int32)
+        pk = np.ascontiguousarray(picks, dtype=np.int32)
+        p = int(sl.shape[0])
+        if p == 0:
+            return (
+                np.empty((0, self.obs_size), dtype=np.float32),
+                np.empty((0, len(SEL_FEATURES)), dtype=np.float32),
+                np.empty(0, dtype=bool),
+                np.empty(0, dtype=bool),
+            )
+        if self._probe_obs is None or self._probe_obs.shape[0] < p:
+            cap = max(p, 64)
+            self._probe_obs = np.empty((cap, self.obs_size), dtype=np.float32)
+            self._probe_sel = np.empty((cap, len(SEL_FEATURES)), dtype=np.float32)
+            self._probe_term = np.empty(cap, dtype=np.uint8)
+            self._probe_won = np.empty(cap, dtype=np.uint8)
+        assert self._probe_sel is not None and self._probe_term is not None and self._probe_won is not None
+        o_v = self._probe_obs[:p]
+        s_v = self._probe_sel[:p]
+        t_v = self._probe_term[:p]
+        w_v = self._probe_won[:p]
+        rs = None if resample_seeds is None else np.ascontiguousarray(resample_seeds, dtype=np.uint64)
+        self._core.probe_children(sl, act, pk, o_v, s_v, t_v, w_v, rs)
+        return o_v, s_v, t_v.view(bool), w_v.view(bool)
 
 
 def env_kwargs(cfg: dict[str, Any]) -> dict[str, Any]:

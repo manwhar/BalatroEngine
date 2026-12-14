@@ -84,6 +84,7 @@ def distill_batch_loss(
     mb_z_ante = batch["z_ante"]
     mb_z_dlr = batch["z_dlr"]
     mb_dlr_mask = batch["dlr_mask"]
+    mb_ep_seed = batch.get("ep_seed")
     w = batch["weights"].float()
     am = batch["actor_mask"].float() if "actor_mask" in batch else torch.ones_like(w)
     w_act = w * am
@@ -91,9 +92,11 @@ def distill_batch_loss(
     w_act_sum = w_act.sum().clamp(min=1e-6)
 
     use_amp = bool(amp and xb.device.type == "cuda")
+    use_folds = getattr(model, "critic_folds", None) is not None
     with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
-        out = model(xb, extra=True)
-        logits, v_pred, hand_h, glob_h, hand_info, joker_h = out
+        out = model(xb, extra=True, return_folds=True) if use_folds else model(xb, extra=True)
+        logits, v_pred, hand_h, glob_h, hand_info, joker_h = out[:6]
+        fold_logits = out[6] if (use_folds and len(out) > 6) else None
         ro = glob_h[:, 0]
         lp_all, ent_a = model.action_dist(logits, ro, mb_mask)
         v_logits = model.v_dist.forward_logits(ro) if model.v_dist is not None else None
@@ -162,6 +165,12 @@ def distill_batch_loss(
         loss_val = model.v_dist.loss(v_logits, mb_z_win, weights=w)
     else:
         loss_val = (0.5 * ((v_pred.float() - mb_z_win.float()) ** 2) * w).sum() / w_sum
+    extra_val_m: dict[str, float] = {}
+    if getattr(model, "critic_folds", None) is not None and fold_logits is not None:
+        sf = mb_ep_seed if mb_ep_seed is not None else torch.full((xb.shape[0],), -1, device=xb.device, dtype=torch.long)
+        loss_folds, oof_brier = model.critic_folds.loss(fold_logits, mb_z_win, sf, weights=w)
+        loss_val = 0.5 * (loss_val + loss_folds)
+        extra_val_m["oof_brier"] = oof_brier
 
     # 4. Auxiliary heads (P(win), P(beat_ante), future dollars)
     aux_m: dict[str, float] = {}
@@ -268,6 +277,7 @@ def distill_batch_loss(
         "pick_acc": pick_acc,
         "brier": brier,
         "ent": float(mean_ent.detach().item()),
+        **extra_val_m,
         **aux_m,
     }
     return total, metrics
@@ -406,7 +416,8 @@ def _collect_search_games(
                         "v": sres.v_prior,
                         "kl": sres.kl_prior,
                         "ov": sres.overrode_greedy,
-                        "actor_mask": not bool(sres.solver_controlled),
+                        "actor_mask": True if (not cfg.mask_solver_actor) else (not bool(sres.solver_controlled)),
+                        "ep_seed": int(game_ids[s]),
                         "ante_up": ante_up,
                     }
                 )
@@ -459,6 +470,7 @@ def _collect_search_games(
                         kl_b = np.array([x["kl"] for x in tr], dtype=np.float32)
                         ov_b = np.array([x["ov"] for x in tr], dtype=bool)
                         am_b = np.array([x["actor_mask"] for x in tr], dtype=bool)
+                        seed_b = np.array([x["ep_seed"] for x in tr], dtype=np.int64)
                         prio = replay.compute_priorities(q_b, v_b, kl_b + 0.25 * np.abs(z_win_arr - v_b), ov_b)
 
                         steps_added += replay.add_batch(
@@ -478,6 +490,7 @@ def _collect_search_games(
                             overrode=ov_b,
                             priorities=prio,
                             actor_mask=am_b,
+                            ep_seed=seed_b,
                         )
 
                     trajs[s].clear()
@@ -581,13 +594,18 @@ def _interleaved_ppo_tune(
         gae_lambda=cfg.ppo_gae_lambda,
         minibatch_size=cfg.ppo_minibatch_size,
         microbatch_size=cfg.ppo_microbatch_size,
-        critic_type=cfg.critic_type,
+        muon_max_grad_norm=float(cfg.muon_max_grad_norm),
+        adam_max_grad_norm=float(cfg.adam_max_grad_norm),
+        critic_type=str(cfg.critic_type if cfg.critic_type is not None else net.config.get("critic_type", "hl_gauss")),
+        critic_folds=int(cfg.critic_folds if cfg.critic_folds is not None else net.config.get("critic_folds", 0)),
         aux_heads=cfg.aux_heads,
+        aux_version=int(cfg.aux_version if cfg.aux_version is not None else net.config.get("aux_version", 1)),
         aux_coef=cfg.aux_coef,
         combat_solver=bool(cfg.combat_solver or cfg.full_combat),
         full_combat=bool(cfg.full_combat),
         dynamic_combat_weights=bool(cfg.dynamic_combat_weights),
         v_mc_blend=float(cfg.v_mc_blend),
+        mask_solver_actor=bool(cfg.mask_solver_actor),
         anchor_kl_coef=cfg.ppo_anchor_kl,
         anchor_kl_end=cfg.ppo_anchor_kl,
         anchor_kl_anneal_updates=0,
@@ -652,7 +670,7 @@ def _interleaved_ppo_tune(
         combat_solver=ppo_cfg.combat_solver,
         full_combat=ppo_cfg.full_combat,
         combat_weights_estimator=ppo_w_est,
-        mask_solver_actor=True,
+        mask_solver_actor=ppo_cfg.mask_solver_actor,
     )
 
     last_m: dict[str, float] = {}
@@ -701,16 +719,6 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
     groups, obs_size = obs_layout()
     teacher_net = None
     if cfg.student_preset:
-        net = build_policy(
-            groups,
-            device,
-            preset=cfg.student_preset,
-            critic_type=cfg.critic_type,
-            aux_heads=cfg.aux_heads,
-            weights=str(ckpt_path) if resumed_payload is not None else None,
-            len_buckets=cfg.len_buckets,
-            compile_model=False,
-        )
         if cfg.weights and not cfg.distill_replay:
             teacher_net = build_policy(
                 groups,
@@ -718,23 +726,61 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 preset=cfg.preset,
                 critic_type=cfg.critic_type,
                 aux_heads=cfg.aux_heads,
+                aux_version=cfg.aux_version,
                 weights=cfg.weights,
                 len_buckets=cfg.len_buckets,
                 compile_model=False,
             )
             teacher_net.model.eval()
             teacher_net.model.requires_grad_(False)
+        student_critic = (
+            cfg.critic_type
+            if cfg.critic_type is not None
+            else (str(teacher_net.config.get("critic_type", "hl_gauss")) if teacher_net is not None else (None if resumed_payload is not None else "hl_gauss"))
+        )
+        student_aux_ver = (
+            cfg.aux_version
+            if cfg.aux_version is not None
+            else (int(teacher_net.config.get("aux_version", 1)) if teacher_net is not None else None)
+        )
+        net = build_policy(
+            groups,
+            device,
+            preset=cfg.student_preset,
+            critic_type=student_critic,
+            aux_heads=cfg.aux_heads,
+            aux_version=student_aux_ver,
+            critic_folds=cfg.critic_folds,
+            weights=str(ckpt_path) if resumed_payload is not None else None,
+            len_buckets=cfg.len_buckets,
+            compile_model=False,
+        )
     else:
+        build_critic = cfg.critic_type if cfg.critic_type is not None else (None if init_weights else "hl_gauss")
         net = build_policy(
             groups,
             device,
             preset=cfg.preset,
-            critic_type=cfg.critic_type,
+            critic_type=build_critic,
             aux_heads=cfg.aux_heads,
+            aux_version=cfg.aux_version,
+            critic_folds=cfg.critic_folds,
             weights=init_weights,
             len_buckets=cfg.len_buckets,
             compile_model=False,
         )
+    critic_fold_models: list[Any] | None = None
+    if cfg.critic_fold_weights:
+        fold_paths = [p.strip() for p in cfg.critic_fold_weights.split(",") if p.strip()]
+        if fold_paths:
+            critic_fold_models = []
+            for fp in fold_paths:
+                fm = build_policy(groups, device, weights=fp, len_buckets=cfg.len_buckets, compile_model=False).model
+                fm.eval()
+                fm.requires_grad_(False)
+                critic_fold_models.append(fm)
+    resolved_critic_type = str(net.config.get("critic_type", getattr(net.model, "critic_type", "hl_gauss")))
+    resolved_aux_ver = int(net.config.get("aux_version", 1))
     opt, emb_ids = build_optimizer(
         net.model,
         optimizer=cfg.optimizer,
@@ -782,7 +828,11 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             print(f"[ExIt:{cfg.name}] Loaded external replay {cfg.distill_replay}: {n_loaded:,} transitions", flush=True)
 
     # Auto-detect whether critic head is calibrated on [0, 1] P(win) vs blind rewards
-    critic_is_pwin = bool(resumed_payload is not None or detect_critic_is_pwin(init_weights))
+    critic_is_pwin = bool(
+        resumed_payload is not None
+        or resolved_critic_type == "hl_gauss_pwin"
+        or detect_critic_is_pwin(init_weights)
+    )
 
     logger = MetricsLogger(metrics_dir, resume=(resumed_payload is not None), resume_step=start_cycle if resumed_payload else None)
     history: list[dict[str, Any]] = list(logger.rows)
@@ -857,6 +907,10 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 round_sim_budget=cfg.round_sim_budget,
                 shop_sim_budget=cfg.shop_sim_budget,
                 shop_horizon_blinds=cfg.shop_horizon_blinds,
+                shop_kl_tau=cfg.shop_kl_tau,
+                shop_kl_top_k=cfg.shop_kl_top_k,
+                shop_kl_depth=cfg.shop_kl_depth,
+                shop_conf_thresh=cfg.shop_conf_thresh,
                 round_samples=cfg.round_samples,
                 min_worlds=cfg.min_worlds,
                 max_final_worlds=cfg.max_final_worlds,
@@ -869,6 +923,7 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 bootstrap_round_pwin=True,
                 value_source=cfg.value_source,
                 critic_is_pwin=critic_is_pwin,
+                critic_fold_models=critic_fold_models,
                 lp_prior_mix=cfg.lp_prior_mix,
                 q_span_floor=cfg.q_span_floor,
                 combat_solver=bool(cfg.combat_solver or cfg.full_combat),
@@ -939,7 +994,18 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                         (loss_sub * scale).backward()
                         for mk, mv in m_sub.items():
                             step_m[mk] = step_m.get(mk, 0.0) + mv * scale
-                    nn.utils.clip_grad_norm_(net.model.parameters(), cfg.max_grad_norm)
+                    opts = getattr(opt, "opts", None)
+                    if opts is not None and len(opts) >= 2:
+                        muon_clip = float(getattr(cfg, "muon_max_grad_norm", 0.0) or cfg.max_grad_norm)
+                        adam_clip = float(getattr(cfg, "adam_max_grad_norm", 0.0) or cfg.max_grad_norm)
+                        m_ps = [p for g in opts[0].param_groups for p in g["params"] if p.grad is not None]
+                        a_ps = [p for o in opts[1:] for g in o.param_groups for p in g["params"] if p.grad is not None]
+                        if m_ps:
+                            nn.utils.clip_grad_norm_(m_ps, muon_clip)
+                        if a_ps:
+                            nn.utils.clip_grad_norm_(a_ps, adam_clip)
+                    else:
+                        nn.utils.clip_grad_norm_(net.model.parameters(), float(getattr(cfg, "adam_max_grad_norm", 0.0) or cfg.max_grad_norm))
                     opt.step()
                     for mk, mv in step_m.items():
                         distill_accum.setdefault(mk, []).append(mv)
@@ -1156,6 +1222,13 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
     p.add_argument("--full-combat", action="store_true", help="Enable full Regime A+B Rust combat oracle (skips round Gumbel search & masks actor distill).")
     p.add_argument("--dynamic-combat-weights", action="store_true", help="Feed batched GPU critic finite-difference CombatEconWeights into Rust solver.")
     p.add_argument("--v-mc-blend", type=float, default=0.0, help="Direct MC target blend for interleaved PPO critic.")
+    p.add_argument("--no-mask-solver-actor", action="store_true", help="Do not mask actor KL/PG on solver-assisted steps.")
+    p.add_argument("--critic-folds", type=int, default=None, help="Number of seed-fold cross-fitted critic heads (E=2..4).")
+    p.add_argument("--critic-fold-weights", default="", help="Optional comma-separated external fold checkpoint paths.")
+    p.add_argument("--shop-kl-tau", type=float, default=dflt.shop_kl_tau, help="Temperature tau for KL-regularized interior shop rollouts.")
+    p.add_argument("--shop-kl-top-k", type=int, default=dflt.shop_kl_top_k, help="Top-K actions evaluated via probe_children per KL shop step.")
+    p.add_argument("--shop-kl-depth", type=int, default=dflt.shop_kl_depth, help="Interior shop steps using KL lookahead probes.")
+    p.add_argument("--shop-conf-thresh", type=float, default=dflt.shop_conf_thresh, help="Policy confidence threshold below which Shop/Pack triggers search.")
     p.add_argument("--shop-beam", action="store_true", help="Use Stage D selective depth 2-3 intra-shop beam search.")
     p.add_argument("--shop-beam-width", type=int, default=dflt.shop_beam_width)
     p.add_argument("--shop-beam-depth", type=int, default=dflt.shop_beam_depth)
@@ -1172,6 +1245,7 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
     p.add_argument("--shop-sim-budget", type=int, default=dflt.shop_sim_budget)
     p.add_argument("--shop-horizon-blinds", type=int, default=dflt.shop_horizon_blinds)
     p.add_argument("--min-worlds", type=int, default=dflt.min_worlds)
+    p.add_argument("--max-final-worlds", type=int, default=dflt.max_final_worlds)
     p.add_argument("--c-scale", type=float, default=dflt.c_scale)
     p.add_argument("--lp-prior-mix", type=float, default=dflt.lp_prior_mix)
     p.add_argument("--q-span-floor", type=float, default=dflt.q_span_floor)
@@ -1197,6 +1271,10 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
     p.add_argument("--eval-seed", type=int, default=dflt.eval_seed)
     p.add_argument("--no-bf16", action="store_true")
     p.add_argument("--no-reorder-mask", action="store_true")
+    p.add_argument("--critic-type", choices=("scalar", "hl_gauss", "hl_gauss_pwin"), default=dflt.critic_type)
+    p.add_argument("--aux-version", type=int, default=dflt.aux_version)
+    p.add_argument("--muon-max-grad-norm", type=float, default=dflt.muon_max_grad_norm)
+    p.add_argument("--adam-max-grad-norm", type=float, default=dflt.adam_max_grad_norm)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
 
     ns = p.parse_args(argv)
@@ -1221,6 +1299,13 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         full_combat=bool(ns.full_combat),
         dynamic_combat_weights=bool(ns.dynamic_combat_weights),
         v_mc_blend=float(ns.v_mc_blend),
+        mask_solver_actor=not ns.no_mask_solver_actor,
+        critic_folds=ns.critic_folds,
+        critic_fold_weights=ns.critic_fold_weights,
+        shop_kl_tau=float(ns.shop_kl_tau),
+        shop_kl_top_k=int(ns.shop_kl_top_k),
+        shop_kl_depth=int(ns.shop_kl_depth),
+        shop_conf_thresh=float(ns.shop_conf_thresh),
         shop_beam=ns.shop_beam,
         shop_beam_width=ns.shop_beam_width,
         shop_beam_depth=ns.shop_beam_depth,
@@ -1237,6 +1322,7 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         shop_sim_budget=ns.shop_sim_budget,
         shop_horizon_blinds=ns.shop_horizon_blinds,
         min_worlds=ns.min_worlds,
+        max_final_worlds=ns.max_final_worlds,
         c_scale=ns.c_scale,
         lp_prior_mix=ns.lp_prior_mix,
         q_span_floor=ns.q_span_floor,
@@ -1259,6 +1345,10 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         eval_seed=ns.eval_seed,
         bf16=not ns.no_bf16,
         reorder_mask=not ns.no_reorder_mask,
+        critic_type=ns.critic_type,
+        aux_version=ns.aux_version,
+        muon_max_grad_norm=ns.muon_max_grad_norm,
+        adam_max_grad_norm=ns.adam_max_grad_norm,
         device=ns.device,
     )
 
