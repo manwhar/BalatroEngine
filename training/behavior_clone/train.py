@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
+import gc
 import json
 import math
 from pathlib import Path
@@ -24,7 +25,7 @@ from ..metrics.plots import plot_bc_dashboard
 from ..models import speed as SP
 from ..models.io import PRESETS, build_policy, save_checkpoint
 from ..models.optim import build_optimizer
-from ..sim.env import obs_layout
+from ..sim.env import BalatroVecEnv, DECKS, obs_layout
 from .dataset import (
     ACTION_FAMILIES,
     BCDataset,
@@ -90,7 +91,206 @@ class BCConfig:
     eval_every: int = 5
     eval_episodes: int = 120
     eval_threads: int = 16
+    eval_reorder_mask: bool = False
+    eval_assisted: bool = False
+    rl_replay_weights: str | None = None
+    rl_replay_samples: int = 131_072
+    rl_macro_keep_prob: float = 0.0
+    rl_batch_size: int = 512
+    rl_combat_coef: float = 1.5
+    combat_kl_coef: float = 1.0
+    freeze_trunk: bool = False
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+_FREEZE_TRUNK_ALLOW_PREFIXES: tuple[str, ...] = (
+    "verb_head.",
+    "glob_head.",
+    "jmove_gate.",
+    "shop_preview.",
+    "shop_econ.",
+    "norm.",
+)
+
+
+@dataclass
+class _RLReplayBuffer:
+    x: torch.Tensor
+    mask: torch.Tensor
+    action: torch.Tensor
+    action_sp: torch.Tensor
+    picks: torch.Tensor
+    pick_masks: torch.Tensor
+
+    def __len__(self) -> int:
+        return int(self.action.shape[0])
+
+    def slice_to(self, idx: torch.Tensor, device: torch.device, *, pgather=None) -> tuple[torch.Tensor, ...]:
+        idx_cpu = idx.cpu() if idx.device.type != "cpu" else idx
+        if pgather is not None and device.type == "cuda":
+            xb = pgather(self.x, idx_cpu)
+        else:
+            xb = self.x[idx_cpu].to(device, non_blocking=True)
+        return (
+            xb,
+            self.mask[idx_cpu].to(device, non_blocking=True),
+            self.action[idx_cpu].to(device, non_blocking=True),
+            self.action_sp[idx_cpu].to(device, non_blocking=True),
+            self.picks[idx_cpu].to(device, non_blocking=True),
+            self.pick_masks[idx_cpu].to(device, non_blocking=True),
+        )
+
+
+@torch.no_grad()
+def _collect_rl_combat_replay(
+    weights_path: str,
+    groups,
+    device: torch.device,
+    *,
+    preset: str,
+    len_buckets: int,
+    n_samples: int,
+    macro_keep_prob: float,
+    need_anchor: bool,
+    seed: int,
+    threads: int,
+    amp: bool,
+):
+    """Collects live Gold-Stake transitions from `weights_path` across all 15 decks + optional AnchorPolicy."""
+    from ..reinforcement.anchor import AnchorPolicy
+
+    t0 = time.perf_counter()
+    rl_net = build_policy(
+        groups,
+        device,
+        preset=preset,
+        weights=weights_path,
+        len_buckets=len_buckets,
+        compile_model=False,
+    )
+    rl_model = rl_net.model
+    rl_model.eval()
+
+    anchor = AnchorPolicy.from_model(rl_model) if need_anchor else None
+
+    target_n = max(1, int(n_samples))
+    n_envs = min(1024, max(64, target_n // 16))
+    vec = BalatroVecEnv(
+        n_envs,
+        deck=DECKS[0],
+        stake=8,
+        max_steps=2000,
+        endless_ante=8,
+        threads=min(threads, n_envs),
+        seed_start=int(seed) + 777_000,
+        reorder_mask=True,
+        obs_hide_face_down=True,
+        disable_softlocks=True,
+    )
+
+    filled = 0
+    n_combat = 0
+    steps = 0
+    rng = np.random.default_rng(int(seed) + 777_001)
+    use_amp = bool(amp and device.type == "cuda")
+
+    try:
+        for i in range(n_envs):
+            vec.set_deck(i, DECKS[i % len(DECKS)], 8)
+        o, info = vec.reset()
+
+        obs_dim = int(vec.obs_size + o["selection"].shape[1])
+        n_act = int(info["action_mask"].shape[1])
+        buf_x = torch.empty((target_n, obs_dim), dtype=torch.float32)
+        buf_mask = torch.empty((target_n, n_act), dtype=torch.bool)
+        buf_a = torch.empty((target_n,), dtype=torch.long)
+        buf_sp = torch.empty((target_n, 4), dtype=torch.long)
+        buf_pk = torch.empty((target_n, 5), dtype=torch.long)
+        buf_pm = torch.empty((target_n, 5), dtype=torch.int32)
+
+        while filled < target_n and steps < 2500:
+            steps += 1
+            obs_t = torch.cat(
+                [
+                    torch.from_numpy(vec.obs_buffer).to(device),
+                    torch.from_numpy(o["selection"]).to(device),
+                ],
+                dim=1,
+            )
+            mask_t = torch.from_numpy(info["action_mask"]).to(device)
+            spec_t = torch.from_numpy(info["sel_spec"]).to(device).long()
+            hctx_t = torch.from_numpy(info["hand_ctx"]).to(device)
+
+            a, _, _, pk, _, _ = rl_model.act(
+                obs_t,
+                mask_t,
+                spec_t,
+                hctx_t,
+                info["hand_ctx"],
+                amp=use_amp,
+                pick_fn=rl_net.pick_roll,
+                greedy=False,
+            )
+
+            is_combat = vec.obs_buffer[:, 1] > 0.5
+            keep = is_combat | (rng.random(n_envs) < float(macro_keep_prob))
+            sel_np = np.flatnonzero(keep)
+            if sel_np.size > 0:
+                take = min(int(sel_np.size), target_n - filled)
+                idx_np = sel_np[:take]
+                idx_t = torch.from_numpy(idx_np).to(device=device, dtype=torch.long)
+                obs_sel = obs_t.index_select(0, idx_t)
+                mask_sel = mask_t.index_select(0, idx_t)
+                spec_sel = spec_t.index_select(0, idx_t)
+                hctx_sel = hctx_t.index_select(0, idx_t)
+                hctx_sel_np = np.ascontiguousarray(info["hand_ctx"][idx_np])
+                ga, _, _, gpk, gsp, gpm = rl_model.act(
+                    obs_sel,
+                    mask_sel,
+                    spec_sel,
+                    hctx_sel,
+                    hctx_sel_np,
+                    amp=use_amp,
+                    pick_fn=rl_net.pick_roll,
+                    greedy=True,
+                )
+                sl = slice(filled, filled + take)
+                buf_x[sl].copy_(obs_sel.cpu())
+                buf_mask[sl].copy_(mask_sel.cpu())
+                buf_a[sl].copy_(ga.cpu())
+                buf_sp[sl].copy_(gsp.cpu())
+                buf_pk[sl].copy_(gpk.cpu())
+                buf_pm[sl].copy_(gpm.cpu())
+                filled += take
+                n_combat += int(is_combat[idx_np].sum())
+
+            apk = torch.cat([a[:, None], pk], dim=1).cpu().numpy()
+            a_np = np.ascontiguousarray(apk[:, 0], dtype=np.int32)
+            pk_np = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
+            o, _, _, _, info = vec.step(a_np, pk_np)
+    finally:
+        vec.close()
+        del rl_net
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    if filled < target_n:
+        buf_x = buf_x[:filled].clone()
+        buf_mask = buf_mask[:filled].clone()
+        buf_a = buf_a[:filled].clone()
+        buf_sp = buf_sp[:filled].clone()
+        buf_pk = buf_pk[:filled].clone()
+        buf_pm = buf_pm[:filled].clone()
+
+    dt = time.perf_counter() - t0
+    c_pct = 100.0 * n_combat / max(1, filled)
+    print(
+        f"[RL-Replay] Collected {filled:,} transitions across {len(DECKS)} decks in {dt:.1f}s "
+        f"(combat={c_pct:.1f}%, labels=greedy, anchor={'on' if anchor is not None else 'off'})",
+        flush=True,
+    )
+    return _RLReplayBuffer(buf_x, buf_mask, buf_a, buf_sp, buf_pk, buf_pm), anchor
 
 
 def _apply_slot_perm_aug(batch, groups, sel_vmap: torch.Tensor) -> None:
@@ -324,7 +524,7 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
         max_runs=cfg.max_runs,
         workers=cfg.workers,
         force_rebuild=cfg.force_rebuild_cache,
-        pin_memory=(device.type == "cuda"),
+        pin_memory=False,
     )
     load_sec = time.perf_counter() - t_load0
     print(
@@ -392,12 +592,36 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
         len_buckets=cfg.len_buckets,
     )
     model = net.model
+    if cfg.freeze_trunk:
+        for n, p in model.named_parameters():
+            if not n.startswith(_FREEZE_TRUNK_ALLOW_PREFIXES):
+                p.requires_grad_(False)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
     n_params = sum(p.numel() for p in model.parameters())
+    n_trainable = sum(p.numel() for p in trainable_params)
     print(
-        f"[BC:{cfg.name}] Policy preset={cfg.preset} params={n_params / 1e6:.2f}M device={device} "
+        f"[BC:{cfg.name}] Policy preset={cfg.preset} params={n_params / 1e6:.2f}M "
+        f"(trainable={n_trainable / 1e6:.2f}M freeze_trunk={cfg.freeze_trunk}) device={device} "
         f"bf16={amp} len_buckets={cfg.len_buckets}",
         flush=True,
     )
+
+    rl_replay: _RLReplayBuffer | None = None
+    rl_anchor = None
+    if cfg.rl_replay_weights:
+        rl_replay, rl_anchor = _collect_rl_combat_replay(
+            cfg.rl_replay_weights,
+            groups,
+            device,
+            preset=cfg.preset,
+            len_buckets=cfg.len_buckets,
+            n_samples=cfg.rl_replay_samples,
+            macro_keep_prob=cfg.rl_macro_keep_prob,
+            need_anchor=cfg.combat_kl_coef > 0.0,
+            seed=cfg.seed,
+            threads=cfg.eval_threads,
+            amp=amp,
+        )
 
     opt, emb_ids = build_optimizer(
         model,
@@ -420,6 +644,7 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
     sim_eval_history: list[dict[str, Any]] = []
     best_val_full = -1.0
     best_val_ce = float("inf")
+    best_sim_win = -1.0
     no_improve = 0
     global_step = 0
 
@@ -430,6 +655,8 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
         freeze_emb = epoch <= cfg.embed_freeze_epochs and bool(emb_ids)
 
         tr_loss = tr_ace = tr_pce = tr_grad = 0.0
+        tr_c_loss = tr_c_kl = 0.0
+        tr_c_top1 = tr_c_full = c_seen = 0
         tr_top1 = tr_full = 0
         seen = 0
         last_lr = cfg.lr
@@ -461,8 +688,37 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
                 pick_fn=net.pick_train,
                 sample_weights=sw_mb,
             )
-            out["loss"].backward()
-            gnorm = float(nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip).item())
+            total_loss = out["loss"]
+            if rl_replay is not None:
+                n_rl = len(rl_replay)
+                r_bs = min(int(cfg.rl_batch_size), n_rl)
+                r_idx = torch.randint(0, n_rl, (r_bs,))
+                cx, cm, ca, csp, cpk, cpm = rl_replay.slice_to(r_idx, device, pgather=pgather)
+                c_out = model.bc_loss(
+                    cx,
+                    cm,
+                    ca,
+                    csp,
+                    cpk,
+                    cpm,
+                    label_smoothing=0.0,
+                    pick_weight=cfg.pick_weight,
+                    amp=amp,
+                    pick_fn=net.pick_train,
+                )
+                total_loss = total_loss + float(cfg.rl_combat_coef) * c_out["loss"]
+                c_kl_v = 0.0
+                if rl_anchor is not None and cfg.combat_kl_coef > 0.0:
+                    c_kl, c_kl_v = rl_anchor.action_kl(cx, cm, c_out["lp_all"], amp=amp)
+                    total_loss = total_loss + float(cfg.combat_kl_coef) * c_kl
+                tr_c_loss += float(c_out["loss"].detach().item()) * r_bs
+                tr_c_kl += float(c_kl_v) * r_bs
+                tr_c_top1 += int(c_out["top1_ok"].sum().item())
+                tr_c_full += int(c_out["full_ok"].sum().item())
+                c_seen += r_bs
+
+            total_loss.backward()
+            gnorm = float(nn.utils.clip_grad_norm_(trainable_params, cfg.grad_clip).item())
             opt.step()
 
             bs = len(idx)
@@ -514,6 +770,10 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
             "train_pick_ce": tr_pce / max(1, seen),
             "train_top1": tr_top1 / max(1, seen),
             "train_full_acc": tr_full / max(1, seen),
+            "combat_bc_loss": (tr_c_loss / max(1, c_seen)) if c_seen > 0 else float("nan"),
+            "combat_kl": (tr_c_kl / max(1, c_seen)) if c_seen > 0 else float("nan"),
+            "combat_top1": (tr_c_top1 / max(1, c_seen)) if c_seen > 0 else float("nan"),
+            "combat_full_acc": (tr_c_full / max(1, c_seen)) if c_seen > 0 else float("nan"),
             "grad_norm": tr_grad / max(1, steps_per_epoch),
             "steps_per_sec": sps,
             **val_metrics,
@@ -522,48 +782,115 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
         if cfg.eval_episodes > 0 and cfg.eval_every > 0 and (epoch % cfg.eval_every == 0 or epoch == cfg.epochs):
             from ..reinforcement.eval import evaluate_policy
 
-            sim_res = evaluate_policy(
-                net,
-                device,
-                episodes=cfg.eval_episodes,
-                threads=cfg.eval_threads,
-                seed=50_000 + epoch * 1000,
-                amp=amp,
-                include_sampled=True,
-            )
-            row["sim_greedy_win"] = sim_res["greedy_win"]
-            row["sim_greedy_ante"] = sim_res["greedy_ante"]
-            row["sim_sampled_win"] = sim_res.get("sampled_win", float("nan"))
-            sim_eval_history.append({"epoch": epoch, **sim_res})
+            use_rm = bool(cfg.eval_reorder_mask or cfg.rl_replay_weights)
+            if cfg.rl_replay_weights:
+                sim_raw = evaluate_policy(
+                    net,
+                    device,
+                    episodes=cfg.eval_episodes,
+                    threads=cfg.eval_threads,
+                    seed=100_000,
+                    amp=amp,
+                    reorder_mask=use_rm,
+                    combat_solver=False,
+                    include_sampled=False,
+                )
+                row["sim_greedy_win"] = sim_raw["greedy_win"]
+                row["sim_greedy_ante"] = sim_raw["greedy_ante"]
+                hist_row = {"epoch": epoch, **sim_raw}
+                if cfg.eval_assisted:
+                    sim_ass = evaluate_policy(
+                        net,
+                        device,
+                        episodes=cfg.eval_episodes,
+                        threads=cfg.eval_threads,
+                        seed=100_000,
+                        amp=amp,
+                        reorder_mask=use_rm,
+                        combat_solver=True,
+                        include_sampled=False,
+                    )
+                    row["sim_assisted_win"] = sim_ass["greedy_win"]
+                    row["sim_assisted_ante"] = sim_ass["greedy_ante"]
+                    hist_row["assisted_win"] = sim_ass["greedy_win"]
+                sim_eval_history.append(hist_row)
+            else:
+                sim_res = evaluate_policy(
+                    net,
+                    device,
+                    episodes=cfg.eval_episodes,
+                    threads=cfg.eval_threads,
+                    seed=50_000 + epoch * 1000,
+                    amp=amp,
+                    reorder_mask=use_rm,
+                    include_sampled=True,
+                )
+                row["sim_greedy_win"] = sim_res["greedy_win"]
+                row["sim_greedy_ante"] = sim_res["greedy_ante"]
+                row["sim_sampled_win"] = sim_res.get("sampled_win", float("nan"))
+                sim_eval_history.append({"epoch": epoch, **sim_res})
 
         logger.log(row)
         history.append(row)
 
         val_score = row["val_full_acc"] if math.isfinite(row["val_full_acc"]) else row["train_full_acc"]
         val_ce = row["val_action_ce"] if math.isfinite(row["val_action_ce"]) else row["train_action_ce"]
-        improved = (val_ce < best_val_ce - 1e-4) if cfg.macro_only else (val_score >= best_val_full)
-        if val_ce < best_val_ce - 1e-4:
+        improved_ce = val_ce < best_val_ce - 1e-4
+        if improved_ce:
             best_val_ce = val_ce
             no_improve = 0
         else:
             no_improve += 1
         if val_score >= best_val_full:
             best_val_full = val_score
-        if improved:
-            save_checkpoint(
-                weights_dir / "best.pt",
-                model,
-                net.config,
-                opt=opt,
-                state={"epoch": epoch, "best_val_full": best_val_full, "best_val_ce": best_val_ce},
-                extra={"bc_metrics": row},
-            )
+
+        if cfg.rl_replay_weights and cfg.eval_episodes > 0:
+            sim_w = float(row.get("sim_greedy_win", float("nan")))
+            improved_sim = math.isfinite(sim_w) and sim_w >= best_sim_win
+            if improved_sim:
+                best_sim_win = sim_w
+                save_checkpoint(
+                    weights_dir / "best_sim.pt",
+                    model,
+                    net.config,
+                    opt=opt,
+                    state={"epoch": epoch, "best_val_full": best_val_full, "best_val_ce": best_val_ce, "best_sim_win": best_sim_win},
+                    extra={"bc_metrics": row},
+                )
+                save_checkpoint(
+                    weights_dir / "best.pt",
+                    model,
+                    net.config,
+                    opt=opt,
+                    state={"epoch": epoch, "best_val_full": best_val_full, "best_val_ce": best_val_ce, "best_sim_win": best_sim_win},
+                    extra={"bc_metrics": row},
+                )
+            if improved_ce:
+                save_checkpoint(
+                    weights_dir / "best_val_ce.pt",
+                    model,
+                    net.config,
+                    opt=opt,
+                    state={"epoch": epoch, "best_val_full": best_val_full, "best_val_ce": best_val_ce, "best_sim_win": best_sim_win},
+                    extra={"bc_metrics": row},
+                )
+        else:
+            improved = improved_ce if cfg.macro_only else (val_score >= best_val_full)
+            if improved:
+                save_checkpoint(
+                    weights_dir / "best.pt",
+                    model,
+                    net.config,
+                    opt=opt,
+                    state={"epoch": epoch, "best_val_full": best_val_full, "best_val_ce": best_val_ce},
+                    extra={"bc_metrics": row},
+                )
         save_checkpoint(
             weights_dir / "last.pt",
             model,
             net.config,
             opt=opt,
-            state={"epoch": epoch, "best_val_full": best_val_full},
+            state={"epoch": epoch, "best_val_full": best_val_full, "best_sim_win": best_sim_win},
             extra={"bc_metrics": row},
         )
 
@@ -607,17 +934,26 @@ def train_bc(cfg: BCConfig) -> dict[str, Any]:
             extra_sections=[("Validation by Action Family", fam_lines), ("Validation by Ante", ante_lines)],
         )
 
-        sim_note = (
-            f" | sim_win={row['sim_greedy_win']:.1%} (A{row['sim_greedy_ante']:.2f})"
-            if "sim_greedy_win" in row
+        combat_note = (
+            f" | cmbt_top1={row['combat_top1']:.1%} cmbt_kl={row['combat_kl']:.4f}"
+            if c_seen > 0
             else ""
         )
+        if "sim_assisted_win" in row:
+            sim_note = (
+                f" | sim_ass={row['sim_assisted_win']:.1%}(A{row['sim_assisted_ante']:.2f}) "
+                f"raw={row['sim_greedy_win']:.1%}(A{row['sim_greedy_ante']:.2f})"
+            )
+        elif "sim_greedy_win" in row:
+            sim_note = f" | sim_win={row['sim_greedy_win']:.1%} (A{row['sim_greedy_ante']:.2f})"
+        else:
+            sim_note = ""
         print(
             f"[BC:{cfg.name}] ep {epoch:02d}/{cfg.epochs} | "
             f"loss {row['train_loss']:.4f}/{row['val_loss']:.4f} | "
             f"top1 {row['train_top1']:.1%}/{row['val_top1']:.1%} | "
             f"pick {row['val_pick_acc']:.1%} | full {row['val_full_acc']:.1%} | "
-            f"{sps:,.0f} samp/s{sim_note}",
+            f"{sps:,.0f} samp/s{combat_note}{sim_note}",
             flush=True,
         )
         if cfg.early_stop_patience > 0 and len(val_pool_idx) > 0 and no_improve >= cfg.early_stop_patience:
@@ -671,6 +1007,15 @@ def parse_args(argv: list[str] | None = None) -> BCConfig:
     p.add_argument("--eval-every", type=int, default=5, help="Run live Gold-Stake sim eval every N epochs (0 disables).")
     p.add_argument("--eval-episodes", type=int, default=120, help="Gold-Stake episodes per sim eval (0 disables).")
     p.add_argument("--eval-threads", type=int, default=16)
+    p.add_argument("--eval-reorder-mask", action="store_true", help="Enable reorder_mask during live sim eval.")
+    p.add_argument("--eval-assisted", action="store_true", help="Also run --combat-solver eval alongside raw greedy eval.")
+    p.add_argument("--rl-replay-weights", default=None, help="RL checkpoint for live SelectingHand/macro replay + combat KL.")
+    p.add_argument("--rl-replay-samples", type=int, default=131_072, help="Live RL replay samples collected at startup.")
+    p.add_argument("--rl-macro-keep-prob", type=float, default=0.0, help="Keep fraction of non-combat RL states in replay.")
+    p.add_argument("--rl-batch-size", type=int, default=512, help="Paired RL replay minibatch size per BC step.")
+    p.add_argument("--rl-combat-coef", type=float, default=1.5, help="Loss weight on RL replay bc_loss.")
+    p.add_argument("--combat-kl-coef", type=float, default=1.0, help="Forward KL weight KL(pi_RL || pi_theta) on RL replay.")
+    p.add_argument("--freeze-trunk", action="store_true", help="Freeze trunk/embeddings/pick heads and train only macro heads + norm.")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
 
     ns = p.parse_args(argv)
@@ -706,6 +1051,15 @@ def parse_args(argv: list[str] | None = None) -> BCConfig:
         eval_every=ns.eval_every,
         eval_episodes=ns.eval_episodes,
         eval_threads=ns.eval_threads,
+        eval_reorder_mask=ns.eval_reorder_mask,
+        eval_assisted=ns.eval_assisted,
+        rl_replay_weights=ns.rl_replay_weights,
+        rl_replay_samples=ns.rl_replay_samples,
+        rl_macro_keep_prob=ns.rl_macro_keep_prob,
+        rl_batch_size=ns.rl_batch_size,
+        rl_combat_coef=ns.rl_combat_coef,
+        combat_kl_coef=ns.combat_kl_coef,
+        freeze_trunk=ns.freeze_trunk,
         device=ns.device,
     )
 

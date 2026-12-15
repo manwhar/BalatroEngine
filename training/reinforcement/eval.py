@@ -902,9 +902,15 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--macro-vine-search", action="store_true", help="Enable Step E +H-Ante / Full-Run CRN Macro Search on pivotal Ante <= max_ante macro steps.")
     p.add_argument("--macro-search-max-ante", type=int, default=5)
     p.add_argument("--macro-search-arms", type=int, default=4)
-    p.add_argument("--macro-search-worlds", type=int, default=8)
-    p.add_argument("--macro-search-horizon-antes", type=int, default=3, help="0 = full-run to win/loss; >0 = +H Antes leaf critic bootstrap.")
-    p.add_argument("--macro-search-ent-thresh", type=float, default=0.35)
+    p.add_argument("--macro-search-stage1-worlds", type=int, default=8, help="Stage 1 CRN worlds before Sequential Halving pruning.")
+    p.add_argument("--macro-search-worlds", type=int, default=24, help="Total CRN worlds per surviving finalist (Stage 1 + Stage 2).")
+    p.add_argument("--macro-search-horizon-antes", type=int, default=1, help="0 = full-run to win/loss; >0 = +H Antes leaf critic bootstrap.")
+    p.add_argument("--macro-search-ent-thresh", type=float, default=1.05)
+    p.add_argument("--macro-search-min-margin", type=float, default=0.06, help="Minimum Q-advantage margin over greedy before overriding.")
+    p.add_argument("--macro-search-se-mult", type=float, default=1.5, help="Paired CRN standard-error multiplier for SE-gated overrides.")
+    p.add_argument("--macro-search-max-per-game", type=int, default=4, help="Optional cap on macro vine searches per game (0 = unlimited).")
+    p.add_argument("--proposer-weights", default="", help="Optional BU-aligned policy checkpoint to propose top-2 macro candidate arms.")
+    p.add_argument("--compile", action="store_true", help="Compile policy trunk/pick heads with torch.compile (recommended for 300g+ search runs).")
     p.add_argument("--search-batched", action="store_true", help="Multiplex games concurrently via BatchedSearchEngine.")
     p.add_argument("--search-batch-games", type=int, default=128)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -915,7 +921,7 @@ def main(argv: list[str] | None = None) -> None:
 
     dev = torch.device(args.device)
     groups, _ = obs_layout()
-    net = build_policy(groups, dev, weights=args.weights, len_buckets=4)
+    net = build_policy(groups, dev, weights=args.weights, len_buckets=4, compile_model=bool(args.compile))
     if args.all_stakes:
         ares = evaluate_all_stakes(
             net,
@@ -1012,6 +1018,12 @@ def main(argv: list[str] | None = None) -> None:
                     fm.eval()
                     fold_models.append(fm)
 
+        proposer_model = None
+        if args.proposer_weights:
+            proposer_model = build_policy(groups, dev, weights=args.proposer_weights, len_buckets=4).model
+            proposer_model.eval()
+            proposer_model.requires_grad_(False)
+
         sres = evaluate_with_search(
             net,
             dev,
@@ -1057,9 +1069,14 @@ def main(argv: list[str] | None = None) -> None:
             macro_vine_search=bool(args.macro_vine_search),
             macro_search_max_ante=int(args.macro_search_max_ante),
             macro_search_arms=int(args.macro_search_arms),
+            macro_search_stage1_worlds=int(args.macro_search_stage1_worlds),
             macro_search_worlds=int(args.macro_search_worlds),
             macro_search_horizon_antes=int(args.macro_search_horizon_antes),
             macro_search_ent_thresh=float(args.macro_search_ent_thresh),
+            macro_search_min_margin=float(args.macro_search_min_margin),
+            macro_search_se_mult=float(args.macro_search_se_mult),
+            macro_search_max_per_game=int(args.macro_search_max_per_game),
+            proposer_model=proposer_model,
         )
         slo2, shi2 = sres["search_ci"]
         spg = sres["elapsed_sec"] / max(1, sres["search_games"])

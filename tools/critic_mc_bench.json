@@ -1,0 +1,40 @@
+{
+  "weights": "training/weights/rl_d512_e2a_crn_v1/best.pt",
+  "num_states": 200,
+  "worlds": 16,
+  "total_rollouts": 4480,
+  "rmse_v_vs_rbar": 0.132823578989522,
+  "oof_rmse_vs_rbar": 0.132823578989522,
+  "mae_v_vs_rbar": 0.09658949077129364,
+  "r2_v_vs_rbar": 0.7376883029937744,
+  "mean_rbar": 0.6987500190734863,
+  "mean_vhat": 0.6602625846862793,
+  "by_source": {
+    "on_policy": {
+      "count": 100,
+      "mean_r_bar": 0.7443749904632568,
+      "mean_v_hat": 0.7042459845542908,
+      "rmse": 0.10171020294646184,
+      "bias": -0.040129002183675766
+    },
+    "off_policy": {
+      "count": 50,
+      "mean_r_bar": 0.6612499952316284,
+      "mean_v_hat": 0.6251683235168457,
+      "rmse": 0.10345103840091296,
+      "bias": -0.03608163446187973
+    },
+    "bu_pool_b": {
+      "count": 50,
+      "mean_r_bar": 0.6449999809265137,
+      "mean_v_hat": 0.6073902249336243,
+      "rmse": 0.19793017972858987,
+      "bias": -0.037609800696372986
+    }
+  },
+  "pairwise_total": 40,
+  "pairwise_sig_03_count": 35,
+  "pairwise_acc_03": 0.8857142857142857,
+  "pairwise_sig_05_count": 35,
+  "pairwise_acc_05": 0.8857142857142857
+}

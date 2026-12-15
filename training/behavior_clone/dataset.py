@@ -338,10 +338,20 @@ class BCBatch:
     deck_id: torch.Tensor
 
 
-class BCDataset:
-    """In-memory Behavior Cloning dataset backed by pinned CPU tensors for rapid RTX 5090 streaming."""
+def _alloc_cpu_tensor(shape: tuple[int, ...], dtype: torch.dtype, *, pin: bool = False) -> torch.Tensor:
+    """Allocates a CPU tensor, falling back to pageable RAM if WSL2/CUDA pinned allocation OOMs."""
+    if pin and torch.cuda.is_available():
+        try:
+            return torch.empty(shape, dtype=dtype, pin_memory=True)
+        except Exception:
+            pass
+    return torch.empty(shape, dtype=dtype)
 
-    def __init__(self, vods: list[CompiledVOD], *, pin_memory: bool = True) -> None:
+
+class BCDataset:
+    """In-memory Behavior Cloning dataset backed by CPU tensors (pinned when requested & available)."""
+
+    def __init__(self, vods: list[CompiledVOD], *, pin_memory: bool = False) -> None:
         self.vods = [v for v in vods if v.num_samples > 0]
         total = sum(v.num_samples for v in self.vods)
         self.n = total
@@ -349,7 +359,7 @@ class BCDataset:
         obs_dim = _full_obs_dim()
 
         pin = bool(pin_memory and torch.cuda.is_available())
-        self.x = torch.empty((total, obs_dim), dtype=torch.float32, pin_memory=pin)
+        self.x = _alloc_cpu_tensor((total, obs_dim), torch.float32, pin=pin)
         self.mask = torch.empty((total, n_act), dtype=torch.bool)
         self.action = torch.empty((total,), dtype=torch.long)
         self.picks = torch.empty((total, 5), dtype=torch.long)
@@ -408,8 +418,8 @@ class BCDataset:
             os.replace(tmp, dst)
 
     @classmethod
-    def load_binary(cls, bundle_dir: Path, prefix: str, n: int, *, pin_memory: bool = True) -> "BCDataset":
-        """Loads a pre-merged binary split directly into pinned memory via sequential `readinto`."""
+    def load_binary(cls, bundle_dir: Path, prefix: str, n: int, *, pin_memory: bool = False) -> "BCDataset":
+        """Loads a pre-merged binary split directly into CPU memory via sequential `readinto`."""
         obj = cls.__new__(cls)
         obj.vods = []
         obj.n = int(n)
@@ -430,7 +440,7 @@ class BCDataset:
             ("deck_id", (obj.n,), torch.long, False),
         )
         for name, shape, dtype, use_pin in specs:
-            t = torch.empty(shape, dtype=dtype, pin_memory=use_pin)
+            t = _alloc_cpu_tensor(shape, dtype, pin=use_pin)
             if obj.n > 0:
                 fpath = bundle_dir / f"{prefix}_{name}.bin"
                 nbytes = t.numel() * t.element_size()
@@ -503,7 +513,7 @@ def build_bc_datasets(
     max_runs: int | None = None,
     workers: int | None = None,
     force_rebuild: bool = False,
-    pin_memory: bool = True,
+    pin_memory: bool = False,
 ) -> tuple[BCDataset, BCDataset, BCDatasetSummary]:
     """Compiles all trajectories into incremental cache + fast merged binary bundle (~1-3s reload)."""
     tdir = Path(trajectories_dir)

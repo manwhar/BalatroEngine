@@ -147,24 +147,53 @@ class SearchReplayDataset:
         batch_size: int,
         rng: np.random.Generator,
         device: torch.device,
+        *,
+        override_frac: float = 0.0,
     ) -> dict[str, torch.Tensor]:
-        """Samples a prioritized minibatch with normalized importance-sampling weights."""
+        """Samples a prioritized minibatch with optional override stratification and IS weights."""
         if self.size == 0:
             raise RuntimeError("Cannot sample from empty SearchReplayDataset")
         n = min(self.size, int(batch_size)) if self.size < batch_size else int(batch_size)
-        if self.alpha <= 0.0:
-            idx = rng.integers(0, self.size, size=n, dtype=np.int64)
-            is_w = np.ones(n, dtype=np.float32)
-        else:
-            p = np.power(self.priorities[: self.size], self.alpha)
-            p_sum = float(p.sum())
-            probs = (p / p_sum) if p_sum > 0.0 else np.full(self.size, 1.0 / self.size)
-            idx = rng.choice(self.size, size=n, replace=(self.size < batch_size), p=probs)
-            if self.beta > 0.0:
-                is_w = np.power(np.maximum(1e-12, self.size * probs[idx]), -self.beta)
-                is_w = (is_w / max(1e-8, float(is_w.max()))).astype(np.float32)
+        ov_frac = float(np.clip(override_frac, 0.0, 1.0))
+        n_ov = 0
+        ov_idx = np.empty(0, dtype=np.int64)
+        is_w_ov = np.empty(0, dtype=np.float32)
+        if ov_frac > 0.0:
+            ov_pool = np.flatnonzero(self.overrode[: self.size].numpy())
+            if ov_pool.size > 0:
+                n_ov = min(n, max(1, int(round(n * ov_frac))))
+                ov_idx = rng.choice(ov_pool, size=n_ov, replace=(ov_pool.size < n_ov)).astype(np.int64)
+                is_w_ov = np.ones(n_ov, dtype=np.float32)
+
+        n_gen = n - n_ov
+        gen_idx = np.empty(0, dtype=np.int64)
+        is_w_gen = np.empty(0, dtype=np.float32)
+        if n_gen > 0:
+            if self.alpha <= 0.0:
+                gen_idx = rng.integers(0, self.size, size=n_gen, dtype=np.int64)
+                is_w_gen = np.ones(n_gen, dtype=np.float32)
             else:
-                is_w = np.ones(n, dtype=np.float32)
+                p = np.power(self.priorities[: self.size], self.alpha)
+                p_sum = float(p.sum())
+                probs = (p / p_sum) if p_sum > 0.0 else np.full(self.size, 1.0 / self.size)
+                rep = (self.size < batch_size) if n_ov == 0 else (self.size < n_gen)
+                gen_idx = rng.choice(self.size, size=n_gen, replace=rep, p=probs).astype(np.int64)
+                if self.beta > 0.0:
+                    is_w_gen = np.power(np.maximum(1e-12, self.size * probs[gen_idx]), -self.beta)
+                    is_w_gen = (is_w_gen / max(1e-8, float(is_w_gen.max()))).astype(np.float32)
+                else:
+                    is_w_gen = np.ones(n_gen, dtype=np.float32)
+
+        if n_ov > 0 and n_gen > 0:
+            idx = np.concatenate([ov_idx, gen_idx])
+            is_w = np.concatenate([is_w_ov, is_w_gen])
+            perm = rng.permutation(n)
+            idx = idx[perm]
+            is_w = is_w[perm]
+        elif n_ov > 0:
+            idx, is_w = ov_idx, is_w_ov
+        else:
+            idx, is_w = gen_idx, is_w_gen
 
         idx_t = torch.from_numpy(idx)
         return {
@@ -179,6 +208,7 @@ class SearchReplayDataset:
             "z_ante": self.z_ante[idx_t].to(device=device, non_blocking=True),
             "z_dlr": self.z_dlr[idx_t].to(device=device, non_blocking=True),
             "dlr_mask": self.dlr_mask[idx_t].to(device=device, non_blocking=True),
+            "overrode": self.overrode[idx_t].to(device=device, non_blocking=True),
             "actor_mask": self.actor_mask[idx_t].to(device=device, non_blocking=True),
             "ep_seed": self.ep_seed[idx_t].to(device=device, dtype=torch.long, non_blocking=True),
             "weights": torch.from_numpy(is_w).to(device=device, non_blocking=True),

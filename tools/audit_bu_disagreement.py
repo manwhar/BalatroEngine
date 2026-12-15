@@ -63,7 +63,7 @@ def run_audit(
 ) -> dict[str, Any]:
     dev = torch.device(device_str)
     amp = bool(dev.type == "cuda")
-    train_ds, val_ds, summary = build_bc_datasets(max_runs=max_runs, pin_memory=(dev.type == "cuda"))
+    train_ds, val_ds, summary = build_bc_datasets(max_runs=max_runs, pin_memory=False)
     ds = val_ds if val_only else train_ds
 
     env = BalatroEnv(reorder_mask=True)

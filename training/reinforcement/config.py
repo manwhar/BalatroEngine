@@ -423,6 +423,7 @@ class ExItConfig:
     replay_capacity: int = 500_000
     replay_alpha: float = 0.3
     replay_beta: float = 0.4
+    override_frac: float = 0.0
     replay_save: bool = True
     min_replay_to_train: int = 4096
 
@@ -467,7 +468,21 @@ class ExItConfig:
     obs_hide_face_down: bool = True
     bf16: bool = True
     len_buckets: int = 4
+    compile_model: bool = False
     device: str = "cuda"
+
+    # Stage 3 Macro-Vine SE-Gated Search
+    macro_vine_search: bool = False
+    macro_search_max_ante: int = 5
+    macro_search_arms: int = 4
+    macro_search_stage1_worlds: int = 8
+    macro_search_worlds: int = 32
+    macro_search_horizon_antes: int = 1
+    macro_search_ent_thresh: float = 0.70
+    macro_search_min_margin: float = 0.03
+    macro_search_se_mult: float = 1.0
+    macro_search_max_per_game: int = 12
+    proposer_weights: str = ""
 
     # Evaluation & checkpointing
     eval_every_cycles: int = 1

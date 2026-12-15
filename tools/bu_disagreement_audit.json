@@ -1,0 +1,519 @@
+{
+  "weights": "training/weights/rl_d512_e2a_crn_v1/best.pt",
+  "split": "val",
+  "vods_in_split": 50,
+  "clean_macro_samples": 10991,
+  "overall": {
+    "top1_acc": 0.40505868437812753,
+    "top3_acc": 0.7484305340733327,
+    "mean_nll": 5.049632549285889,
+    "mean_target_prob": 0.40711328387260437,
+    "mean_entropy": 0.32339558005332947,
+    "v_mean": 0.6805221438407898
+  },
+  "behavioral_gaps": {
+    "shop_25plus_count": 5558,
+    "bu_end_shop_25plus": 0.11029147175242893,
+    "rl_end_shop_25plus": 0.041021950341849585,
+    "shop_reroll_count": 6499,
+    "bu_reroll_rate": 0.2311124788428989,
+    "rl_reroll_rate": 0.118018156639483,
+    "blind_skip_opps": 817,
+    "bu_skip_rate": 0.0587515299877601,
+    "rl_skip_rate": 0.008567931456548347,
+    "top_tag_divergences": [
+      {
+        "tag": "tag_investment",
+        "opps": 42,
+        "bu_skip_rate": 0.40476190476190477,
+        "rl_skip_rate": 0.07142857142857142,
+        "abs_gap": 0.33333333333333337
+      },
+      {
+        "tag": "tag_meteor",
+        "opps": 24,
+        "bu_skip_rate": 0.16666666666666666,
+        "rl_skip_rate": 0.0,
+        "abs_gap": 0.16666666666666666
+      },
+      {
+        "tag": "tag_ethereal",
+        "opps": 31,
+        "bu_skip_rate": 0.12903225806451613,
+        "rl_skip_rate": 0.0,
+        "abs_gap": 0.12903225806451613
+      },
+      {
+        "tag": "tag_handy",
+        "opps": 34,
+        "bu_skip_rate": 0.11764705882352941,
+        "rl_skip_rate": 0.0,
+        "abs_gap": 0.11764705882352941
+      },
+      {
+        "tag": "tag_top_up",
+        "opps": 23,
+        "bu_skip_rate": 0.08695652173913043,
+        "rl_skip_rate": 0.0,
+        "abs_gap": 0.08695652173913043
+      },
+      {
+        "tag": "tag_economy",
+        "opps": 43,
+        "bu_skip_rate": 0.06976744186046512,
+        "rl_skip_rate": 0.0,
+        "abs_gap": 0.06976744186046512
+      },
+      {
+        "tag": "tag_orbital",
+        "opps": 30,
+        "bu_skip_rate": 0.06666666666666667,
+        "rl_skip_rate": 0.0,
+        "abs_gap": 0.06666666666666667
+      },
+      {
+        "tag": "tag_buffoon",
+        "opps": 36,
+        "bu_skip_rate": 0.05555555555555555,
+        "rl_skip_rate": 0.0,
+        "abs_gap": 0.05555555555555555
+      },
+      {
+        "tag": "tag_double",
+        "opps": 39,
+        "bu_skip_rate": 0.05128205128205128,
+        "rl_skip_rate": 0.0,
+        "abs_gap": 0.05128205128205128
+      },
+      {
+        "tag": "tag_negative",
+        "opps": 39,
+        "bu_skip_rate": 0.05128205128205128,
+        "rl_skip_rate": 0.0,
+        "abs_gap": 0.05128205128205128
+      }
+    ],
+    "b_black_ante1_2": {
+      "count": 389,
+      "top1_acc": 0.5218508997429306,
+      "top3_acc": 0.8149100257069408,
+      "mean_nll": 5.466793060302734
+    }
+  },
+  "family_stats": {
+    "SELECT_BLIND": {
+      "count": 1133,
+      "top1_acc": 0.9964695498676082,
+      "top3_acc": 1.0,
+      "mean_nll": 0.08358047157526016,
+      "mean_prob": 0.9964776039123535,
+      "mean_ent": 4.584634370985441e-05
+    },
+    "SKIP_BLIND": {
+      "count": 48,
+      "top1_acc": 0.0625,
+      "top3_acc": 0.375,
+      "mean_nll": 27.77734375,
+      "mean_prob": 0.06250003725290298,
+      "mean_ent": 4.934097432851559e-07
+    },
+    "REROLL_BOSS": {
+      "count": 6,
+      "top1_acc": 0.0,
+      "top3_acc": 1.0,
+      "mean_nll": 30.0,
+      "mean_prob": 2.4693143439721626e-37,
+      "mean_ent": 2.037196999273074e-35
+    },
+    "BUY": {
+      "count": 1088,
+      "top1_acc": 0.4420955882352941,
+      "top3_acc": 0.7490808823529411,
+      "mean_nll": 5.067241668701172,
+      "mean_prob": 0.42745891213417053,
+      "mean_ent": 0.3637582063674927
+    },
+    "BUY_USE": {
+      "count": 467,
+      "top1_acc": 0.032119914346895075,
+      "top3_acc": 0.5353319057815846,
+      "mean_nll": 7.554481029510498,
+      "mean_prob": 0.045551273971796036,
+      "mean_ent": 0.4246586263179779
+    },
+    "REROLL_SHOP": {
+      "count": 1502,
+      "top1_acc": 0.23568575233022637,
+      "top3_acc": 0.7103861517976032,
+      "mean_nll": 5.1524834632873535,
+      "mean_prob": 0.24591226875782013,
+      "mean_ent": 0.42072629928588867
+    },
+    "END_SHOP": {
+      "count": 1028,
+      "top1_acc": 0.26653696498054474,
+      "top3_acc": 0.6332684824902723,
+      "mean_nll": 8.258859634399414,
+      "mean_prob": 0.26501041650772095,
+      "mean_ent": 0.2648455798625946
+    },
+    "REDEEM": {
+      "count": 234,
+      "top1_acc": 0.14957264957264957,
+      "top3_acc": 0.4700854700854701,
+      "mean_nll": 9.732759475708008,
+      "mean_prob": 0.15784552693367004,
+      "mean_ent": 0.37234970927238464
+    },
+    "OPEN_PACK": {
+      "count": 1573,
+      "top1_acc": 0.35537190082644626,
+      "top3_acc": 0.8124602670057216,
+      "mean_nll": 3.763277530670166,
+      "mean_prob": 0.3688524067401886,
+      "mean_ent": 0.405083030462265
+    },
+    "PICK_PACK": {
+      "count": 1119,
+      "top1_acc": 0.514745308310992,
+      "top3_acc": 0.7390527256478999,
+      "mean_nll": 5.70658016204834,
+      "mean_prob": 0.5087780356407166,
+      "mean_ent": 0.2059919536113739
+    },
+    "SKIP_PACK": {
+      "count": 376,
+      "top1_acc": 0.14095744680851063,
+      "top3_acc": 0.6170212765957447,
+      "mean_nll": 8.909589767456055,
+      "mean_prob": 0.13479778170585632,
+      "mean_ent": 0.2568961977958679
+    },
+    "SELL": {
+      "count": 855,
+      "top1_acc": 0.29473684210526313,
+      "top3_acc": 0.6619883040935672,
+      "mean_nll": 6.920788764953613,
+      "mean_prob": 0.2939668297767639,
+      "mean_ent": 0.389362096786499
+    },
+    "USE_CONS": {
+      "count": 1562,
+      "top1_acc": 0.4615877080665813,
+      "top3_acc": 0.8149807938540333,
+      "mean_nll": 3.05519700050354,
+      "mean_prob": 0.46475374698638916,
+      "mean_ent": 0.43007954955101013
+    }
+  },
+  "top_family_confusion_pairs": [
+    [
+      "REROLL_SHOP -> SELL",
+      449
+    ],
+    [
+      "PICK_PACK -> PICK_PACK",
+      342
+    ],
+    [
+      "REROLL_SHOP -> OPEN_PACK",
+      332
+    ],
+    [
+      "OPEN_PACK -> SELL",
+      323
+    ],
+    [
+      "END_SHOP -> SELL",
+      302
+    ],
+    [
+      "USE_CONS -> SELL",
+      291
+    ],
+    [
+      "BUY_USE -> BUY",
+      273
+    ],
+    [
+      "OPEN_PACK -> OPEN_PACK",
+      258
+    ],
+    [
+      "SELL -> SELL",
+      226
+    ],
+    [
+      "BUY -> OPEN_PACK",
+      213
+    ],
+    [
+      "USE_CONS -> USE_CONS",
+      201
+    ],
+    [
+      "OPEN_PACK -> BUY",
+      194
+    ]
+  ],
+  "v_by_ante_on_bu": {
+    "1": {
+      "count": 612,
+      "v_mean": 0.642500102519989,
+      "v_p10": 0.2988218367099762,
+      "v_p50": 0.6692870855331421,
+      "v_p90": 0.9135948419570923
+    },
+    "2": {
+      "count": 1028,
+      "v_mean": 0.6729637980461121,
+      "v_p10": 0.29279154539108276,
+      "v_p50": 0.7374502420425415,
+      "v_p90": 0.9407873749732971
+    },
+    "3": {
+      "count": 1294,
+      "v_mean": 0.6400813460350037,
+      "v_p10": 0.20561736822128296,
+      "v_p50": 0.7179898619651794,
+      "v_p90": 0.9478786587715149
+    },
+    "4": {
+      "count": 1516,
+      "v_mean": 0.645621657371521,
+      "v_p10": 0.12195974588394165,
+      "v_p50": 0.7319338917732239,
+      "v_p90": 0.9817642569541931
+    },
+    "5": {
+      "count": 1691,
+      "v_mean": 0.6422311067581177,
+      "v_p10": 0.09876677393913269,
+      "v_p50": 0.7552364468574524,
+      "v_p90": 0.987668514251709
+    },
+    "6": {
+      "count": 1635,
+      "v_mean": 0.6807653903961182,
+      "v_p10": 0.15005026757717133,
+      "v_p50": 0.8082635402679443,
+      "v_p90": 0.9911038279533386
+    },
+    "7": {
+      "count": 1757,
+      "v_mean": 0.7247291803359985,
+      "v_p10": 0.21288183331489563,
+      "v_p50": 0.8718405365943909,
+      "v_p90": 0.9902907013893127
+    },
+    "8": {
+      "count": 1457,
+      "v_mean": 0.7646971940994263,
+      "v_p10": 0.26967859268188477,
+      "v_p50": 0.9318259358406067,
+      "v_p90": 0.9960980415344238
+    }
+  },
+  "top_20_divergences": [
+    {
+      "ante": 2,
+      "deck": "b_ghost",
+      "dollars": 18.0,
+      "bu_action": "PICK_2",
+      "rl_action": "PICK_1",
+      "p_bu": 8.258073180356443e-14,
+      "nll": 30.0,
+      "v_pred": 0.9050549268722534
+    },
+    {
+      "ante": 2,
+      "deck": "b_yellow",
+      "dollars": 2.0,
+      "bu_action": "SKIP_BLIND",
+      "rl_action": "SELECT_BLIND",
+      "p_bu": 0.0,
+      "nll": 30.0,
+      "v_pred": 0.5593387484550476
+    },
+    {
+      "ante": 7,
+      "deck": "b_anaglyph",
+      "dollars": 6.0,
+      "bu_action": "SKIP_BLIND",
+      "rl_action": "SELECT_BLIND",
+      "p_bu": 0.0,
+      "nll": 30.0,
+      "v_pred": 0.9566524028778076
+    },
+    {
+      "ante": 8,
+      "deck": "b_green",
+      "dollars": 46.0,
+      "bu_action": "REROLL_BOSS",
+      "rl_action": "SELECT_BLIND",
+      "p_bu": 8.96831017167883e-44,
+      "nll": 30.0,
+      "v_pred": 0.9929930567741394
+    },
+    {
+      "ante": 5,
+      "deck": "b_nebula",
+      "dollars": 27.0,
+      "bu_action": "SELL_CONS_0",
+      "rl_action": "SELECT_BLIND",
+      "p_bu": 0.0,
+      "nll": 30.0,
+      "v_pred": 0.7747170925140381
+    },
+    {
+      "ante": 7,
+      "deck": "b_erratic",
+      "dollars": 57.0,
+      "bu_action": "SKIP_BLIND",
+      "rl_action": "SELECT_BLIND",
+      "p_bu": 0.0,
+      "nll": 30.0,
+      "v_pred": 0.34722939133644104
+    },
+    {
+      "ante": 8,
+      "deck": "b_anaglyph",
+      "dollars": 171.0,
+      "bu_action": "SKIP_BLIND",
+      "rl_action": "SELECT_BLIND",
+      "p_bu": 0.0,
+      "nll": 30.0,
+      "v_pred": 0.9923256635665894
+    },
+    {
+      "ante": 2,
+      "deck": "b_anaglyph",
+      "dollars": 9.0,
+      "bu_action": "SKIP_BLIND",
+      "rl_action": "SELECT_BLIND",
+      "p_bu": 0.0,
+      "nll": 30.0,
+      "v_pred": 0.8383030295372009
+    },
+    {
+      "ante": 6,
+      "deck": "b_blue",
+      "dollars": 48.0,
+      "bu_action": "SELL_JOKER_4",
+      "rl_action": "SELECT_BLIND",
+      "p_bu": 0.0,
+      "nll": 30.0,
+      "v_pred": 0.3361052870750427
+    },
+    {
+      "ante": 1,
+      "deck": "b_erratic",
+      "dollars": 26.0,
+      "bu_action": "BUY_1",
+      "rl_action": "BUY_0",
+      "p_bu": 9.357533465540607e-14,
+      "nll": 30.0,
+      "v_pred": 0.2951984405517578
+    },
+    {
+      "ante": 1,
+      "deck": "b_erratic",
+      "dollars": 4.0,
+      "bu_action": "SKIP_BLIND",
+      "rl_action": "SELECT_BLIND",
+      "p_bu": 0.0,
+      "nll": 30.0,
+      "v_pred": 0.7014158368110657
+    },
+    {
+      "ante": 6,
+      "deck": "b_painted",
+      "dollars": 59.0,
+      "bu_action": "SKIP_BLIND",
+      "rl_action": "SELECT_BLIND",
+      "p_bu": 0.0,
+      "nll": 30.0,
+      "v_pred": 0.9941589832305908
+    },
+    {
+      "ante": 7,
+      "deck": "b_erratic",
+      "dollars": 64.0,
+      "bu_action": "USE_CONS_0",
+      "rl_action": "SELECT_BLIND",
+      "p_bu": 5.982283274049077e-41,
+      "nll": 30.0,
+      "v_pred": 0.8507096171379089
+    },
+    {
+      "ante": 7,
+      "deck": "b_erratic",
+      "dollars": 64.0,
+      "bu_action": "USE_CONS_0",
+      "rl_action": "SELECT_BLIND",
+      "p_bu": 2.819412510221532e-42,
+      "nll": 30.0,
+      "v_pred": 0.8449201583862305
+    },
+    {
+      "ante": 2,
+      "deck": "b_painted",
+      "dollars": 42.0,
+      "bu_action": "PICK_4",
+      "rl_action": "PICK_3",
+      "p_bu": 3.2020024398469365e-15,
+      "nll": 30.0,
+      "v_pred": 0.568069338798523
+    },
+    {
+      "ante": 7,
+      "deck": "b_ghost",
+      "dollars": 23.0,
+      "bu_action": "SKIP_BLIND",
+      "rl_action": "SELECT_BLIND",
+      "p_bu": 0.0,
+      "nll": 30.0,
+      "v_pred": 0.9302939176559448
+    },
+    {
+      "ante": 2,
+      "deck": "b_checkered",
+      "dollars": 16.0,
+      "bu_action": "SKIP_BLIND",
+      "rl_action": "SELECT_BLIND",
+      "p_bu": 0.0,
+      "nll": 30.0,
+      "v_pred": 0.529860258102417
+    },
+    {
+      "ante": 8,
+      "deck": "b_black",
+      "dollars": 10.0,
+      "bu_action": "SKIP_BLIND",
+      "rl_action": "SELECT_BLIND",
+      "p_bu": 0.0,
+      "nll": 30.0,
+      "v_pred": 0.9423824548721313
+    },
+    {
+      "ante": 5,
+      "deck": "b_ghost",
+      "dollars": 35.0,
+      "bu_action": "SELL_JOKER_4",
+      "rl_action": "SELL_JOKER_2",
+      "p_bu": 2.0673683491983846e-15,
+      "nll": 30.0,
+      "v_pred": 0.46667635440826416
+    },
+    {
+      "ante": 4,
+      "deck": "b_ghost",
+      "dollars": 60.0,
+      "bu_action": "BUY_0",
+      "rl_action": "BUY_1",
+      "p_bu": 3.9001682878301094e-14,
+      "nll": 30.0,
+      "v_pred": 0.6415185928344727
+    }
+  ]
+}

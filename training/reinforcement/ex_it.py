@@ -360,167 +360,195 @@ def _collect_search_games(
             cur_blinds[s] = 0
             next_gi += 1
 
-        active_slots = list(range(n_conc))
-        while active_slots:
-            batch_iter += 1
-            batch_done = 0
-            sub_envs = [envs[s] for s in active_slots]
-            sub_infs = [infos[s] for s in active_slots]
-            sub_gids = [game_ids[s] for s in active_slots]
-            sub_dids = [dec_ids[s] for s in active_slots]
+        running_slots = list(range(n_conc))
+        parked_slots: list[int] = []
+        coalesce_target = min(max(16, n_conc // 2), 32)
+        defer_macro = bool(getattr(cfg, "macro_vine_search", False))
 
-            sres_list = engine.search_batch(sub_envs, sub_infs, sub_gids, sub_dids)
-            next_active: list[int] = []
+        def _step_slot(s: int, sres) -> bool:
+            nonlocal games_done, wins, ante_sum, blinds_sum, steps_added
+            nonlocal override_cnt, search_cnt, next_gi, next_log_done
+            ev = envs[s]
+            inf = infos[s]
+            full_obs_now = ev.full_obs.copy()
+            mask_now = inf["action_mask"].copy().astype(bool)
+            dlr_now = float(inf.get("dollars", 0.0))
 
-            for s, sres in zip(active_slots, sres_list):
-                ev = envs[s]
-                inf = infos[s]
-                full_obs_now = ev.full_obs.copy()
-                mask_now = inf["action_mask"].copy().astype(bool)
-                dlr_now = float(inf.get("dollars", 0.0))
+            # Record noise-free argmax(pi_improved) action & picks for clean distillation
+            d_act = int(sres.distill_action) if sres.distill_action >= 0 else int(sres.action)
+            d_pks = sres.distill_picks if sres.distill_picks is not None else sres.picks
+            d_spec = sres.distill_sel_spec if sres.distill_sel_spec is not None else sres.sel_spec
+            d_pms = sres.distill_pick_masks if sres.distill_pick_masks is not None else sres.pick_masks
 
-                # Record noise-free argmax(pi_improved) action & picks for clean distillation
-                d_act = int(sres.distill_action) if sres.distill_action >= 0 else int(sres.action)
-                d_pks = sres.distill_picks if sres.distill_picks is not None else sres.picks
-                d_spec = sres.distill_sel_spec if sres.distill_sel_spec is not None else sres.sel_spec
-                d_pms = sres.distill_pick_masks if sres.distill_pick_masks is not None else sres.pick_masks
+            pk5 = np.full(5, -1, dtype=np.int8)
+            for pj, pv in enumerate(d_pks[:5]):
+                pk5[pj] = int(pv)
 
-                pk5 = np.full(5, -1, dtype=np.int8)
-                for pj, pv in enumerate(d_pks[:5]):
-                    pk5[pj] = int(pv)
+            dec_ids[s] += 1
+            if sres.used_search:
+                search_cnt += 1
+                if sres.overrode_greedy:
+                    override_cnt += 1
 
-                dec_ids[s] += 1
-                if sres.used_search:
-                    search_cnt += 1
-                    if sres.overrode_greedy:
-                        override_cnt += 1
+            _, _, term, trunc, ninf = ev.step((sres.action, sres.picks))
+            done = bool(term or trunc)
+            next_ante = int(ninf.get("ante", ante_before[s]))
+            won_flag = bool(ninf.get("won", False))
+            cur_blinds[s] += int(ninf.get("blinds", 0))
+            ante_up = (not done and next_ante > ante_before[s]) or won_flag
 
-                _, _, term, trunc, ninf = ev.step((sres.action, sres.picks))
-                done = bool(term or trunc)
-                next_ante = int(ninf.get("ante", ante_before[s]))
-                won_flag = bool(ninf.get("won", False))
-                cur_blinds[s] += int(ninf.get("blinds", 0))
-                ante_up = (not done and next_ante > ante_before[s]) or won_flag
+            dlr_hist[s].append(_symlog_np(float(ninf.get("dollars", dlr_now))))
+            trajs[s].append(
+                {
+                    "obs": full_obs_now,
+                    "mask": mask_now,
+                    "pi": sres.pi_improved,
+                    "action": d_act,
+                    "spec": d_spec,
+                    "picks": pk5,
+                    "pms": d_pms,
+                    "q": sres.q_root,
+                    "v": sres.v_prior,
+                    "kl": sres.kl_prior,
+                    "ov": sres.overrode_greedy,
+                    "actor_mask": True if (not cfg.mask_solver_actor) else (not bool(sres.solver_controlled)),
+                    "ep_seed": int(game_ids[s]),
+                    "ante_up": ante_up,
+                }
+            )
+            ante_before[s] = next_ante
 
-                dlr_hist[s].append(_symlog_np(float(ninf.get("dollars", dlr_now))))
-                trajs[s].append(
-                    {
-                        "obs": full_obs_now,
-                        "mask": mask_now,
-                        "pi": sres.pi_improved,
-                        "action": d_act,
-                        "spec": d_spec,
-                        "picks": pk5,
-                        "pms": d_pms,
-                        "q": sres.q_root,
-                        "v": sres.v_prior,
-                        "kl": sres.kl_prior,
-                        "ov": sres.overrode_greedy,
-                        "actor_mask": True if (not cfg.mask_solver_actor) else (not bool(sres.solver_controlled)),
-                        "ep_seed": int(game_ids[s]),
-                        "ante_up": ante_up,
-                    }
-                )
-                ante_before[s] = next_ante
-
-                if done:
-                    games_done += 1
-                    batch_done += 1
-                    is_trunc_timeout = bool(trunc and not term and not won_flag)
-                    if is_trunc_timeout and trajs[s]:
-                        z_outcome = float(np.clip(trajs[s][-1]["q"], 0.0, 1.0))
-                    else:
-                        z_outcome = 1.0 if won_flag else 0.0
-                    wins += int(won_flag)
-                    ante_sum += float(next_ante)
-                    blinds_sum += float(cur_blinds[s])
-                    cur_blinds[s] = 0
-
-                    # Flush complete trajectory with backfilled outcomes into replay buffer
-                    tr = trajs[s]
-                    ep_len = len(tr)
-                    if ep_len > 0:
-                        z_win_arr = np.full(ep_len, z_outcome, dtype=np.float32)
-                        z_ante_arr = np.zeros(ep_len, dtype=np.float32)
-                        cur_a = 1.0 if won_flag else (z_outcome if is_trunc_timeout else 0.0)
-                        for t in range(ep_len - 1, -1, -1):
-                            if tr[t]["ante_up"]:
-                                cur_a = 1.0
-                            elif t == ep_len - 1 and not won_flag and not is_trunc_timeout:
-                                cur_a = 0.0
-                            z_ante_arr[t] = cur_a
-
-                        # 8-step ahead dollar target matching RolloutBuffer
-                        dh = dlr_hist[s]
-                        z_dlr_arr = np.array(
-                            [dh[min(ep_len - 1, t + 8)] for t in range(ep_len)],
-                            dtype=np.float32,
-                        )
-                        dlr_mask_arr = np.ones(ep_len, dtype=np.float32)
-
-                        obs_b = np.stack([x["obs"] for x in tr], axis=0)
-                        mask_b = np.stack([x["mask"] for x in tr], axis=0)
-                        pi_b = np.stack([x["pi"] for x in tr], axis=0)
-                        act_b = np.array([x["action"] for x in tr], dtype=np.int32)
-                        spec_b = np.stack([x["spec"] for x in tr], axis=0)
-                        pk_b = np.stack([x["picks"] for x in tr], axis=0)
-                        pm_b = np.stack([x["pms"] for x in tr], axis=0)
-                        q_b = np.array([x["q"] for x in tr], dtype=np.float32)
-                        v_b = np.array([x["v"] for x in tr], dtype=np.float32)
-                        kl_b = np.array([x["kl"] for x in tr], dtype=np.float32)
-                        ov_b = np.array([x["ov"] for x in tr], dtype=bool)
-                        am_b = np.array([x["actor_mask"] for x in tr], dtype=bool)
-                        seed_b = np.array([x["ep_seed"] for x in tr], dtype=np.int64)
-                        prio = replay.compute_priorities(q_b, v_b, kl_b + 0.25 * np.abs(z_win_arr - v_b), ov_b)
-
-                        steps_added += replay.add_batch(
-                            obs=obs_b,
-                            mask=mask_b,
-                            pi_search=pi_b,
-                            action=act_b,
-                            sel_spec=spec_b,
-                            picks=pk_b,
-                            pick_masks=pm_b,
-                            z_win=z_win_arr,
-                            z_ante=z_ante_arr,
-                            z_dlr=z_dlr_arr,
-                            dlr_mask=dlr_mask_arr,
-                            q_search=q_b,
-                            v_prior=v_b,
-                            overrode=ov_b,
-                            priorities=prio,
-                            actor_mask=am_b,
-                            ep_seed=seed_b,
-                        )
-
-                    trajs[s].clear()
-                    dlr_hist[s].clear()
-
-                    if games_done >= next_log_done and games_done < num_games:
-                        dt_sp = time.perf_counter() - t_sp0
-                        rate_gpm = games_done / max(1e-6, dt_sp / 60.0)
-                        tqdm.write(
-                            f"[ExIt:{cfg.name}] selfplay games={games_done}/{num_games} "
-                            f"search_win={wins / games_done:.1%} ov={override_cnt / max(1, search_cnt):.1%} "
-                            f"rate={rate_gpm:.1f} games/min ({dt_sp:.1f}s)"
-                        )
-                        while next_log_done <= games_done:
-                            next_log_done += log_step
-
-                    if next_gi < num_games:
-                        ndk, nst = sample_combo()
-                        ev.set_deck(ndk, nst)
-                        _, ninf2 = ev.reset(seed=int(seed_base) + next_gi)
-                        infos[s] = ninf2
-                        game_ids[s] = int(seed_base) + next_gi
-                        dec_ids[s] = 0
-                        ante_before[s] = int(ev.status()[1])
-                        next_gi += 1
-                        next_active.append(s)
+            if done:
+                games_done += 1
+                is_trunc_timeout = bool(trunc and not term and not won_flag)
+                if is_trunc_timeout and trajs[s]:
+                    z_outcome = float(np.clip(trajs[s][-1]["q"], 0.0, 1.0))
                 else:
-                    infos[s] = ninf
-                    next_active.append(s)
-            active_slots = next_active
+                    z_outcome = 1.0 if won_flag else 0.0
+                wins += int(won_flag)
+                ante_sum += float(next_ante)
+                blinds_sum += float(cur_blinds[s])
+                cur_blinds[s] = 0
+
+                # Flush complete trajectory with backfilled outcomes into replay buffer
+                tr = trajs[s]
+                ep_len = len(tr)
+                if ep_len > 0:
+                    z_win_arr = np.full(ep_len, z_outcome, dtype=np.float32)
+                    z_ante_arr = np.zeros(ep_len, dtype=np.float32)
+                    cur_a = 1.0 if won_flag else (z_outcome if is_trunc_timeout else 0.0)
+                    for t in range(ep_len - 1, -1, -1):
+                        if tr[t]["ante_up"]:
+                            cur_a = 1.0
+                        elif t == ep_len - 1 and not won_flag and not is_trunc_timeout:
+                            cur_a = 0.0
+                        z_ante_arr[t] = cur_a
+
+                    # 8-step ahead dollar target matching RolloutBuffer
+                    dh = dlr_hist[s]
+                    z_dlr_arr = np.array(
+                        [dh[min(ep_len - 1, t + 8)] for t in range(ep_len)],
+                        dtype=np.float32,
+                    )
+                    dlr_mask_arr = np.ones(ep_len, dtype=np.float32)
+
+                    obs_b = np.stack([x["obs"] for x in tr], axis=0)
+                    mask_b = np.stack([x["mask"] for x in tr], axis=0)
+                    pi_b = np.stack([x["pi"] for x in tr], axis=0)
+                    act_b = np.array([x["action"] for x in tr], dtype=np.int32)
+                    spec_b = np.stack([x["spec"] for x in tr], axis=0)
+                    pk_b = np.stack([x["picks"] for x in tr], axis=0)
+                    pm_b = np.stack([x["pms"] for x in tr], axis=0)
+                    q_b = np.array([x["q"] for x in tr], dtype=np.float32)
+                    v_b = np.array([x["v"] for x in tr], dtype=np.float32)
+                    kl_b = np.array([x["kl"] for x in tr], dtype=np.float32)
+                    ov_b = np.array([x["ov"] for x in tr], dtype=bool)
+                    am_b = np.array([x["actor_mask"] for x in tr], dtype=bool)
+                    seed_b = np.array([x["ep_seed"] for x in tr], dtype=np.int64)
+                    prio = replay.compute_priorities(q_b, v_b, kl_b + 0.25 * np.abs(z_win_arr - v_b), ov_b)
+
+                    steps_added += replay.add_batch(
+                        obs=obs_b,
+                        mask=mask_b,
+                        pi_search=pi_b,
+                        action=act_b,
+                        sel_spec=spec_b,
+                        picks=pk_b,
+                        pick_masks=pm_b,
+                        z_win=z_win_arr,
+                        z_ante=z_ante_arr,
+                        z_dlr=z_dlr_arr,
+                        dlr_mask=dlr_mask_arr,
+                        q_search=q_b,
+                        v_prior=v_b,
+                        overrode=ov_b,
+                        priorities=prio,
+                        actor_mask=am_b,
+                        ep_seed=seed_b,
+                    )
+
+                trajs[s].clear()
+                dlr_hist[s].clear()
+
+                if games_done >= next_log_done and games_done < num_games:
+                    dt_sp = time.perf_counter() - t_sp0
+                    rate_gpm = games_done / max(1e-6, dt_sp / 60.0)
+                    tqdm.write(
+                        f"[ExIt:{cfg.name}] selfplay games={games_done}/{num_games} "
+                        f"search_win={wins / games_done:.1%} ov={override_cnt / max(1, search_cnt):.1%} "
+                        f"rate={rate_gpm:.1f} games/min ({dt_sp:.1f}s)"
+                    )
+                    while next_log_done <= games_done:
+                        next_log_done += log_step
+
+                if next_gi < num_games:
+                    ndk, nst = sample_combo()
+                    ev.set_deck(ndk, nst)
+                    _, ninf2 = ev.reset(seed=int(seed_base) + next_gi)
+                    infos[s] = ninf2
+                    game_ids[s] = int(seed_base) + next_gi
+                    dec_ids[s] = 0
+                    ante_before[s] = int(ev.status()[1])
+                    next_gi += 1
+                    return True
+                return False
+            infos[s] = ninf
+            return True
+
+        while running_slots or parked_slots:
+            prev_done = games_done
+            if running_slots:
+                batch_iter += 1
+                sres_list = engine.search_batch(
+                    [envs[s] for s in running_slots],
+                    [infos[s] for s in running_slots],
+                    [game_ids[s] for s in running_slots],
+                    [dec_ids[s] for s in running_slots],
+                    defer_macro_vine=defer_macro,
+                )
+                next_running: list[int] = []
+                for s, sres in zip(running_slots, sres_list):
+                    if sres.action < 0:
+                        parked_slots.append(s)
+                    elif _step_slot(s, sres):
+                        next_running.append(s)
+                running_slots = next_running
+
+            if parked_slots and (len(parked_slots) >= coalesce_target or not running_slots):
+                batch_iter += 1
+                p_res = engine.search_batch(
+                    [envs[s] for s in parked_slots],
+                    [infos[s] for s in parked_slots],
+                    [game_ids[s] for s in parked_slots],
+                    [dec_ids[s] for s in parked_slots],
+                    defer_macro_vine=False,
+                )
+                for s, sres in zip(parked_slots, p_res):
+                    if _step_slot(s, sres):
+                        running_slots.append(s)
+                parked_slots = []
+
+            batch_done = games_done - prev_done
             if batch_done:
                 pbar.update(batch_done)
             now_t = time.perf_counter()
@@ -529,7 +557,7 @@ def _collect_search_games(
                 win_s = f"{wins / games_done:.1%}" if games_done else "--"
                 ov_s = f"{override_cnt / max(1, search_cnt):.1%}" if search_cnt else "--"
                 pbar.set_postfix_str(
-                    f"step={batch_iter} act={len(active_slots)} win={win_s} ov={ov_s}",
+                    f"step={batch_iter} act={len(running_slots) + len(parked_slots)} win={win_s} ov={ov_s}",
                     refresh=True,
                 )
     finally:
@@ -767,7 +795,7 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             critic_folds=cfg.critic_folds,
             weights=init_weights,
             len_buckets=cfg.len_buckets,
-            compile_model=False,
+            compile_model=bool(cfg.compile_model),
         )
     critic_fold_models: list[Any] | None = None
     if cfg.critic_fold_weights:
@@ -779,6 +807,17 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 fm.eval()
                 fm.requires_grad_(False)
                 critic_fold_models.append(fm)
+    proposer_model = None
+    if getattr(cfg, "proposer_weights", ""):
+        proposer_model = build_policy(
+            groups,
+            device,
+            weights=cfg.proposer_weights,
+            len_buckets=cfg.len_buckets,
+            compile_model=False,
+        ).model
+        proposer_model.eval()
+        proposer_model.requires_grad_(False)
     resolved_critic_type = str(net.config.get("critic_type", getattr(net.model, "critic_type", "hl_gauss")))
     resolved_aux_ver = int(net.config.get("aux_version", 1))
     opt, emb_ids = build_optimizer(
@@ -820,12 +859,14 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
         best_eval_ante = float(st.get("best_ante", 0.0))
         if cfg.replay_save and replay_path.exists():
             n_loaded = replay.load(replay_path)
-            print(f"[ExIt:{cfg.name}] Resumed cycle={start_cycle}, replay={n_loaded:,} transitions", flush=True)
+            n_ov = int(replay.overrode[: replay.size].sum().item())
+            print(f"[ExIt:{cfg.name}] Resumed cycle={start_cycle}, replay={n_loaded:,} transitions (overrode={n_ov:,})", flush=True)
     else:
         (metrics_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
         if cfg.distill_replay and Path(cfg.distill_replay).exists():
             n_loaded = replay.load(Path(cfg.distill_replay))
-            print(f"[ExIt:{cfg.name}] Loaded external replay {cfg.distill_replay}: {n_loaded:,} transitions", flush=True)
+            n_ov = int(replay.overrode[: replay.size].sum().item())
+            print(f"[ExIt:{cfg.name}] Loaded external replay {cfg.distill_replay}: {n_loaded:,} transitions (overrode={n_ov:,})", flush=True)
 
     # Auto-detect whether critic head is calibrated on [0, 1] P(win) vs blind rewards
     critic_is_pwin = bool(
@@ -839,9 +880,9 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
 
     print(
         f"[ExIt:{cfg.name}] cycles={cfg.cycles} games/cycle={cfg.games_per_cycle} conc={cfg.concurrent_games} "
-        f"shop_search={cfg.search_shops} (H={cfg.shop_horizon_blinds}blinds) round_search={cfg.search_rounds} "
-        f"m={cfg.gumbel_m} min_w={cfg.min_worlds} c_scale={cfg.c_scale} mix={cfg.lp_prior_mix} "
-        f"risk_gate={cfg.risk_gate_during_selfplay} distill={cfg.distill_steps_per_cycle}steps ppo={cfg.ppo_updates_per_cycle}upd",
+        f"macro_vine={cfg.macro_vine_search} shop_search={cfg.search_shops} (H={cfg.shop_horizon_blinds}blinds) round_search={cfg.search_rounds} "
+        f"m={cfg.gumbel_m} min_w={cfg.min_worlds} c_scale={cfg.c_scale} mix={cfg.lp_prior_mix} compile={cfg.compile_model} "
+        f"risk_gate={cfg.risk_gate_during_selfplay} distill={cfg.distill_steps_per_cycle}steps ov_frac={cfg.override_frac:.2f} ppo={cfg.ppo_updates_per_cycle}upd",
         flush=True,
     )
 
@@ -889,12 +930,12 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             engine = BatchedSearchEngine(
                 sp_net,
                 device,
-                max_workers=cfg.max_search_workers,
+                max_workers=max(cfg.max_search_workers, 1024) if cfg.macro_vine_search else cfg.max_search_workers,
                 threads=cfg.env_threads,
                 amp=amp,
                 reorder_mask=cfg.reorder_mask,
-                search_rounds=cfg.search_rounds,
-                search_shops=cfg.search_shops,
+                search_rounds=False if cfg.macro_vine_search else cfg.search_rounds,
+                search_shops=False if cfg.macro_vine_search else cfg.search_shops,
                 shop_beam=cfg.shop_beam,
                 shop_beam_width=cfg.shop_beam_width,
                 shop_beam_depth=cfg.shop_beam_depth,
@@ -919,7 +960,7 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 c_visit=cfg.c_visit,
                 c_scale=cfg.c_scale,
                 risk_gate=cfg.risk_gate_during_selfplay,
-                use_gumbel_noise=True,
+                use_gumbel_noise=False if cfg.macro_vine_search else True,
                 bootstrap_round_pwin=True,
                 value_source=cfg.value_source,
                 critic_is_pwin=critic_is_pwin,
@@ -929,6 +970,17 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 combat_solver=bool(cfg.combat_solver or cfg.full_combat),
                 full_combat=bool(cfg.full_combat),
                 combat_weights=bool(cfg.dynamic_combat_weights),
+                macro_vine_search=bool(cfg.macro_vine_search),
+                macro_search_max_ante=int(cfg.macro_search_max_ante),
+                macro_search_arms=int(cfg.macro_search_arms),
+                macro_search_stage1_worlds=int(cfg.macro_search_stage1_worlds),
+                macro_search_worlds=int(cfg.macro_search_worlds),
+                macro_search_horizon_antes=int(cfg.macro_search_horizon_antes),
+                macro_search_ent_thresh=float(cfg.macro_search_ent_thresh),
+                macro_search_min_margin=float(cfg.macro_search_min_margin),
+                macro_search_se_mult=float(cfg.macro_search_se_mult),
+                macro_search_max_per_game=int(cfg.macro_search_max_per_game),
+                proposer_model=proposer_model,
                 seed=cfg.seed + cycle * 1_000_000,
             )
             try:
@@ -972,7 +1024,7 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             last_dp_t = time.perf_counter()
             try:
                 for _step_i in dist_pbar:
-                    batch_full = replay.sample(cfg.batch_size, rng, device)
+                    batch_full = replay.sample(cfg.batch_size, rng, device, override_frac=cfg.override_frac)
                     opt.zero_grad(set_to_none=True)
                     bs_tot = int(batch_full["obs"].shape[0])
                     step_m: dict[str, float] = {}
@@ -1154,7 +1206,7 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             state={"cycle": cycle, "best_score": best_score, "best_win": best_eval_win, "best_ante": best_eval_ante},
             extra={"exit_metrics": row, "pwin_mode": True},
         )
-        if cfg.replay_save:
+        if cfg.replay_save and not (cfg.distill_replay and cfg.games_per_cycle <= 0):
             replay.save(replay_path)
 
         logger.log(row)
@@ -1253,6 +1305,7 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
 
     p.add_argument("--replay-capacity", type=int, default=dflt.replay_capacity)
     p.add_argument("--replay-alpha", type=float, default=dflt.replay_alpha)
+    p.add_argument("--override-frac", type=float, default=dflt.override_frac, help="Fraction of each distillation batch stratified from overrode==True rows.")
     p.add_argument("--distill-steps", type=int, default=dflt.distill_steps_per_cycle)
     p.add_argument("--distill-anchor-kl", type=float, default=dflt.distill_anchor_kl)
     p.add_argument("--batch-size", type=int, default=dflt.batch_size)
@@ -1270,6 +1323,18 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
     p.add_argument("--eval-episodes", type=int, default=dflt.eval_episodes)
     p.add_argument("--eval-seed", type=int, default=dflt.eval_seed)
     p.add_argument("--no-bf16", action="store_true")
+    p.add_argument("--compile", action="store_true", help="Compile policy trunk & pick heads with torch.compile.")
+    p.add_argument("--macro-vine-search", action="store_true", help="Enable Stage 3 W1->W SE-gated Macro Search teacher.")
+    p.add_argument("--macro-search-max-ante", type=int, default=dflt.macro_search_max_ante)
+    p.add_argument("--macro-search-arms", type=int, default=dflt.macro_search_arms)
+    p.add_argument("--macro-search-stage1-worlds", type=int, default=dflt.macro_search_stage1_worlds)
+    p.add_argument("--macro-search-worlds", type=int, default=dflt.macro_search_worlds)
+    p.add_argument("--macro-search-horizon-antes", type=int, default=dflt.macro_search_horizon_antes)
+    p.add_argument("--macro-search-ent-thresh", type=float, default=dflt.macro_search_ent_thresh)
+    p.add_argument("--macro-search-min-margin", type=float, default=dflt.macro_search_min_margin)
+    p.add_argument("--macro-search-se-mult", type=float, default=dflt.macro_search_se_mult)
+    p.add_argument("--macro-search-max-per-game", type=int, default=dflt.macro_search_max_per_game)
+    p.add_argument("--proposer-weights", default=dflt.proposer_weights)
     p.add_argument("--no-reorder-mask", action="store_true")
     p.add_argument("--critic-type", choices=("scalar", "hl_gauss", "hl_gauss_pwin"), default=dflt.critic_type)
     p.add_argument("--aux-version", type=int, default=dflt.aux_version)
@@ -1329,6 +1394,7 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         risk_gate_during_selfplay=not ns.no_risk_gate,
         replay_capacity=ns.replay_capacity,
         replay_alpha=ns.replay_alpha,
+        override_frac=float(ns.override_frac),
         distill_steps_per_cycle=ns.distill_steps,
         distill_anchor_kl=ns.distill_anchor_kl,
         batch_size=ns.batch_size,
@@ -1344,6 +1410,18 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         eval_episodes=ns.eval_episodes,
         eval_seed=ns.eval_seed,
         bf16=not ns.no_bf16,
+        compile_model=bool(ns.compile),
+        macro_vine_search=bool(ns.macro_vine_search),
+        macro_search_max_ante=int(ns.macro_search_max_ante),
+        macro_search_arms=int(ns.macro_search_arms),
+        macro_search_stage1_worlds=int(ns.macro_search_stage1_worlds),
+        macro_search_worlds=int(ns.macro_search_worlds),
+        macro_search_horizon_antes=int(ns.macro_search_horizon_antes),
+        macro_search_ent_thresh=float(ns.macro_search_ent_thresh),
+        macro_search_min_margin=float(ns.macro_search_min_margin),
+        macro_search_se_mult=float(ns.macro_search_se_mult),
+        macro_search_max_per_game=int(ns.macro_search_max_per_game),
+        proposer_weights=str(ns.proposer_weights),
         reorder_mask=not ns.no_reorder_mask,
         critic_type=ns.critic_type,
         aux_version=ns.aux_version,

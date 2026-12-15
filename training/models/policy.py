@@ -1193,6 +1193,7 @@ class Policy(nn.Module):
 
         return {
             "loss": loss_scalar,
+            "lp_all": lp_all,
             "action_ce": action_nll.mean().detach(),
             "pick_ce": pick_nll.mean().detach(),
             "top1_ok": top1_ok,

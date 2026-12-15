@@ -13,8 +13,10 @@ Addresses both bottlenecks that stalled pure PPO (`~60-61%`) and 1-blind `POST_B
 
 Usage:
     python -m training.reinforcement.vine_ppo \
-      --name vine_step_c_v1 --weights training/weights/rl_d512_e2a_crn_v1/best.pt \
-      --bu-teacher-weights training/weights/bc_bu_macro_v1/best.pt --bu-kl-coef 0.03
+      --name step_c_v1 --weights training/weights/rl_d512_e2a_crn_v1/best.pt \
+      --bu-teacher-weights training/weights/bc_bu_macro_v1/best.pt \
+      --bu-kl-coef 0.15 --actor-epochs 3 --critic-lr 2e-4 --critic-epochs 6 \
+      --detach-critic-trunk --critic-folds 2 --solver-distill-coef 0.0
 """
 
 from __future__ import annotations
@@ -36,7 +38,7 @@ from ..metrics.logger import MetricsLogger
 from ..models import hand_select as HS
 from ..models.io import PRESETS, build_policy, save_checkpoint
 from ..models.optim import build_optimizer
-from ..sim.env import ACTION_INDEX, ACTIONS, BalatroEnv, BalatroVecEnv, DECKS, SEL_FEATURES, obs_layout
+from ..sim.env import ACTION_INDEX, ACTIONS, BalatroEnv, BalatroVecEnv, DECKS, IDS, SEL_FEATURES, obs_layout
 from ..sim.state_bridge import compute_pick_masks
 from .anchor import AnchorPolicy
 from .config import TRAINING_DIR, combo_weight_table, default_gold_combo_weights
@@ -45,6 +47,7 @@ from .search import detect_critic_is_pwin
 
 _SELECT_BLIND_ID = ACTION_INDEX["SELECT_BLIND"]
 _SKIP_BLIND_ID = ACTION_INDEX["SKIP_BLIND"]
+_REROLL_BOSS_ID = ACTION_INDEX["REROLL_BOSS"]
 _END_SHOP_ID = ACTION_INDEX["END_SHOP"]
 _REROLL_ID = ACTION_INDEX["REROLL"]
 _SKIP_PACK_ID = ACTION_INDEX["SKIP_PACK"]
@@ -53,6 +56,22 @@ _BUY_END = ACTION_INDEX["BUY_USE_7"] + 1
 _SELL_JOKER_START = ACTION_INDEX["SELL_JOKER_0"]
 _SELL_JOKER_END = ACTION_INDEX["SELL_JOKER_7"] + 1
 _HARD_DECKS = frozenset({"b_black", "b_nebula", "b_plasma"})
+_STRONG_SKIP_TAG_IDS: frozenset[int] = frozenset(
+    int(IDS["tag"][k]) + 1
+    for k in (
+        "tag_investment",
+        "tag_voucher",
+        "tag_negative",
+        "tag_coupon",
+        "tag_double",
+        "tag_economy",
+        "tag_holo",
+        "tag_polychrome",
+        "tag_uncommon",
+        "tag_rare",
+    )
+    if k in IDS.get("tag", {})
+)
 
 
 @dataclass
@@ -83,17 +102,24 @@ class VinePPOConfig:
     hard_deck_branch_weight: float = 2.5
     bu_start_frac: float = 0.15
 
-    # Step B & Step D regularizers
+    # Step B, RL Anchor & Step D regularizers
     bu_teacher_weights: str = ""
     bu_kl_coef: float = 0.0
     bu_kl_end: float = 0.0
     bu_kl_anneal_cycles: int = 12
     bu_q_filter: bool = True
-    solver_distill_coef: float = 0.20
+    anchor_weights: str = ""
+    anchor_kl_coef: float = 0.0
+    pg_mix_alpha: float = 0.15
+    solver_distill_coef: float = 0.0
 
     # Optimization
     lr: float = 1.5e-5
     lr_min: float = 5e-6
+    actor_epochs: int = 3
+    critic_lr: float = 2e-4
+    critic_lr_min: float = 5e-5
+    critic_epochs: int = 6
     muon_wd: float = 0.05
     weight_decay: float = 0.0
     muon_max_grad_norm: float = 2.0
@@ -228,51 +254,68 @@ def _build_macro_arms(
     *,
     max_arms: int,
     amp: bool,
+    bu_action: int = -1,
 ) -> list[tuple[int, int | None, _ProbeArm]]:
-    """Selects up to `max_arms` diverse macro arms (pinning END_SHOP / SKIP_BLIND / SELL->BUY) and creates child envs."""
+    """Selects up to `max_arms` diverse macro arms (pinning boundaries & BU action) and creates child envs."""
     vmap = model.sel_vmap.cpu().numpy()
-    legal = [int(ai) for ai in np.flatnonzero(root_mask) if int(vmap[ai]) < 0 or int(root_specs[int(vmap[ai]), 1]) < 0]
-    if len(legal) < 2:
+    legal_list = [int(ai) for ai in np.flatnonzero(root_mask) if int(vmap[ai]) < 0 or int(root_specs[int(vmap[ai]), 1]) < 0]
+    if len(legal_list) < 2:
         return []
+    legal_set = set(legal_list)
 
-    ranked = sorted(legal, key=lambda a: -float(root_lp[a]))
+    ranked = sorted(legal_list, key=lambda a: -float(root_lp[a]))
     chosen_specs: list[tuple[int, int | None]] = [(a, None) for a in ranked[:max_arms]]
     chosen_ids = {a for a, _ in chosen_specs}
+    pinned_ids: set[int] = set()
 
-    # Pin essential strategic boundaries so exploration never drops them
-    if state_name == "Shop" and bool(root_mask[_END_SHOP_ID]) and _END_SHOP_ID not in chosen_ids:
-        if len(chosen_specs) >= max_arms:
-            chosen_specs[-1] = (_END_SHOP_ID, None)
-        else:
-            chosen_specs.append((_END_SHOP_ID, None))
-        chosen_ids.add(_END_SHOP_ID)
+    def _pin(aid: int) -> None:
+        if aid < 0 or aid not in legal_set:
+            return
+        pinned_ids.add(aid)
+        if aid in chosen_ids:
+            return
+        if len(chosen_specs) < max_arms:
+            chosen_specs.append((aid, None))
+            chosen_ids.add(aid)
+            return
+        for rep_i in range(len(chosen_specs) - 1, -1, -1):
+            old_a, old_b = chosen_specs[rep_i]
+            if old_a not in pinned_ids and old_b is None:
+                chosen_ids.discard(old_a)
+                chosen_specs[rep_i] = (aid, None)
+                chosen_ids.add(aid)
+                return
+        chosen_specs.append((aid, None))
+        chosen_ids.add(aid)
+
+    # Pin essential strategic boundaries & BU teacher move so counterfactual Q_K always evaluates them
+    if state_name == "Shop":
+        _pin(_END_SHOP_ID)
     elif state_name == "BlindSelect":
-        for pin_id in (_SKIP_BLIND_ID, _SELECT_BLIND_ID):
-            if bool(root_mask[pin_id]) and pin_id not in chosen_ids:
-                if len(chosen_specs) >= max_arms:
-                    chosen_specs[-1] = (pin_id, None)
-                else:
-                    chosen_specs.append((pin_id, None))
-                chosen_ids.add(pin_id)
-    elif state_name.endswith("Pack") and bool(root_mask[_SKIP_PACK_ID]) and _SKIP_PACK_ID not in chosen_ids:
-        if len(chosen_specs) >= max_arms:
-            chosen_specs[-1] = (_SKIP_PACK_ID, None)
-        else:
-            chosen_specs.append((_SKIP_PACK_ID, None))
-        chosen_ids.add(_SKIP_PACK_ID)
+        _pin(_SELECT_BLIND_ID)
+        _pin(_SKIP_BLIND_ID)
+        _pin(_REROLL_BOSS_ID)
+    elif state_name.endswith("Pack"):
+        _pin(_SKIP_PACK_ID)
+    if bu_action >= 0:
+        _pin(int(bu_action))
 
     # Composite SELL_JOKER_i -> BUY_j arm when joker slots are capped
     if state_name == "Shop" and len(chosen_specs) < max_arms + 1:
-        sells = [ai for ai in legal if _SELL_JOKER_START <= ai < _SELL_JOKER_END]
-        buys = [ai for ai in legal if _BUY_START <= ai < _BUY_END]
+        sells = [ai for ai in legal_list if _SELL_JOKER_START <= ai < _SELL_JOKER_END]
+        buys = [ai for ai in legal_list if _BUY_START <= ai < _BUY_END]
         if sells and buys and len(sells) >= 4:
-            # Test selling lowest-sell-idx or top sell candidate then buying top shop card
             s_top = max(sells, key=lambda a: float(root_lp[a]))
             b_top = max(buys, key=lambda a: float(root_lp[a]))
-            if len(chosen_specs) >= max_arms:
-                chosen_specs[-1] = (s_top, b_top)
+            for rep_i in range(len(chosen_specs) - 1, -1, -1):
+                old_a, old_b = chosen_specs[rep_i]
+                if old_a not in pinned_ids and old_b is None:
+                    chosen_ids.discard(old_a)
+                    chosen_specs[rep_i] = (s_top, b_top)
+                    break
             else:
-                chosen_specs.append((s_top, b_top))
+                if len(chosen_specs) < max_arms + 1:
+                    chosen_specs.append((s_top, b_top))
 
     probs = np.exp(root_lp - float(np.max(root_lp)))
     out: list[tuple[int, int | None, _ProbeArm]] = []
@@ -326,16 +369,21 @@ def _collect_vine_cycle(
     pairs = [pair for pair, _ in deck_table]
     p_wts = np.array([w for _, w in deck_table], dtype=np.float64)
     p_wts /= p_wts.sum()
+    gmap = dict(getattr(model, "g", {}))
+    sc_off = gmap["scalars"][0] if "scalars" in gmap else -1
+    bt_off = gmap["blind_tags"][0] if "blind_tags" in gmap else -1
 
+    # 2-step-ahead deck scheduling matching TaskCurriculum so Rust initializes & resets across all 15 decks
     n_main = main_vec.n
-    main_decks = []
-    main_seeds = []
+    init_decks = [pairs[int(rng.choice(len(pairs), p=p_wts))] for _ in range(n_main)]
+    nxt_decks = [pairs[int(rng.choice(len(pairs), p=p_wts))] for _ in range(n_main)]
+    main_decks = [d for d, _ in init_decks]
+    for si in range(n_main):
+        main_vec.set_deck(si, init_decks[si][0], init_decks[si][1])
     main_probes_used = np.zeros(n_main, dtype=np.int32)
     o_m, info_m = main_vec.reset(seeds=rng.integers(1, 2**31 - 1, size=n_main, dtype=np.uint64))
     for si in range(n_main):
-        idx_d = int(rng.choice(len(pairs), p=p_wts))
-        main_decks.append(pairs[idx_d][0])
-        main_seeds.append(int(rng.integers(1, 2**31 - 1)))
+        main_vec.set_deck(si, nxt_decks[si][0], nxt_decks[si][1])
 
     # Async FIFO Branch Pool state
     probe_records: dict[int, _ProbeRecord] = {}
@@ -343,6 +391,7 @@ def _collect_vine_cycle(
     next_probe_id = 1
     completed_probes: list[_ProbeRecord] = []
     distill_samples: list[dict[str, Any]] = []
+    combat_samples: list[tuple[np.ndarray, np.ndarray]] = []
 
     b_cap = branch_vec.n
     b_slot_meta: list[tuple[int, int, int] | None] = [None] * b_cap  # (probe_id, arm_idx, start_ante)
@@ -413,6 +462,7 @@ def _collect_vine_cycle(
                     dev,
                     max_arms=cfg.arms_per_probe,
                     amp=amp,
+                    bu_action=bu_idx,
                 )
                 if not built:
                     continue
@@ -449,6 +499,9 @@ def _collect_vine_cycle(
     total_main_steps = 0
     probes_created = len(probe_records)
     hard_probes = 0
+    blind_select_probes = 0
+    bu_pinned_probes = 0
+    probe_decks_seen: set[str] = set()
     solver_overrides = 0
     n_target = cfg.probes_per_cycle
 
@@ -519,23 +572,50 @@ def _collect_vine_cycle(
                 bu_acts = b_lp.argmax(dim=-1).cpu().numpy()
 
             for si, (st_name, ante, _, _, _, _, term) in enumerate(statuses):
-                if probes_created >= n_target or term or ante > cfg.max_branch_ante:
+                if term:
+                    continue
+                legal_m = info_m["action_mask"][si]
+                if int(legal_m.sum()) < 2:
+                    continue
+                if cfg.anchor_kl_coef > 0.0 and st_name == "SelectingHand" and len(combat_samples) < 2048 and float(rng.random()) < 0.08:
+                    combat_samples.append((x_np[si].copy(), legal_m.copy()))
+                if probes_created >= n_target or ante > cfg.max_branch_ante:
                     continue
                 if st_name not in ("Shop", "BlindSelect") and not st_name.endswith("Pack"):
                     continue
                 if main_probes_used[si] >= cfg.max_probes_per_game:
                     continue
-                legal_m = info_m["action_mask"][si]
-                if int(legal_m.sum()) < 2:
-                    continue
-                probs_s = np.exp(lp_cpu[si] - float(np.max(lp_cpu[si])))
+                probs_s = np.exp(lp_cpu[si])
                 top2 = np.sort(probs_s[legal_m])[-2:]
                 margin = float(top2[-1] - top2[-2]) if len(top2) == 2 else 1.0
-                if float(ent_cpu[si]) < cfg.branch_ent_thresh and margin > cfg.branch_margin_thresh:
+                bu_act_si = int(bu_acts[si]) if bu_acts is not None else -1
+
+                force_bs_probe = False
+                max_bs_probes = max(2, int(round(0.20 * n_target)))
+                if (
+                    st_name == "BlindSelect"
+                    and blind_select_probes < max_bs_probes
+                    and (bool(legal_m[_SKIP_BLIND_ID]) or bool(legal_m[_REROLL_BOSS_ID]))
+                ):
+                    bs_tag_id = 0
+                    if sc_off >= 0 and bt_off >= 0:
+                        on_deck = int(round(float(x_np[si, sc_off + 26])))
+                        bs_tag_id = int(round(float(x_np[si, bt_off]))) if on_deck == 1 else (
+                            int(round(float(x_np[si, bt_off + 1]))) if on_deck == 2 else 0
+                        )
+                    is_priority_bs = (
+                        bu_act_si in (_SKIP_BLIND_ID, _REROLL_BOSS_ID)
+                        or bs_tag_id in _STRONG_SKIP_TAG_IDS
+                        or bool(legal_m[_REROLL_BOSS_ID])
+                    )
+                    if float(rng.random()) < (0.25 if is_priority_bs else 0.04):
+                        force_bs_probe = True
+
+                if (not force_bs_probe) and float(ent_cpu[si]) < cfg.branch_ent_thresh and margin > cfg.branch_margin_thresh:
                     continue
                 # Hard-deck upsampling: lower threshold / boost weight for Black/Nebula/Plasma Antes 1-3
                 is_hard = (main_decks[si] in _HARD_DECKS) and (ante <= 3)
-                p_take = 1.0 if is_hard else (1.0 / max(1.0, cfg.hard_deck_branch_weight))
+                p_take = 1.0 if (is_hard or force_bs_probe) else (1.0 / max(1.0, cfg.hard_deck_branch_weight))
                 if float(rng.random()) > p_take:
                     continue
 
@@ -551,15 +631,20 @@ def _collect_vine_cycle(
                     dev,
                     max_arms=cfg.arms_per_probe,
                     amp=amp,
+                    bu_action=bu_act_si,
                 )
                 snap.close()
                 if not built:
                     continue
                 arms = [arm for _, _, arm in built]
                 bu_pos = -1
-                if bu_acts is not None:
-                    b_id = int(bu_acts[si])
-                    bu_pos = next((idx for idx, ar in enumerate(arms) if ar.action_id == b_id), -1)
+                if bu_act_si >= 0:
+                    bu_pos = next((idx for idx, ar in enumerate(arms) if ar.action_id == bu_act_si), -1)
+                    if bu_pos >= 0:
+                        bu_pinned_probes += 1
+                if st_name == "BlindSelect":
+                    blind_select_probes += 1
+                probe_decks_seen.add(main_decks[si])
 
                 pid = next_probe_id
                 next_probe_id += 1
@@ -590,8 +675,10 @@ def _collect_vine_cycle(
             total_main_steps += n_main
             for si in np.flatnonzero(term_m | trunc_m):
                 main_probes_used[si] = 0
+                main_decks[si] = nxt_decks[si][0]
                 idx_d = int(rng.choice(len(pairs), p=p_wts))
-                main_decks[si] = pairs[idx_d][0]
+                nxt_decks[si] = pairs[idx_d]
+                main_vec.set_deck(si, nxt_decks[si][0], nxt_decks[si][1])
 
         # 2. Fill & step persistent Async FIFO Branch Pool (active slots only)
         _refill_branches()
@@ -666,12 +753,16 @@ def _collect_vine_cycle(
     stats = {
         "probes": float(len(completed_probes)),
         "hard_probes": float(hard_probes),
+        "blind_select_probes": float(blind_select_probes),
+        "bu_pinned_probes": float(bu_pinned_probes),
+        "n_probe_decks": float(len(probe_decks_seen)),
         "main_steps": float(total_main_steps),
         "branch_steps": float(total_branch_steps),
         "distill_samples": float(len(distill_samples)),
+        "combat_anchor_samples": float(len(combat_samples)),
         "solver_overrides": float(solver_overrides),
     }
-    return completed_probes, distill_samples, stats
+    return completed_probes, distill_samples, combat_samples, stats
 
 
 def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
@@ -705,9 +796,15 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
     model = net.model
 
     bu_anchor: AnchorPolicy | None = None
-    if cfg.bu_kl_coef > 0.0 and cfg.bu_teacher_weights:
+    if cfg.bu_teacher_weights:
         bu_anchor = AnchorPolicy(cfg.bu_teacher_weights, groups, dev, len_buckets=cfg.len_buckets)
-        print(f"[VinePPO:{cfg.name}] Loaded Step B BU macro KL teacher: {cfg.bu_teacher_weights}", flush=True)
+        mode_lbl = f"KL coef={cfg.bu_kl_coef}->{cfg.bu_kl_end}" if cfg.bu_kl_coef > 0.0 else "arm-proposer only (bu_kl=0.0)"
+        print(f"[VinePPO:{cfg.name}] Loaded BU macro teacher ({mode_lbl}): {cfg.bu_teacher_weights}", flush=True)
+
+    rl_anchor: AnchorPolicy | None = None
+    if cfg.anchor_weights and cfg.anchor_kl_coef > 0.0:
+        rl_anchor = AnchorPolicy(cfg.anchor_weights, groups, dev, len_buckets=cfg.len_buckets)
+        print(f"[VinePPO:{cfg.name}] Loaded competent RL anchor (coef={cfg.anchor_kl_coef}): {cfg.anchor_weights}", flush=True)
 
     opt, _ = build_optimizer(
         model,
@@ -728,6 +825,22 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
     else:
         muon_ps, adam_ps = [], [p for g in opt.param_groups for p in g["params"] if p.requires_grad]
 
+    critic_ps = [
+        p
+        for n, p in model.named_parameters()
+        if p.requires_grad and n.startswith(("v_dist.", "v.", "critic_folds."))
+    ]
+    non_critic_ps = [
+        p
+        for n, p in model.named_parameters()
+        if p.requires_grad and not n.startswith(("v_dist.", "v.", "critic_folds."))
+    ]
+    critic_opt: torch.optim.Optimizer | None = (
+        torch.optim.AdamW(critic_ps, lr=cfg.critic_lr, weight_decay=1e-4)
+        if (cfg.detach_critic_trunk and critic_ps)
+        else None
+    )
+
     bu_starts = _load_bu_ante14_starts(max(32, int(cfg.probes_per_cycle * cfg.bu_start_frac * 2)), cfg.seed) if cfg.bu_start_frac > 0.0 else []
     deck_table = combo_weight_table(default_gold_combo_weights(emphasize_hard_decks=not cfg.uniform_decks), stake_only=cfg.stake)
 
@@ -736,6 +849,36 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
     logger = MetricsLogger(metrics_dir, resume=False)
     best_eval = -1.0
 
+    # Persistent rolling replay buffers across cycles (prevents tiny-batch distill corruption & single-cycle critic overfit)
+    distill_replay: deque[dict[str, Any]] = deque(maxlen=4096)
+    critic_ring_cap = 32_768
+    ring_x: np.ndarray | None = None
+    ring_y: np.ndarray | None = None
+    ring_sf: np.ndarray | None = None
+    ring_ptr = 0
+    ring_len = 0
+
+    @torch.no_grad()
+    def _eval_fresh_critic_rmse(fx: np.ndarray, fy: np.ndarray) -> float:
+        if len(fy) == 0:
+            return float("nan")
+        was_t = model.training
+        model.eval()
+        sq_sum = 0.0
+        try:
+            for e0 in range(0, len(fy), 512):
+                xb_e = torch.from_numpy(fx[e0 : e0 + 512]).to(dev)
+                yb_e = torch.from_numpy(fy[e0 : e0 + 512]).to(dev)
+                with torch.autocast("cuda", torch.bfloat16, enabled=amp):
+                    out_e = model(xb_e, extra=True)
+                    ro_e = out_e[3][:, 0]
+                    vp_e = model.v_dist.expected_value(model.v_dist.forward_logits(ro_e))
+                sq_sum += float(((vp_e.float() - yb_e) ** 2).sum().item())
+        finally:
+            if was_t:
+                model.train()
+        return math.sqrt(sq_sum / float(len(fy)))
+
     try:
         for cycle in range(1, cfg.cycles + 1):
             t0 = time.perf_counter()
@@ -743,13 +886,17 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
             lr_now = cfg.lr + frac * (cfg.lr_min - cfg.lr)
             for gp in opt.param_groups:
                 gp["lr"] = lr_now
+            if critic_opt is not None:
+                c_lr_now = cfg.critic_lr + frac * (cfg.critic_lr_min - cfg.critic_lr)
+                for gp in critic_opt.param_groups:
+                    gp["lr"] = c_lr_now
             bu_kl_now = (
                 max(0.0, cfg.bu_kl_coef + min(1.0, float(cycle - 1) / max(1, cfg.bu_kl_anneal_cycles)) * (cfg.bu_kl_end - cfg.bu_kl_coef))
                 if (bu_anchor is not None and cfg.bu_kl_coef > 0.0)
                 else 0.0
             )
 
-            probes, distill_rows, cstats = _collect_vine_cycle(
+            probes, distill_rows, combat_rows, cstats = _collect_vine_cycle(
                 cfg=cfg,
                 net=net,
                 dev=dev,
@@ -762,12 +909,13 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
                 cycle=cycle,
             )
 
-            # Update actor (linear counterfactual VinePPO + BU macro KL + Step D solver distill) & off-policy critic
+            # Update actor (weighted-centered VinePPO + competent RL anchor + optional BU/distill) & critic
             model.train()
             t_upd0 = time.perf_counter()
             pg_losses: list[float] = []
             vf_losses: list[float] = []
             kl_vals: list[float] = []
+            anchor_kl_vals: list[float] = []
             distill_losses: list[float] = []
             critic_rmses: list[float] = []
 
@@ -788,96 +936,179 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
                     child_tgt_list.append(float(q_arms[a_i]))
                     child_seed_list.append(rec.seed)
 
-            # 1. VinePPO Counterfactual Actor Minibatches (zero Winner's Curse)
+            # 1. VinePPO Proposal-Weighted Counterfactual Actor Minibatches (zero unprobed logit leakage)
             n_p = len(probes)
-            perm_p = rng.permutation(n_p)
             mb_p = 64
-            for i0 in range(0, n_p, mb_p):
-                sub_recs = [probes[int(idx)] for idx in perm_p[i0 : i0 + mb_p]]
-                rx = torch.from_numpy(np.stack([r.root_obs for r in sub_recs])).to(dev)
-                rm = torch.from_numpy(np.stack([r.root_mask for r in sub_recs])).to(dev)
-                opt.zero_grad(set_to_none=True)
-                with torch.autocast("cuda", torch.bfloat16, enabled=amp):
-                    out = model(rx, extra=True)
-                    lp_all, ent = model.action_dist(out[0], out[3], rm)
-                lp_f = lp_all.float()
-                pg_terms: list[torch.Tensor] = []
-                qfilt_mask = []
-                for bi, r in enumerate(sub_recs):
-                    a_ids = torch.tensor([ar.action_id for ar in r.arms], device=dev, dtype=torch.long)
-                    lp0_t = torch.from_numpy(r.arm_lp0).to(dev)
-                    q_t = torch.from_numpy(r.arm_returns.mean(axis=1)).to(dev)
-                    lp_cur = lp_f[bi, a_ids]
-                    ratio = (lp_cur - lp0_t).clamp(-4.0, 4.0).exp()
-                    pi_sub = F.softmax(lp0_t, dim=0)
-                    v_bar = (pi_sub * q_t).sum()
-                    adv_arms = q_t - v_bar  # Strictly unbiased linear counterfactual advantage!
-                    s1 = ratio * adv_arms
-                    s2 = ratio.clamp(1.0 - cfg.ppo_clip, 1.0 + cfg.ppo_clip) * adv_arms
-                    pg_terms.append(-torch.minimum(s1, s2).sum())
-                    # Optional BU Q-filter: apply BU KL only if Q(s, a_BU) >= best non-BU arm - 0.01
-                    if cfg.bu_q_filter and r.bu_act_idx >= 0:
-                        q_bu = float(q_t[r.bu_act_idx].item())
-                        qfilt_mask.append(q_bu >= float(q_t.max().item()) - 0.01)
-                    else:
-                        qfilt_mask.append(True)
+            alpha_mix = min(1.0, max(0.0, float(cfg.pg_mix_alpha)))
+            for _ae in range(max(1, int(cfg.actor_epochs))):
+                perm_p = rng.permutation(n_p)
+                for i0 in range(0, n_p, mb_p):
+                    sub_recs = [probes[int(idx)] for idx in perm_p[i0 : i0 + mb_p]]
+                    rx = torch.from_numpy(np.stack([r.root_obs for r in sub_recs])).to(dev)
+                    rm = torch.from_numpy(np.stack([r.root_mask for r in sub_recs])).to(dev)
+                    opt.zero_grad(set_to_none=True)
+                    with torch.autocast("cuda", torch.bfloat16, enabled=amp):
+                        out = model(rx, extra=True)
+                        lp_all, ent = model.action_dist(out[0], out[3], rm)
+                    lp_f = lp_all.float()
+                    pg_terms: list[torch.Tensor] = []
+                    qfilt_mask = []
+                    for bi, r in enumerate(sub_recs):
+                        a_ids = torch.tensor([ar.action_id for ar in r.arms], device=dev, dtype=torch.long)
+                        lp0_t = torch.from_numpy(r.arm_lp0).to(dev)
+                        q_t = torch.from_numpy(r.arm_returns.mean(axis=1)).to(dev)
+                        lp_cur = lp_f[bi, a_ids]
+                        ratio = (lp_cur - lp0_t).clamp(-4.0, 4.0).exp()
+                        pi_sub = F.softmax(lp0_t, dim=0)
+                        w_sub = (1.0 - alpha_mix) * pi_sub + (alpha_mix / float(len(a_ids)))
+                        v_bar = (w_sub * q_t).sum()
+                        adv_arms = q_t - v_bar  # sum(w_sub * adv_arms) == 0 -> zero mass leak to unprobed actions!
+                        s1 = w_sub * ratio * adv_arms
+                        s2 = w_sub * ratio.clamp(1.0 - cfg.ppo_clip, 1.0 + cfg.ppo_clip) * adv_arms
+                        pg_terms.append(-torch.minimum(s1, s2).sum())
+                        # Optional BU Q-filter: apply BU KL only if Q(s, a_BU) >= best non-BU arm - 0.01
+                        if cfg.bu_q_filter and r.bu_act_idx >= 0:
+                            q_bu = float(q_t[r.bu_act_idx].item())
+                            qfilt_mask.append(q_bu >= float(q_t.max().item()) - 0.01)
+                        else:
+                            qfilt_mask.append(True)
 
-                pg_loss = torch.stack(pg_terms).mean()
-                ent_loss = -float(cfg.ent_coef) * ent.float().mean()
-                loss = pg_loss + ent_loss
-                if bu_anchor is not None and bu_kl_now > 0.0:
-                    qm_t = torch.tensor(qfilt_mask, device=dev, dtype=torch.bool)
-                    bkl, bkl_v = bu_anchor.macro_action_kl(rx, rm, lp_f, amp=amp, row_mask=qm_t)
-                    loss = loss + bu_kl_now * bkl
-                    kl_vals.append(bkl_v)
+                    pg_loss = torch.stack(pg_terms).mean()
+                    ent_loss = -float(cfg.ent_coef) * ent.float().mean()
+                    loss = pg_loss + ent_loss
+                    if bu_anchor is not None and bu_kl_now > 0.0:
+                        qm_t = torch.tensor(qfilt_mask, device=dev, dtype=torch.bool)
+                        bkl, bkl_v = bu_anchor.macro_action_kl(rx, rm, lp_f, amp=amp, row_mask=qm_t)
+                        loss = loss + bu_kl_now * bkl
+                        kl_vals.append(bkl_v)
+                    if rl_anchor is not None and cfg.anchor_kl_coef > 0.0:
+                        akl_m, akl_mv = rl_anchor.action_kl(rx, rm, lp_f, amp=amp)
+                        if combat_rows:
+                            n_cb = min(64, len(combat_rows))
+                            cb_idx = rng.choice(len(combat_rows), size=n_cb, replace=False) if len(combat_rows) > n_cb else np.arange(len(combat_rows))
+                            cx = torch.from_numpy(np.stack([combat_rows[int(j)][0] for j in cb_idx])).to(dev)
+                            cm = torch.from_numpy(np.stack([combat_rows[int(j)][1] for j in cb_idx])).to(dev)
+                            with torch.autocast("cuda", torch.bfloat16, enabled=amp):
+                                cout = model(cx, extra=True)
+                                clp, _ = model.action_dist(cout[0], cout[3], cm)
+                            akl_c, akl_cv = rl_anchor.action_kl(cx, cm, clp.float(), amp=amp)
+                            akl_tot = 0.5 * (akl_m + akl_c)
+                            akl_scalar = 0.5 * (akl_mv + akl_cv)
+                        else:
+                            akl_tot, akl_scalar = akl_m, akl_mv
+                        loss = loss + float(cfg.anchor_kl_coef) * akl_tot
+                        anchor_kl_vals.append(akl_scalar)
 
-                loss.backward()
-                if muon_ps:
-                    torch.nn.utils.clip_grad_norm_(muon_ps, cfg.muon_max_grad_norm)
-                if adam_ps:
-                    torch.nn.utils.clip_grad_norm_(adam_ps, cfg.adam_max_grad_norm)
-                opt.step()
-                pg_losses.append(float(pg_loss.detach().item()))
+                    loss.backward()
+                    if muon_ps:
+                        torch.nn.utils.clip_grad_norm_(muon_ps, cfg.muon_max_grad_norm)
+                    if adam_ps:
+                        torch.nn.utils.clip_grad_norm_(adam_ps, cfg.adam_max_grad_norm)
+                    opt.step()
+                    pg_losses.append(float(pg_loss.detach().item()))
 
-            # 2. Off-Policy Multi-Rollout Critic Update (child_obs -> Q_K)
+            # 2. Off-Policy Multi-Rollout Critic Update with Persistent Rolling Replay (up to 32k states)
             c_x = np.stack(child_obs_list)
             c_y = np.array(child_tgt_list, dtype=np.float32)
             c_sf = np.array(child_seed_list, dtype=np.int64)
-            n_c = len(c_y)
-            c_perm = rng.permutation(n_c)
-            mb_c = 512
-            for j0 in range(0, n_c, mb_c):
-                idx_c = c_perm[j0 : j0 + mb_c]
-                xb = torch.from_numpy(c_x[idx_c]).to(dev)
-                yb = torch.from_numpy(c_y[idx_c]).to(dev)
-                sfb = torch.from_numpy(c_sf[idx_c]).to(dev)
-                opt.zero_grad(set_to_none=True)
-                use_folds = model.critic_folds is not None
-                with torch.autocast("cuda", torch.bfloat16, enabled=amp):
-                    out = model(xb, extra=True, return_folds=use_folds)
-                    ro = out[3][:, 0].detach() if cfg.detach_critic_trunk else out[3][:, 0]
-                    v_logits = model.v_dist.forward_logits(ro)
-                    v_pred = model.v_dist.expected_value(v_logits)
-                    vl = model.v_dist.loss(v_logits, yb)
-                    if use_folds and len(out) > 6 and out[6] is not None:
-                        vl_f, _ = model.critic_folds.loss(out[6], yb, sfb)
-                        vl = 0.5 * (vl + vl_f)
-                (float(cfg.vf_coef) * vl).backward()
-                if muon_ps:
-                    torch.nn.utils.clip_grad_norm_(muon_ps, cfg.muon_max_grad_norm)
-                if adam_ps:
-                    torch.nn.utils.clip_grad_norm_(adam_ps, cfg.adam_max_grad_norm)
-                opt.step()
-                vf_losses.append(float(vl.detach().item()))
-                with torch.no_grad():
-                    critic_rmses.append(float(torch.sqrt(((v_pred.float() - yb) ** 2).mean()).item()))
+            n_fresh = len(c_y)
+            branch_rmse_pre = _eval_fresh_critic_rmse(c_x, c_y)
 
-            # 3. Step D Solver-to-Actor Distillation Update
-            if distill_rows and cfg.solver_distill_coef > 0.0:
-                n_d = len(distill_rows)
+            if ring_x is None:
+                ring_x = np.empty((critic_ring_cap, c_x.shape[1]), dtype=np.float32)
+                ring_y = np.empty((critic_ring_cap,), dtype=np.float32)
+                ring_sf = np.empty((critic_ring_cap,), dtype=np.int64)
+            assert ring_y is not None and ring_sf is not None
+            if n_fresh >= critic_ring_cap:
+                ring_x[:] = c_x[-critic_ring_cap:]
+                ring_y[:] = c_y[-critic_ring_cap:]
+                ring_sf[:] = c_sf[-critic_ring_cap:]
+                ring_ptr = 0
+                ring_len = critic_ring_cap
+            else:
+                end_p = ring_ptr + n_fresh
+                if end_p <= critic_ring_cap:
+                    ring_x[ring_ptr:end_p] = c_x
+                    ring_y[ring_ptr:end_p] = c_y
+                    ring_sf[ring_ptr:end_p] = c_sf
+                else:
+                    first_k = critic_ring_cap - ring_ptr
+                    ring_x[ring_ptr:] = c_x[:first_k]
+                    ring_y[ring_ptr:] = c_y[:first_k]
+                    ring_sf[ring_ptr:] = c_sf[:first_k]
+                    rem_k = n_fresh - first_k
+                    ring_x[:rem_k] = c_x[first_k:]
+                    ring_y[:rem_k] = c_y[first_k:]
+                    ring_sf[:rem_k] = c_sf[first_k:]
+                ring_ptr = end_p % critic_ring_cap
+                ring_len = min(critic_ring_cap, ring_len + n_fresh)
+
+            mb_c = 512
+            decoupled_critic = bool(cfg.detach_critic_trunk and critic_opt is not None)
+            n_c_epochs = min(max(1, int(cfg.critic_epochs)), max(1, ring_len // 256)) if decoupled_critic else 1
+            sample_n = min(ring_len, 16_384)
+            orig_non_critic_rg = [p.requires_grad for p in non_critic_ps]
+            try:
+                if decoupled_critic:
+                    for p in non_critic_ps:
+                        p.requires_grad_(False)
+                for _c_ep in range(n_c_epochs):
+                    if ring_len <= sample_n:
+                        c_perm = rng.permutation(ring_len)
+                    else:
+                        c_perm = rng.choice(ring_len, size=sample_n, replace=False)
+                    for j0 in range(0, len(c_perm), mb_c):
+                        idx_c = c_perm[j0 : j0 + mb_c]
+                        xb = torch.from_numpy(ring_x[idx_c]).to(dev)
+                        yb = torch.from_numpy(ring_y[idx_c]).to(dev)
+                        sfb = torch.from_numpy(ring_sf[idx_c]).to(dev)
+                        if decoupled_critic:
+                            assert critic_opt is not None
+                            critic_opt.zero_grad(set_to_none=True)
+                        else:
+                            opt.zero_grad(set_to_none=True)
+                        use_folds = model.critic_folds is not None
+                        with torch.autocast("cuda", torch.bfloat16, enabled=amp):
+                            out = model(xb, extra=True, return_folds=use_folds)
+                            ro = out[3][:, 0].detach() if cfg.detach_critic_trunk else out[3][:, 0]
+                            v_logits = model.v_dist.forward_logits(ro)
+                            v_pred = model.v_dist.expected_value(v_logits)
+                            vl = model.v_dist.loss(v_logits, yb)
+                            if use_folds and len(out) > 6 and out[6] is not None:
+                                vl_f, _ = model.critic_folds.loss(out[6], yb, sfb)
+                                vl = 0.5 * (vl + vl_f)
+                            vl = vl + 0.5 * F.mse_loss(v_pred.float(), yb)
+                        if decoupled_critic:
+                            assert critic_opt is not None
+                            vl.backward()
+                            torch.nn.utils.clip_grad_norm_(critic_ps, cfg.adam_max_grad_norm)
+                            critic_opt.step()
+                        else:
+                            (float(cfg.vf_coef) * vl).backward()
+                            if muon_ps:
+                                torch.nn.utils.clip_grad_norm_(muon_ps, cfg.muon_max_grad_norm)
+                            if adam_ps:
+                                torch.nn.utils.clip_grad_norm_(adam_ps, cfg.adam_max_grad_norm)
+                            opt.step()
+                        vf_losses.append(float(vl.detach().item()))
+            finally:
+                if decoupled_critic:
+                    for p, rg in zip(non_critic_ps, orig_non_critic_rg):
+                        p.requires_grad_(rg)
+
+            branch_rmse_post = _eval_fresh_critic_rmse(c_x, c_y)
+
+            # 3. Step D Solver-to-Actor Distillation Update (persistent replay >=256 only; avoids tiny-batch Muon corruption)
+            if distill_rows:
+                distill_replay.extend(distill_rows)
+            if cfg.solver_distill_coef > 0.0 and len(distill_replay) >= 256:
+                d_pool = list(distill_replay)
+                n_d = len(d_pool)
                 d_perm = rng.permutation(n_d)
-                for k0 in range(0, n_d, 256):
-                    sub = [distill_rows[int(idx)] for idx in d_perm[k0 : k0 + 256]]
+                max_d_batches = min(2, n_d // 256)
+                for b_i in range(max_d_batches):
+                    k0 = b_i * 256
+                    sub = [d_pool[int(idx)] for idx in d_perm[k0 : k0 + 256]]
                     dxb = torch.from_numpy(np.stack([r["x"] for r in sub])).to(dev)
                     dmb = torch.from_numpy(np.stack([r["mask"] for r in sub])).to(dev)
                     dab = torch.tensor([r["action"] for r in sub], device=dev, dtype=torch.long)
@@ -905,10 +1136,16 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
                 "sps": sps,
                 "probes": cstats["probes"],
                 "hard_probes": cstats["hard_probes"],
+                "blind_select_probes": cstats["blind_select_probes"],
+                "bu_pinned_probes": cstats["bu_pinned_probes"],
+                "n_probe_decks": cstats["n_probe_decks"],
+                "critic_replay": float(ring_len),
                 "pg_loss": float(np.mean(pg_losses)) if pg_losses else 0.0,
                 "vl": float(np.mean(vf_losses)) if vf_losses else 0.0,
-                "branch_rmse": float(np.mean(critic_rmses)) if critic_rmses else float("nan"),
+                "branch_rmse": branch_rmse_pre,
+                "branch_rmse_post": branch_rmse_post,
                 "bu_macro_kl": float(np.mean(kl_vals)) if kl_vals else 0.0,
+                "anchor_kl": float(np.mean(anchor_kl_vals)) if anchor_kl_vals else 0.0,
                 "solver_distill_loss": float(np.mean(distill_losses)) if distill_losses else 0.0,
                 "solver_overrides": cstats["solver_overrides"],
             }
@@ -948,9 +1185,15 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
                 if "eval_assisted_win" in row
                 else ""
             )
+            rmse_s = (
+                f"{row['branch_rmse']:.4f}->{row['branch_rmse_post']:.4f}"
+                if n_c_epochs > 1
+                else f"{row['branch_rmse']:.4f}"
+            )
             print(
-                f"[VinePPO:{cfg.name}] c={cycle:02d}/{cfg.cycles} | probes={int(cstats['probes'])} (hard={int(cstats['hard_probes'])}) | "
-                f"{sps:,.0f} sps | branch_rmse={row['branch_rmse']:.4f} | bu_kl={row['bu_macro_kl']:.4f} | "
+                f"[VinePPO:{cfg.name}] c={cycle:02d}/{cfg.cycles} | probes={int(cstats['probes'])} "
+                f"(hard={int(cstats['hard_probes'])}, bs={int(cstats['blind_select_probes'])}, bu={int(cstats['bu_pinned_probes'])}, decks={int(cstats['n_probe_decks'])}) | "
+                f"{sps:,.0f} sps | branch_rmse={rmse_s} (rep={ring_len}) | anch_kl={row['anchor_kl']:.4f} | bu_kl={row['bu_macro_kl']:.4f} | "
                 f"distill={row['solver_distill_loss']:.4f}{ev_s}",
                 flush=True,
             )
@@ -988,9 +1231,16 @@ def parse_args(argv: list[str] | None = None) -> VinePPOConfig:
     p.add_argument("--bu-kl-end", type=float, default=0.0)
     p.add_argument("--bu-kl-anneal-cycles", type=int, default=12)
     p.add_argument("--no-bu-q-filter", action="store_true")
-    p.add_argument("--solver-distill-coef", type=float, default=0.20)
+    p.add_argument("--anchor-weights", default="")
+    p.add_argument("--anchor-kl-coef", type=float, default=0.0)
+    p.add_argument("--pg-mix-alpha", type=float, default=0.15)
+    p.add_argument("--solver-distill-coef", type=float, default=0.0)
     p.add_argument("--lr", type=float, default=1.5e-5)
     p.add_argument("--lr-min", type=float, default=5e-6)
+    p.add_argument("--actor-epochs", type=int, default=3)
+    p.add_argument("--critic-lr", type=float, default=2e-4)
+    p.add_argument("--critic-lr-min", type=float, default=5e-5)
+    p.add_argument("--critic-epochs", type=int, default=6)
     p.add_argument("--ent-coef", type=float, default=0.004)
     p.add_argument("--vf-coef", type=float, default=0.25)
     p.add_argument("--detach-critic-trunk", action="store_true")
@@ -1032,9 +1282,16 @@ def parse_args(argv: list[str] | None = None) -> VinePPOConfig:
         bu_kl_end=ns.bu_kl_end,
         bu_kl_anneal_cycles=ns.bu_kl_anneal_cycles,
         bu_q_filter=not ns.no_bu_q_filter,
+        anchor_weights=ns.anchor_weights,
+        anchor_kl_coef=ns.anchor_kl_coef,
+        pg_mix_alpha=ns.pg_mix_alpha,
         solver_distill_coef=ns.solver_distill_coef,
         lr=ns.lr,
         lr_min=ns.lr_min,
+        actor_epochs=ns.actor_epochs,
+        critic_lr=ns.critic_lr,
+        critic_lr_min=ns.critic_lr_min,
+        critic_epochs=ns.critic_epochs,
         ent_coef=ns.ent_coef,
         vf_coef=ns.vf_coef,
         detach_critic_trunk=bool(ns.detach_critic_trunk),

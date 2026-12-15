@@ -267,13 +267,51 @@ def test_replay_dataset_and_bf16_safety() -> None:
     assert torch.isfinite(mb["obs"]).all(), "High-magnitude chip counts overflowed in replay!"
     assert float(mb["obs"][0, 8].item()) > 1e15, f"bf16 precision lost 1e15 value: {mb['obs'][0, 8]}"
 
+    # When zero overrode rows exist, override_frac>0 must fall back cleanly to general replay
+    mb_fallback = ds.sample(8, rng, dev, override_frac=0.30)
+    assert int(mb_fallback["obs"].shape[0]) == 8 and not bool(mb_fallback["overrode"].any())
+
+    # Override-stratified sampling: exact override share, unit weight 1.0 on overrides, shuffled across microbatches
+    ds_ov = SearchReplayDataset(capacity=256, obs_dim=obs_dim, n_actions=n_act, alpha=0.3, beta=0.4)
+    N = 200
+    ov_flags = np.zeros(N, dtype=bool)
+    ov_flags[:5] = True  # only 2.5% overrides
+    prios_ov = np.where(ov_flags, 1.5, 0.15).astype(np.float64)
+    ds_ov.add_batch(
+        obs=np.zeros((N, obs_dim), dtype=np.float32),
+        mask=np.broadcast_to(mask[0], (N, n_act)).copy(),
+        pi_search=np.broadcast_to(pi_s[0], (N, n_act)).copy(),
+        action=np.zeros(N, dtype=np.int32),
+        sel_spec=np.zeros((N, 4), dtype=np.int32),
+        picks=np.full((N, 5), -1, dtype=np.int8),
+        pick_masks=np.zeros((N, 5), dtype=np.int32),
+        z_win=np.ones(N, dtype=np.float32),
+        z_ante=np.ones(N, dtype=np.float32),
+        z_dlr=np.ones(N, dtype=np.float32),
+        dlr_mask=np.ones(N, dtype=np.float32),
+        q_search=np.zeros(N, dtype=np.float32),
+        v_prior=np.zeros(N, dtype=np.float32),
+        overrode=ov_flags,
+        priorities=prios_ov,
+    )
+    mb_all_ov = ds_ov.sample(16, rng, dev, override_frac=1.0)
+    assert bool(mb_all_ov["overrode"].all()), "override_frac=1.0 must draw exclusively from overrode rows"
+    assert torch.allclose(mb_all_ov["weights"], torch.ones(16)), f"Overrides must carry unit weight 1.0: {mb_all_ov['weights']}"
+
+    mb_strat = ds_ov.sample(40, np.random.default_rng(7), dev, override_frac=0.30)
+    n_ov_drawn = int(mb_strat["overrode"].sum().item())
+    assert n_ov_drawn >= 12, f"Expected >= 12 overrides from override_frac=0.30 on B=40, got {n_ov_drawn}"
+    assert int(mb_strat["overrode"][:20].sum().item()) > 0 and int(mb_strat["overrode"][20:].sum().item()) > 0, (
+        "Stratified overrides must be shuffled across microbatch halves"
+    )
+
     with tempfile.TemporaryDirectory() as tmp:
         p = ds.save(Path(tmp) / "replay.pt")
         ds2 = SearchReplayDataset(capacity=32, obs_dim=obs_dim, n_actions=n_act)
         loaded = ds2.load(p)
         assert loaded == B and len(ds2) == B
         assert torch.allclose(ds2.z_win[:B], ds.z_win[:B])
-    print("PASS: test_replay_dataset_and_bf16_safety")
+    print(f"PASS: test_replay_dataset_and_bf16_safety (strat_ov={n_ov_drawn}/40)")
 
 
 def test_ex_it_end_to_end_cycle() -> None:

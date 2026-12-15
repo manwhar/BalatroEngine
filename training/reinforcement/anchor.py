@@ -44,7 +44,14 @@ class AnchorPolicy:
     def from_model(cls, model) -> "AnchorPolicy":
         """Creates an independent frozen `AnchorPolicy` directly from an in-memory `Policy`."""
         obj = object.__new__(cls)
-        obj.model = copy.deepcopy(model)
+        rows_fn = getattr(model, "rows_fn", None)
+        if rows_fn is not None:
+            model.rows_fn = None
+        try:
+            obj.model = copy.deepcopy(model)
+        finally:
+            if rows_fn is not None:
+                model.rows_fn = rows_fn
         obj.pick_fn = obj.model.pick_cards
         obj.model.eval()
         obj.model.requires_grad_(False)
@@ -86,6 +93,45 @@ class AnchorPolicy:
         """True on macro decision states (`BlindSelect`, `Shop`, `*_Pack`) where BU priors apply."""
         return (xb[:, 0] > 0.5) | (xb[:, 3] > 0.5) | (xb[:, 4:9].max(dim=1).values > 0.5)
 
+    def _forward_kl_on_idx(
+        self,
+        xb: torch.Tensor,
+        mb_mask: torch.Tensor,
+        cur_lp_all: torch.Tensor,
+        idx: torch.Tensor,
+        *,
+        amp: bool = False,
+    ) -> tuple[torch.Tensor, float]:
+        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=amp):
+            ref_out = self.model(xb.index_select(0, idx), extra=True)
+            ref_lp_all, _ = self.model.action_dist(ref_out[0], ref_out[3], mb_mask.index_select(0, idx))
+        sub_mask = mb_mask.index_select(0, idx)
+        cur_sub = cur_lp_all.index_select(0, idx).float().clamp(min=-30.0)
+        ref_sub = ref_lp_all.float().clamp(min=-30.0)
+        ref_p = torch.where(sub_mask, ref_sub.exp(), torch.zeros_like(ref_sub))
+        kl_rows = torch.where(sub_mask & (ref_p > 1e-12), ref_p * (ref_sub - cur_sub), torch.zeros_like(ref_sub)).sum(dim=1)
+        kl_mean = kl_rows.mean()
+        return kl_mean, float(kl_mean.detach().item())
+
+    def action_kl(
+        self,
+        xb: torch.Tensor,
+        mb_mask: torch.Tensor,
+        cur_lp_all: torch.Tensor,
+        *,
+        amp: bool = False,
+        row_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, float]:
+        """Forward KL `KL(pi_anchor(.|s) || pi_theta(.|s))` over arbitrary legal decision states."""
+        if row_mask is None:
+            idx = torch.arange(xb.shape[0], device=xb.device, dtype=torch.long)
+        else:
+            idx = torch.nonzero(row_mask.bool(), as_tuple=False).squeeze(1)
+        if idx.numel() == 0:
+            z = torch.zeros((), device=xb.device, dtype=torch.float32)
+            return z, 0.0
+        return self._forward_kl_on_idx(xb, mb_mask, cur_lp_all, idx, amp=amp)
+
     def macro_action_kl(
         self,
         xb: torch.Tensor,
@@ -103,16 +149,7 @@ class AnchorPolicy:
             z = torch.zeros((), device=xb.device, dtype=torch.float32)
             return z, 0.0
         idx = torch.nonzero(m_mac, as_tuple=False).squeeze(1)
-        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=amp):
-            ref_out = self.model(xb.index_select(0, idx), extra=True)
-            ref_lp_all, _ = self.model.action_dist(ref_out[0], ref_out[3], mb_mask.index_select(0, idx))
-        sub_mask = mb_mask.index_select(0, idx)
-        cur_sub = cur_lp_all.index_select(0, idx).float().clamp(min=-30.0)
-        ref_sub = ref_lp_all.float().clamp(min=-30.0)
-        ref_p = torch.where(sub_mask, ref_sub.exp(), torch.zeros_like(ref_sub))
-        kl_rows = torch.where(sub_mask & (ref_p > 1e-12), ref_p * (ref_sub - cur_sub), torch.zeros_like(ref_sub)).sum(dim=1)
-        kl_mean = kl_rows.mean()
-        return kl_mean, float(kl_mean.detach().item())
+        return self._forward_kl_on_idx(xb, mb_mask, cur_lp_all, idx, amp=amp)
 
     @staticmethod
     def should_release(cfg: RLConfig, update: int) -> bool:

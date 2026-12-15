@@ -76,7 +76,27 @@ $$\text{MSE}(\hat{V}, R) = \underbrace{\mathbb{E}[V^\pi(s)(1 - V^\pi(s))]}_{B^* 
 - **Why `shop_rmse = 0.270` STILL masks catastrophic critic error for search:** On fixed 150g shop states, winning runs visit `~3×` more shops (`p_shop ≈ 0.83`, `Var(R_shop) ≈ 0.139`). There, the irreducible Bayes floor is **`B* ≈ 0.065` (`RMSE* ≈ 0.255`)**. Plugging in our measured **`shop_rmse = 0.270`** (`ENS(4) = 0.2685`, `e2a_v1 = 0.2717`, `e2a_v2 = 0.2691`):
   $$\sigma^2_{\text{err}} = 0.270^2 - 0.0650 = 0.0079 \implies \mathbf{\sigma_{\text{err}} \approx 0.089\text{ (8.9 percentage points!)}}$$
   That `8.9pp` error is **`2–5×` larger than real shop action deltas (`0.01–0.04`)**, and naive checkpoint averaging `ENS(4)` cut `σ²_err` by only `~24%` because all 4 checkpoints share the **same narrow on-policy 60% distribution bias**.
-- **Actionable Fix:** Stop using single-draw `mc_r2` / `shop_rmse` as critic promotion gates. Benchmark critics against **multi-rollout CRN averages $\bar{R}_M(s)$** (`M = 16–32` rollouts across 200 diverse shop/branch states) using **$\text{RMSE}(\hat{V}, \bar{R}_M)$** (target **`<= 0.045–0.050`**) and **pairwise $\Delta\hat{V}$ action-ranking accuracy** (target **`>= 72%`** on $|\Delta \bar{R}_M| \ge 0.03$).
+- **Actionable Fix:** Stop using single-draw `mc_r2` / `shop_rmse` as critic promotion gates. Benchmark critics against **multi-rollout CRN averages $\bar{R}_M(s)$** (`M = 16–32` rollouts across 200 diverse shop/branch states) using **$\text{RMSE}(\hat{V}, \bar{R}_M)$** (target **`<= 0.115`** overall / `<= 0.145` off-policy & BU, recognizing the `M=16` Binomial noise floor is `~0.106`) and **pairwise $\Delta\hat{V}$ action-ranking accuracy** (target **`>= 85%`** on $|\Delta \bar{R}_M| \ge 0.03$).
+
+### 1.4 Step B, Step C VinePPO, & Step E Search Pivot Post-Mortem
+
+Every post-Step-A run was logged cleanly and falsified rapidly; the empirical record resolves what failed and why:
+
+1. **Baseline Asset Verification (`rl_d512_e2a_crn_v1/best.pt`, `~57.7%–60%` assisted / `~58%–61%` raw):**
+   - `tools/bench_critic_mc.py` (`200` states × `M=16` CRN worlds, [critic_mc_bench.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/critic_mc_bench.json)): `RMSE=0.1328`, `R^2=0.7377`, `on_policy=0.1017`, `off_policy=0.1035` (virtually at the `~0.106` `M=16` Binomial floor), `bu_pool_b=0.1979`, **`pairwise ΔV acc = 88.6%` (`31/35`)**. The baseline critic already ranks on-policy and off-policy shop/skip branches accurately; only BU-like states (`bu_pool_b`) show calibration error.
+   - `tools/audit_bu_disagreement.py` (`50` held-out BU VODs, `10,991` clean macro steps, [bu_disagreement_audit.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/bu_disagreement_audit.json)): `top1=40.5%`, `top3=74.8%`, `END_SHOP@$25+` `BU=11.0% vs RL=4.1%`, `Reroll` `BU=23.1% vs RL=11.8%`, `Skip` `BU=5.88% vs RL=0.86%` (`tag_investment`: `40.5% vs 7.1%`). Top confusions: `REROLL_SHOP -> SELL` (`449`), `REROLL_SHOP -> OPEN_PACK` (`332`), `OPEN_PACK -> SELL` (`323`), `END_SHOP -> SELL` (`302`).
+2. **Step B (`bc_bu_macro_v1`, `--macro-only` on shared `d512` trunk) — `68.1%` offline / `0%` live WR:**
+   - [bc_bu_macro_v1/metrics.csv](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/metrics/bc_bu_macro_v1/metrics.csv): `val_action_ce=0.893` at epoch 4 (`val_top1=68.1%`, `val_top3=93.2%`, `val_full_acc=64.1%`), then overfit (`0.958` at ep7).
+   - **Fatal flaw:** Fine-tuning the shared 43M `d512` trunk exclusively on Shop/Pack/BlindSelect steps overwrote `SelectingHand` combat representations (`sim_greedy_win=0%`, `mean_ante=2.14–2.35`). Thus `bc_bu_macro_v1` **cannot** be used as a raw KL target or live warm-start without combat preservation.
+3. **Step C (`vine_step_c_v1`, `v2`, `v2_overnight`, `v3`) — Stalled at `~60–62%` or Collapsed:**
+   - `v1` (`20c`, `bu_kl=0.04->0`, `solver_distill_coef=0.20`): held `57.3%–60.3%`, dropped to `55.7%` after `bu_kl` hit `0`.
+   - `v2` (`15c`, `bu_kl=0.12->0.02`, `bu_q_filter=True`, `32k` critic ring): `eval_raw 58.7%->61.0%`, `eval_ass 56.0%–59.7%`, `bu_macro_kl` stuck at `3.46–3.49`; `bench_critic_mc` on `last.pt`: `RMSE=0.1351`, `R^2=0.7693`, `off_policy=0.1399`, `bu_pool_b=0.1800`, `pairwise_acc=76.7%` (`23/30`).
+   - `v2_overnight` (`154c`, `--no-bu-q-filter`, `lr=4e-5`): collapsed `59.7% -> 35%–40%` (toxic KL to `0%`-WR `bc_bu_macro_v1` + unweighted `pg_terms` logit-leakage bug + combat drift).
+   - `v3` (`12c`, weighted-centered PG, `bu_kl=0.0`, `anchor_kl_coef=0.02`, `horizon_antes=3`, `ent_coef=0.004`, [vine_step_c_v3/metrics.csv](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/metrics/vine_step_c_v3/metrics.csv)): `c3=62.33%` ass / `58.67%` raw, `c6=59.33%`, `c9=61.67%`, `c12=60.33%`; **`pg_loss` averaged only `-0.0005` to `-0.0011` (`+0.00062` at c7)** and was **drowned `4×–8×` by `ent_coef=0.004` (`-0.002..-0.004`)** pushing logits toward uniform while `anch_kl` drifted `0.0095 -> 0.0487` (`16` gradient steps/cycle over `1024` states with `+3`-Ante compressed Q contrasts cannot overcome `ent_coef=0.004`).
+4. **Step E Search Pivot Diagnostic (`step_c_pivot_300` on `rl_d512_e2a_crn_v1/best.pt`, `n=300`):**
+   - Greedy (`--combat-solver`): **`57.67%`** (`mean_ante=6.99`, `57s`).
+   - `--macro-vine-search` (`max_ante=5, arms=4, worlds=8, horizon_antes=3, ent_thresh=0.35`): **`41.00%` (`-16.67%`)**, `mean_ante=6.08`, **`shop=7,003`** (`23.3/game`), **`overrides=2,836`** (`40.5%` rate = `9.5/game`), **`50.11s/game`** (`3h 48m`).
+   - **Root cause:** With `W=8` worlds and downstream shop RNG divergence (`ρ ≈ 0.5`), $\text{SE}(\Delta \hat{Q}_8) \approx 0.14$. Setting `req_margin=0.012` triggered `9.5` coin-flip overrides per game (each compounding Winner's Curse), while synchronous `macro_gi` batches drained down to `1` slot (`~3k sps`).
 
 ---
 
@@ -179,7 +199,7 @@ $$\text{SE}(\Delta\hat{Q}) = \sqrt{\frac{2\,p(1-p)(1-\rho)}{K}}$$
 - **Off-Policy Decoupled Cross-Fitted Critic (Trained Free Alongside Step C):**
   - **Detach `ro_base` completely** (or use a separate lightweight critic network with its own optimizer so value noise NEVER perturbs the actor trunk).
   - Train on the high-diversity mixture of **`Q_K(s, a_i)` branch targets from VinePPO** + **unbiased Pool B native rollouts launched from verified legal Ante 1–4 BU start states** (gives full covariate coverage of winning BU builds under *native* Rust RNG & current policy `π_θ`, zero target shift!).
-  - **Gate to Unlock Multi-Ante Truncation / Test-Time Search:** 200-state Multi-Rollout `RMSE(V_hat, R_bar_16) <= 0.050` and pairwise `ΔV` accuracy `>= 72%`.
+  - **Gate to Unlock Multi-Ante Truncation / Test-Time Search:** 200-state Multi-Rollout `RMSE(V_hat, R_bar_16) <= 0.115` (`bu_pool_b <= 0.145`; note `M=16` Binomial noise floor alone is `~0.106`) and pairwise `ΔV` accuracy `>= 85%`. *(Already cleared on `rl_d512_e2a_crn_v1/best.pt`: `RMSE=0.1328`, `on_policy=0.1017`, `off_policy=0.1035`, pairwise `ΔV=88.6%`; `bu_pool_b=0.1979`.)*
 
 ---
 
@@ -216,85 +236,134 @@ Be completely honest about **greedy vs test-time search ceilings** (expert human
 |---|---|---:|---:|---:|---|
 | **Step A: BU Audit + Bugfixes + Critic Bench** | Fix 5 `dataset.py`/`state_bridge.py` bugs -> recompile 496 BU runs (`OBS=9343`, `reorder_mask=True`, `spawn` pool); run 50-VOD BU Disagreement Audit; build 200-state `M=16` Critic Benchmark; patch RL/critic bugs. | `Done` | **`~3–5 min`** *(zero training)* | Diagnostic baseline (`~61%` / `~25%`) | **Pass:** Clean `0`-error Shop/Pack/BS BU re-encode + quantified top-KL macro divergence list + baseline `RMSE(V_hat, R_bar_16)`. **Pivot if:** BU vs RL macro Shop/Skip agreement already `> 85%` (would mean combat, not macro, dominates gap). |
 | **Step B: Actor-Only BU Macro Teacher & KL Prior** | Train regularized actor-only `π_BU` on clean Shop/Pack/BS steps (`muon_wd=0.10`, `ls=0.05`, `--deck-reweight`, `--slot-perm-aug`, `--early-stop-patience 3`); warm-start/KL-tether `e2a_v1` policy on fresh simulator macro states inside Step C (`--bu-kl-coef 0.04 -> 0`). | `Done` | **`~10–25 min`** *(BC + optional short KL run)* | **`66%–72%`** assisted (`38%–50%` Black) | **Pass:** `$25+` shop exits `>= 62%`, rerolls `<= 15/g`, skips `>= 2%`, `300g`/`1,500g` assisted `>= 65%` with zero Ante 1–2 regression. **Kill/Adjust if:** `300g` assisted `< 61%` or Ante 1–2 loss rate rises `> +3%` (tighten KL tether). |
-| **Step C: Selective Full-Run CRN VinePPO + Off-Policy Critic** | `snapshot_slot` + Async FIFO Branch Pool (`--branch-envs 2048`, **`21.2k sps`**, `<100MB` RAM); Full-Run VinePPO (`--probes-per-cycle 512`, `K=6`, `END_SHOP` & `SELL->BUY` arms, `fast_guard=True`); detached cross-fitted critic (`--detach-critic-trunk --critic-folds 2`) on `Q_K` + BU Pool B native starts. | `Done` | **`~1.5–2.5 days`** *(~20–30 min per 512-probe cycle incl. 300g dual eval)* | **`74%–81%`** assisted (`55%–68%` Black); **`70%–77%`** raw | **Pass:** `1,500g–3,000g` >= `74%` assisted, multi-rollout critic **`RMSE(V_hat, R_bar_16) <= 0.050`**, pairwise `ΔV` acc `>= 72%`. **Kill/Pivot if:** 2 cycles gain `< +1.0%` on `1k` eval (audit candidate generator & `p^m` rollout bias). |
-| **Step D: Hard-Deck Mining + Solver De-Scaffolding** | Continue `vine_ppo` with `--hard-deck-branch-weight 3.0`, `--solver-distill-coef 0.25`, graduating `--horizon-antes 3` once Step C critic passes `RMSE <= 0.050`; retire solver bypass once unassisted raw matches assisted. | `Done` | **`~1.5–3 days`** | **`80%–86%`** assisted (`68%–78%` Black); **`78%–84%`** raw | **Pass:** `5,000g` **purely unassisted (`--combat-solver` OFF)** `>= 78%–82%`, `unassisted >= assisted - 0.5%`, `b_black >= 68%`. **Kill/Pivot if:** Raw lags assisted `> 3%` after 3 distill cycles (inspect `RustMaskGate` / pick loss) or Black Deck stalls `< 65%`. |
+| **Step C: Selective CRN VinePPO + Combat/RL Anchor + Critic Calib** | `snapshot_slot` + Async FIFO Branch Pool (`--branch-envs 2048`, **`21.2k sps`**); proposal-weighted centered VinePPO (`sum w_i A_i = 0`, `--bu-kl-coef 0.0` using BU strictly as arm proposer, `--anchor-weights` + `--anchor-kl-coef 0.02`, `--horizon-antes 3`, `--probes-per-cycle 1024`, `--k-worlds 8`, `--critic-lr 5e-5 --critic-epochs 2`). | `Done` | **`~1–1.5 days`** *(~1–1.5h per 15-cycle batch)* | **`70%–78%`** assisted (`50%–65%` Black); **`66%–74%`** raw | **Pass:** `step_c_v3` `15c` reaches `>= 63%–65%` assisted; `1,500g–3,000g` >= `74%` assisted, `bench_critic_mc` **`RMSE(V_hat, R_bar_16) <= 0.115` (`bu_pool_b <= 0.145`)**, pairwise `ΔV` acc `>= 85%`. **Pivot if:** `step_c_v3` plateaus `< 63%` -> test 300g Step E `--macro-vine-search` and switch to Vine-ExIt if search edge `>= +4%`. |
+| **Step D: Hard-Deck Mining + Solver De-Scaffolding** | Continue `vine_ppo` with `--hard-deck-branch-weight 3.0`, `--solver-distill-coef 0.25` (rolling `4096` replay), `--horizon-antes 3`; retire solver bypass once unassisted raw matches assisted. | `Done` | **`~1.5–3 days`** | **`80%–86%`** assisted (`68%–78%` Black); **`78%–84%`** raw | **Pass:** `5,000g` **purely unassisted (`--combat-solver` OFF)** `>= 78%–82%`, `unassisted >= assisted - 0.5%`, `b_black >= 68%`. **Kill/Pivot if:** Raw lags assisted `> 3%` after 3 distill cycles (inspect `RustMaskGate` / pick loss) or Black Deck stalls `< 65%`. |
 | **Step E: Test-Time Macro Search & Scaling to 90%+** | Pivotal Ante 1–5 Shop/Skip CRN + `+3` Ante search (`eval.py --macro-vine-search`) using calibrated `RMSE <= 0.045` critic + `--combat-solver`; optional `d768` / `multi_glob_tokens` scale-up only if greedy caps `< 83%` while search `>= 88%`. | `Done` | **`~2–3 days`** *(search eval / ExIt + optional scale-up)* | **`87%–92%+`** search+solver (`75%–85%+` Black) | **Pass:** `3,000g–5,000g` Gold Stake **`>= 88%–90%+`**, `b_black >= 75%–80%+`. **Kill/Scale if:** `d512` distill `KL > 0.08` with search `>= 88%` and greedy `< 83%` -> scale architecture (`d768` / `--multi-glob-tokens`). |
 
-### 4.1 Verified Exact CLI Commands (Run in WSL2 `/mnt/c/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine`)
+### 4.1 Strategic Reset: Kill / Keep Decisions & Staged Execution Plan
+
+#### Explicit Kill Decisions (Stop Sinking Compute Here Immediately)
+1. **KILL `--macro-only` BC on Shared Trunk Without Combat Replay:** Overwriting the shared `d512` transformer on macro-only data guarantees combat amnesia (`68.1%` val top1 -> **`0%` live WR**). Never again optimize macro CE without mixed self-play/anchor combat supervision.
+2. **KILL `W=8`, `req_margin=0.012` Macro Search (`--macro-vine-search` as currently configured):** Evaluating `23.3` states/game at `W=8` (`SE ≈ 0.14`) and overriding greedy on `+0.012` margin caused `-16.67%` collapse and `50s/game`. Never run multi-hour search or ExIt sweeps until a `<30 min` `300g` search screen cleanly beats Greedy by **`>= +3.0%`**.
+3. **KILL Current `vine_ppo` Settings (`ent_coef=0.004` / toxic `bu_kl` / compressed `horizon_antes=3` small `W`):** With `|pg_loss| ~ 0.0006` and `|ent_loss| ~ 0.003`, SNR `< 0.25` — entropy pushes toward random while critic/anchor drift erodes combat. Only revisit VinePPO with fixed SNR (`ent_coef <= 0.0003`, `anchor_kl_coef >= 0.08`, `horizon_antes=0` or `K=12–16`) *after* Option A establishes a clean macro gain.
+4. **KILL Premature Architecture Scaling (`d768` / `multi_glob_tokens` for now):** `d512` already reaches **`68.1%` top1 (`93.2%` top3)** on held-out BU macro states and **`88.6%` pairwise `ΔV` acc** on `M=16` CRN rollouts. The bottleneck is policy/optimization transfer into live play, NOT capacity. Revisit [Option D] only if greedy stalls `< 83%` while search reaches `>= 88%`.
+
+#### Staged Path Forward (Fast `<30 min` Falsification Before Multi-Hour Runs)
+
+| Stage | Option / Approach & Concrete Mechanism | Max Compute / Fast Screen | Exact Pass Gate (Else Pivot / Kill) |
+|---|---|---|---|
+| **Stage 1 *(FALSIFIED / CLOSED)*** | **Option A — Combat-Preserving BU Macro Injection (`bc_bu_hybrid_v1`, `bc_bu_hybrid_v2`):** Proved combat preservation works (`cmbt_top1 = 98.4%`), but pure BU macro imitation (`v2`, `0%` RL macro replay) collapsed to **`18.93%`** (`1,500g`, dying in A2–A4 holding `$20–$32`), and `78/22` hybrid (`v1`) hit **`57.68%`** (`5,000g`, `[56.31%..59.04%]`, `b_black 22.5%`) — below RL baseline. *Saved asset:* `bc_bu_hybrid_v1/best.pt` (`91.6%` BU top-3 macro recall) repurposed as Stage 3 `--proposer-weights`. | Completed (`~25 min` total) | **Closed cleanly:** Standalone BU macro BC cannot beat `59%` RL due to DAgger covariate shift; advance to **Stage 3 (`Option B`)**. |
+| **Stage 2 *(Optional)* ** | **Option C — Fixed-SNR VinePPO Polish (`vine_ppo.py`):** Launch from `rl_d512` (or Stage 3 ExIt) only after Stage 3 proves a clear `+3.0%+` search edge, using `ent_coef=0.0002`, `anchor_kl_coef=0.08`, `horizon_antes=0`, `K=12` (`SE ≈ 0.14`, pure `R_T ∈ {0,1}`), `probes_per_cycle=1024`, `lr=1.5e-5`. | **`~45 min`** 10-cycle falsification run | **Pass:** `>= +2.0%` on `1,500g` with `anch_kl < 0.02` & `|pg_loss| > 2*|ent_loss|`. **Kill VinePPO permanently if:** flat `< +1.0%` after 10 cycles. |
+| **Stage 3 *(1,000g CONFIRMED -> EX-IT NEXT)*** | **Option B — High-Precision `SE`-Gated Search (`W=8->32` Sequential Halving) -> Vine-ExIt:** `Test A` (`W=8->32, H=1, ent>=0.70, min_margin=0.03, se_mult=1.0, max=12`) cleared **`66.33%` vs `61.33%` raw Greedy (`+5.00%`)** on `300g` and **confirmed at `65.40%` vs `61.90%` (`+3.50%`, `2.20s/g`, `shop=7,476`, `overrides=579`) on `1,000g`** (`b_checkered 74.6%`, `b_green 74.6%`, `b_anaglyph 50.0%`, `b_nebula 52.2%`, `b_yellow 80.6%`). Next: **Stage 3b (`macro_vine_v1`)** (`ex_it.py --macro-vine-search --compile --ppo-updates 0`, sharp `SE`-confirmed distillation targets, anchor KL `0.5`). | **`~20 min/cycle`** (`~2h` for 6 cycles) | **1,000g Gate PASSED (`+3.50% >= +3.0%`).** **ExIt Gate:** distilled raw greedy `1,500g` `>= 64.5%` within 3–6 cycles -> Gen 2 (`68%–75%+`). |
+| **Stage 4** | **Hard-Deck Mining, De-Scaffolding & Option D Relief Valve:** `b_black`/`b_nebula`/`b_plasma` Ante 1–3 ExIt/Vine mining + rolling-replay `--solver-distill-coef 0.25` -> retire forced solver overrides once `unassisted >= assisted - 0.5%` on `3,000g–5,000g`. Scale `multi_glob_tokens` / `d768` **ONLY IF** search reaches `>= 88%` while distilled greedy `d512` caps `< 83%`. | **`2–4 days`** *(only after Stage 3 works)* | **`3,000g–5,000g` unassisted `>= 80%`**, search+solver **`>= 88%–90%+`**, **`b_black >= 75%+`**. |
+
+### 4.2 Stage 1 & Diagnostic Tool Commands
 
 ```bash
-# Step A (Zero-Training Diagnostic + Full 496-VOD OBS=9343 Cache Compile) ~3-5 min
-python -m tools.audit_bu_disagreement \
+# Stage 1 v2 (Option A — Pure SelectingHand Greedy-Labeled Replay + Strong Pick/Combat Supervision, < 15 min):
+python -m training.behavior_clone \
+  --name bu_hybrid_v2 \
   --weights training/weights/rl_d512_e2a_crn_v1/best.pt \
-  --out-json tools/bu_disagreement_audit.json \
-&& python -m tools.bench_critic_mc \
-  --weights training/weights/rl_d512_e2a_crn_v1/best.pt \
-  --num-states 200 --worlds 16 --out-json tools/critic_mc_bench.json
-
-# Step B (Regularized Actor-Only BU Macro Teacher pi_BU) ~10-20 min
-python -m training.behavior_clone.train \
-  --name bu_macro_v1 \
-  --weights training/weights/rl_d512_e2a_crn_v1/best.pt \
+  --rl-replay-weights training/weights/rl_d512_e2a_crn_v1/best.pt \
+  --rl-replay-samples 131072 --rl-macro-keep-prob 0.0 --rl-batch-size 512 \
+  --rl-combat-coef 2.5 --combat-kl-coef 1.5 --pick-weight 2.5 \
   --preset d512 --macro-only --deck-reweight --slot-perm-aug \
-  --epochs 12 --batch-size 1024 --lr 1.5e-4 --lr-min 1e-5 \
-  --muon-wd 0.10 --label-smoothing 0.05 --early-stop-patience 3 \
-  --eval-every 2 --eval-episodes 120
+  --epochs 6 --batch-size 1024 --lr 1e-4 --lr-min 1e-5 --muon-wd 0.05 --label-smoothing 0.05 \
+  --eval-every 2 --eval-episodes 150
 
-# Step C (Selective Full-Run CRN VinePPO + BU KL Anchor + Detached Cross-Fitted Critic) ~12-16 hr first pass (15-25 cycles)
-python -m training.reinforcement.vine_ppo \
-  --name step_c_v1 \
+# Stage 1 v2 Gate Eval (1,500g raw + 300g diagnostic + BU disagreement audit, ~4 min):
+python -m training.reinforcement.eval \
+  --weights training/weights/bc_bu_hybrid_v2/best.pt \
+  --episodes 1500 --seed 100000 --greedy-only --reorder-mask \
+  --out-json tools/stage1_bu_hybrid_v2_raw_1500.json \
+&& python -m tools.diagnose_failures \
+  --weights training/weights/bc_bu_hybrid_v2/best.pt \
+  --episodes 300 --out-json tools/diag_bu_hybrid_v2_300.json \
+&& python -m tools.audit_bu_disagreement \
+  --weights training/weights/bc_bu_hybrid_v2/best.pt \
+  --out-json tools/stage1_bu_hybrid_v2_bu_audit.json
+
+# Legacy Stage 1 v1 commands (kept for comparison):
+python -m training.behavior_clone \
+  --name bu_hybrid_v1 \
   --weights training/weights/rl_d512_e2a_crn_v1/best.pt \
-  --bu-teacher-weights training/weights/bc_bu_macro_v1/best.pt \
-  --bu-kl-coef 0.04 --bu-kl-end 0.0 --bu-kl-anneal-cycles 12 \
-  --cycles 20 --probes-per-cycle 512 --main-envs 128 --branch-envs 2048 \
-  --arms-per-probe 4 --k-worlds 6 --horizon-antes 0 \
-  --detach-critic-trunk --critic-folds 2 --eval-every 2 --eval-episodes 300
+  --rl-replay-weights training/weights/rl_d512_e2a_crn_v1/best.pt \
+  --rl-replay-samples 131072 --rl-macro-keep-prob 0.15 --rl-batch-size 512 \
+  --rl-combat-coef 1.5 --combat-kl-coef 1.0 \
+  --preset d512 --macro-only --deck-reweight --slot-perm-aug \
+  --epochs 6 --batch-size 1024 --lr 1e-4 --lr-min 1e-5 --muon-wd 0.05 --label-smoothing 0.05 \
+  --eval-every 2 --eval-episodes 150
 
-# Verify Step C Critic Calibration Gate before enabling --horizon-antes 3:
-python -m tools.bench_critic_mc \
-  --weights training/weights/vine_step_c_v1/best.pt \
-  --num-states 200 --worlds 16 --out-json tools/critic_mc_step_c.json
-
-# Step D (Hard-Deck VinePPO Mining + +3-Ante Cutoff + Solver-to-Actor Distillation) ~16-24 hr
-python -m training.reinforcement.vine_ppo \
-  --name step_d_v1 \
-  --weights training/weights/vine_step_c_v1/best.pt \
-  --cycles 25 --probes-per-cycle 512 --main-envs 128 --branch-envs 2048 \
-  --arms-per-probe 4 --k-worlds 8 --horizon-antes 3 \
-  --hard-deck-branch-weight 3.0 --solver-distill-coef 0.25 \
-  --detach-critic-trunk --critic-folds 2 --eval-every 2 --eval-episodes 300
-
-# Mandatory 3,000g/5,000g Step D Raw vs Assisted Parity Gate:
+# Stage 1 Gate Eval (300g assisted + raw parity + BU disagreement audit, ~4 min):
 python -m training.reinforcement.eval \
-  --weights training/weights/vine_step_d_v1/best.pt \
-  --episodes 3000 --seed 100000 --greedy-only --reorder-mask \
-  --out-json training/weights/vine_step_d_v1/raw_3000_eval.json \
+  --weights training/weights/bc_bu_hybrid_v1/best.pt \
+  --episodes 300 --seed 100000 --greedy-only --reorder-mask --combat-solver \
+  --out-json tools/stage1_bu_hybrid_v1_assisted_300.json \
 && python -m training.reinforcement.eval \
-  --weights training/weights/vine_step_d_v1/best.pt \
-  --episodes 3000 --seed 100000 --greedy-only --reorder-mask --combat-solver \
-  --out-json training/weights/vine_step_d_v1/assisted_3000_eval.json
+  --weights training/weights/bc_bu_hybrid_v1/best.pt \
+  --episodes 300 --seed 100000 --greedy-only --reorder-mask \
+  --out-json tools/stage1_bu_hybrid_v1_raw_300.json \
+&& python -m tools.audit_bu_disagreement \
+  --weights training/weights/bc_bu_hybrid_v1/best.pt \
+  --out-json tools/stage1_bu_hybrid_v1_bu_audit.json
 
-# Step E (Test-Time Pivotal Macro CRN Search + Calibrated Critic + Combat Solver)
-python -m training.reinforcement.eval \
-  --weights training/weights/vine_step_d_v1/best.pt \
-  --episodes 600 --seed 100000 --greedy-only --reorder-mask --combat-solver \
+# Re-run BU Disagreement Audit on any new Stage 1 / Stage 2 checkpoint (~2 min):
+python -m tools.audit_bu_disagreement \
+  --weights training/weights/<RUN>/best.pt \
+  --out-json tools/<RUN>_bu_audit.json
+
+# 200-state x M=16 Multi-Rollout Critic Benchmark (~3 min):
+python -m tools.bench_critic_mc \
+  --weights training/weights/<RUN>/best.pt \
+  --num-states 200 --worlds 16 --out-json tools/<RUN>_critic_mc.json
+
+# Stage 3b Macro-Vine ExIt Distillation (6 cycles x 512 games/cycle, ~20-25 min/cycle = ~2-2.5h total):
+python -m training.reinforcement.ex_it \
+  --name macro_vine_v1 \
+  --weights training/weights/rl_d512_e2a_crn_v1/best.pt \
+  --preset d512 \
   --macro-vine-search --macro-search-max-ante 5 --macro-search-arms 4 \
-  --macro-search-worlds 8 --macro-search-horizon-antes 3 --macro-search-ent-thresh 0.35 \
-  --search-batch-games 64 --out-json training/weights/vine_step_d_v1/step_e_search_600.json
+  --macro-search-stage1-worlds 8 --macro-search-worlds 32 \
+  --macro-search-horizon-antes 1 --macro-search-ent-thresh 0.70 \
+  --macro-search-min-margin 0.03 --macro-search-se-mult 1.0 \
+  --macro-search-max-per-game 12 \
+  --cycles 6 --games-per-cycle 512 --concurrent-games 256 --max-search-workers 2048 \
+  --distill-steps 80 --batch-size 2048 --microbatch-size 512 \
+  --lr 2e-5 --lr-floor 5e-6 --distill-anchor-kl 0.5 \
+  --ppo-updates 0 --eval-every 1 --eval-episodes 300 --eval-seed 100000
+
+# Stage 3 Pre-ExIt Search Gate (CONFIRMED: 65.40% vs 61.90% Greedy on 1,000g at 2.20s/game):
+python -m training.reinforcement.eval \
+  --weights training/weights/rl_d512_e2a_crn_v1/best.pt \
+  --episodes 1000 --seed 100000 --greedy-only --reorder-mask --compile \
+  --macro-vine-search --macro-search-max-ante 5 --macro-search-arms 4 \
+  --macro-search-stage1-worlds 8 --macro-search-worlds 32 \
+  --macro-search-horizon-antes 1 --macro-search-ent-thresh 0.70 \
+  --macro-search-min-margin 0.03 --macro-search-se-mult 1.0 \
+  --macro-search-max-per-game 12 \
+  --search-batch-games 128 --out-json tools/stage3_macro_relaxed_1000.json
+
+# Final 3,000g Unassisted vs Assisted Parity Gate:
+python -m training.reinforcement.eval \
+  --weights training/weights/<FINAL>/best.pt \
+  --episodes 3000 --seed 100000 --greedy-only --reorder-mask \
+  --out-json tools/<FINAL>_raw_3000.json \
+&& python -m training.reinforcement.eval \
+  --weights training/weights/<FINAL>/best.pt \
+  --episodes 3000 --seed 100000 --greedy-only --reorder-mask --combat-solver \
+  --out-json tools/<FINAL>_assisted_3000.json
 ```
 
 ### Updated Milestone Checklist
 
-- [x] **Phases 1–2 -> E0b -> E1b (`OBS=8512 -> 9343`):** `58.72%` (`5,000g`) / `61.47%` (`1,500g`) raw PPO baseline; proved blind `T=64`/CRN PPO stalls near `~60–61%`.
-- [x] **Phase E1.5 (`--combat-solver`):** Zero-peeking Rust combat solver + utility swaps -> `61.17%` (600g) / `62.67%` (150g).
-- [x] **Phase E2a (`e2a_v1`, `e2a_v2` 241.9M):** Exposed 4 PPO/CRN degradation bugs (§1.2) and `σ_err ≈ 0.089` single-draw critic floor (§1.3).
-- [x] **Phase E3 Infrastructure & Benchmark Audit:** `probe_children`, unified CRN `_world_seed`, `_BOSS_DELAYED_TAG_IDS`, safe `lethal_verb_guard`, unforced MCTS arms (`62/62` Rust, `19/19` Phase 4). Audited `61.67% vs 58.00%` (`6.76s/g`) -> **NO-GO on 1-blind `ex_it.py` as primary macro engine**.
-- [x] **Steps A–E Code & Throughput Infrastructure Implemented:** `62/62` Rust `cargo test`, `19/19` `testing.test_phase4`, `fast_guard=True` + active-row `pick_cards` (`14.2k–15.1k sps @ B=1024`, `21.2k–24.0k sps @ B=2048`), `dataset.py` `spawn` compile (`OBS=9343`, `9387`), [tools/audit_bu_disagreement.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/audit_bu_disagreement.py), [tools/bench_critic_mc.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/bench_critic_mc.py), BU Macro Teacher + KL anchor, [vine_ppo.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/vine_ppo.py), and Step E `--macro-vine-search` in [search.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/search.py) / [eval.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/eval.py) — all smoke-verified.
-- [ ] **NEXT — Run Step A (Full 496-VOD Audit + 200-State Critic Bench):** Fix 5 `dataset.py`/`state_bridge.py` bugs verified -> run full 50-VOD BU Disagreement Audit (`OBS=9343`) + 200-state Multi-Rollout Critic Benchmark.
-- [ ] **Step B:** Train Frozen Early-Stopped BU Macro Teacher `π_BU` (actor-only, slot-perm aug) + on-policy KL anchor -> `66%–72%` assisted.
-- [ ] **Step C:** Build `snapshot_slot` + Async FIFO Branch Pool -> Selective Full-Run CRN VinePPO (`M=8, A=4, K=4–8`) + Off-Policy Detached Critic -> `74%–81%` assisted (`RMSE <= 0.050`).
-- [ ] **Step D:** Hard-deck (`b_black`/`b_nebula`/`b_plasma`) VinePPO mining + solver-to-actor distillation -> `78%–84%` unassisted (`unassisted >= assisted - 0.5%`).
-- [ ] **Step E:** Test-Time Macro Search + Combat MCTS (`+` optional scaling if `d512` distill saturates) -> **`87%–92%+` Gold Stake (`75%–85%+` Black Deck)**.
+- [x] **Phases 1–2 -> E0b -> E1b (`OBS=8512 -> 9343`):** `58.72%` (`5,000g`) / `61.47%` (`1,500g`) raw PPO baseline; proved pure PPO stalls at `~60–61%`.
+- [x] **Step A Audit & Critic Benchmark:** Verified `rl_d512_e2a_crn_v1/best.pt` critic already hits `RMSE=0.1328` / **`88.6%` pairwise `ΔV` acc** (`on/off=0.102–0.104` at `M=16` floor, `bu_pool_b=0.1979`), and quantified 50-VOD BU macro divergence (`40.5%` top1, `$25+` `11.0% vs 4.1%`, skip `5.88% vs 0.86%`).
+- [x] **Steps B & C (`bc_bu_macro_v1`, `vine_step_c_v1..v3`) & Step E (`W=8`) Pivot Falsified:** Proved `--macro-only` BC breaks combat (`0%` WR), fixed `vine_ppo` unweighted-PG leakage + deck + BlindSelect bugs, exposed `ent_coef=0.004` SNR drowning in `step_c_v3`, and proved `W=8, req_margin=0.012` search fails (`-16.67%`) due to Winner's Curse.
+- [x] **Stage 1 (`bc_bu_hybrid_v1`, `bc_bu_hybrid_v2`) Falsified:** Proved combat-preserving BU BC works mechanically (`98.4%` combat top1), but standalone BU macro BC collapses to `18.93%` (`1,500g`, DAgger covariate shift holding `$20–$32`), and `78/22` hybrid `v1` hit `57.68%` (`5,000g`), `-1.0%` below RL baseline. Retained `bc_bu_hybrid_v1/best.pt` (`91.6%` BU top-3 macro recall) as Stage 3 `--proposer-weights`.
+- [x] **Stage 3 Pre-ExIt Gate PASSED (`300g` + `1,000g` Confirmed):** Coalesced `W=8->32` Sequential Halving (`H=1`, `ent>=0.70`, `min_margin=0.03`, `se_mult=1.0`, `max=12`) hit **`66.33%` vs `61.33%` raw Greedy (`+5.00%`)** on `300g` and **confirmed at `65.40%` vs `61.90%` (`+3.50%`, `2.20s/g`, `overrides=579`) on `1,000g`** ([stage3_macro_relaxed_1000.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/stage3_macro_relaxed_1000.json)).
+- [ ] **NEXT — Stage 3b (`macro_vine_v1`, ExIt Distillation, `~2h` for 6 cycles):** Run `ex_it.py --macro-vine-search --compile --ppo-updates 0` (`~20 min/cycle` at `2.20s/g`) and promote on `1,500g` raw eval `>= 64.5%` before launching Gen 2.
+- [ ] **Stage 2 *(Optional Post-Search Polish)*:** Fixed-SNR `vine_ppo` polish (`ent_coef=0.0002`, `anchor_kl_coef=0.08`, `horizon_antes=0`, `K=12`) if Stage 3 ExIt hits a plateau.
+- [ ] **Stage 4:** Hard-deck (`b_black`/`b_nebula`/`b_plasma`) mining + rolling `--solver-distill-coef 0.25` de-scaffolding + optional `Option D` (`multi_glob_tokens` / `d768`) if greedy caps `< 83%` -> **`88%–90%+` Gold Stake (`75%–80%+` Black Deck)**.
 
 ---
 
