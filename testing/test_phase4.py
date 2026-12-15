@@ -2172,6 +2172,99 @@ def test_phase_e3_crn_post_blind_kl_folds_and_unforced_arms() -> None:
     print("PASS: test_phase_e3_crn_post_blind_kl_folds_and_unforced_arms")
 
 
+def test_macro_vine_rich_shop_proposer_and_cli_flags() -> None:
+    from training.reinforcement.ex_it import parse_args as parse_exit_args
+
+    mask = np.zeros(len(ACTIONS), dtype=bool)
+    mask[ACTION_INDEX["END_SHOP"]] = True
+    mask[ACTION_INDEX["REROLL"]] = True
+    obs = np.zeros(128, dtype=np.float32)
+    gmap = {"scalars": (0, 1, 48)}
+    obs[12] = 16.0  # dollars >= 15
+
+    # Low entropy without rich-shop threshold or proposer disagreement -> None
+    m_off = BatchedSearchEngine._classify_state(
+        "Shop", mask, False, False, search_rounds=False, search_shops=False,
+        obs_row=obs, gmap=gmap, macro_vine_search=True, macro_search_max_ante=5,
+        macro_search_ent_thresh=0.70, macro_search_shop_dollars=0.0, proposer_disagrees=False,
+        ante=2, ent=0.10,
+    )
+    assert m_off is None, f"Expected None when ent<thresh and rich_shop/proposer off, got {m_off}"
+
+    # Low entropy with rich-shop threshold -> macro_vine
+    m_rich = BatchedSearchEngine._classify_state(
+        "Shop", mask, False, False, search_rounds=False, search_shops=False,
+        obs_row=obs, gmap=gmap, macro_vine_search=True, macro_search_max_ante=5,
+        macro_search_ent_thresh=0.70, macro_search_shop_dollars=15.0, proposer_disagrees=False,
+        ante=2, ent=0.10,
+    )
+    assert m_rich == "macro_vine", f"Expected macro_vine on rich shop, got {m_rich}"
+
+    # Low entropy with proposer disagreement -> macro_vine
+    m_prop = BatchedSearchEngine._classify_state(
+        "Shop", mask, False, False, search_rounds=False, search_shops=False,
+        obs_row=obs, gmap=gmap, macro_vine_search=True, macro_search_max_ante=5,
+        macro_search_ent_thresh=0.70, macro_search_shop_dollars=0.0, proposer_disagrees=True,
+        ante=2, ent=0.10,
+    )
+    assert m_prop == "macro_vine", f"Expected macro_vine on proposer disagreement, got {m_prop}"
+
+    # Below shop dollars without proposer disagreement -> None
+    obs[12] = 10.0
+    m_poor = BatchedSearchEngine._classify_state(
+        "Shop", mask, False, False, search_rounds=False, search_shops=False,
+        obs_row=obs, gmap=gmap, macro_vine_search=True, macro_search_max_ante=5,
+        macro_search_ent_thresh=0.70, macro_search_shop_dollars=15.0, proposer_disagrees=False,
+        ante=2, ent=0.10,
+    )
+    assert m_poor is None, f"Expected None when dollars < threshold, got {m_poor}"
+
+    cfg = parse_exit_args([
+        "--weights", "dummy.pt",
+        "--distill-rollback-drop", "0.06",
+        "--macro-search-shop-dollars", "15",
+        "--override-frac", "0.10",
+    ])
+    assert abs(cfg.distill_rollback_drop - 0.06) < 1e-6
+    assert abs(cfg.macro_search_shop_dollars - 15.0) < 1e-6
+    assert abs(cfg.override_frac - 0.10) < 1e-6
+    print("PASS: test_macro_vine_rich_shop_proposer_and_cli_flags")
+
+
+def test_async_macro_vine_pool_full_run() -> None:
+    from training.reinforcement.search import evaluate_batched_search
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, _ = obs_layout()
+    net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, embed_from="", len_buckets=1)
+    sres = evaluate_batched_search(
+        net,
+        dev,
+        episodes=8,
+        stake=1,
+        seed=555,
+        batch_games=8,
+        max_workers=128,
+        search_rounds=False,
+        search_shops=False,
+        macro_vine_search=True,
+        macro_search_max_ante=3,
+        macro_search_arms=3,
+        macro_search_stage1_worlds=2,
+        macro_search_worlds=4,
+        macro_search_horizon_antes=0,
+        macro_search_ent_thresh=0.10,
+        macro_search_shop_dollars=0.0,
+        macro_search_max_per_game=2,
+        max_steps=80,
+        threads=4,
+        amp=(dev.type == "cuda"),
+    )
+    assert sres["search_games"] == 8, f"Expected 8 finished games, got {sres['search_games']}"
+    assert sres["searches_shop"] > 0, f"Expected async macro vine searches > 0, got {sres}"
+    print(f"PASS: test_async_macro_vine_pool_full_run (shop={sres['searches_shop']}, sec={sres['elapsed_sec']:.1f}s)")
+
+
 if __name__ == "__main__":
     test_gumbel_mcts_operators()
     test_symbolic_macro_candidates_and_utility_reorders()
@@ -2190,6 +2283,8 @@ if __name__ == "__main__":
     test_load_slots_and_determinization_hygiene()
     test_batched_search_engine_round_and_shop()
     test_replay_dataset_and_bf16_safety()
+    test_macro_vine_rich_shop_proposer_and_cli_flags()
+    test_async_macro_vine_pool_full_run()
     test_ex_it_end_to_end_cycle()
     test_ex_it_preserves_pwin_critic_and_split_clip()
     print("ALL PHASE 4 TESTS PASSED!")

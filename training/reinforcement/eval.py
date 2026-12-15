@@ -909,6 +909,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--macro-search-min-margin", type=float, default=0.06, help="Minimum Q-advantage margin over greedy before overriding.")
     p.add_argument("--macro-search-se-mult", type=float, default=1.5, help="Paired CRN standard-error multiplier for SE-gated overrides.")
     p.add_argument("--macro-search-max-per-game", type=int, default=4, help="Optional cap on macro vine searches per game (0 = unlimited).")
+    p.add_argument("--macro-search-shop-dollars", type=float, default=0.0, help="Trigger macro vine search on Shop states with dollars >= threshold (0 disables).")
     p.add_argument("--proposer-weights", default="", help="Optional BU-aligned policy checkpoint to propose top-2 macro candidate arms.")
     p.add_argument("--compile", action="store_true", help="Compile policy trunk/pick heads with torch.compile (recommended for 300g+ search runs).")
     p.add_argument("--search-batched", action="store_true", help="Multiplex games concurrently via BatchedSearchEngine.")
@@ -1076,6 +1077,7 @@ def main(argv: list[str] | None = None) -> None:
             macro_search_min_margin=float(args.macro_search_min_margin),
             macro_search_se_mult=float(args.macro_search_se_mult),
             macro_search_max_per_game=int(args.macro_search_max_per_game),
+            macro_search_shop_dollars=float(args.macro_search_shop_dollars),
             proposer_model=proposer_model,
         )
         slo2, shi2 = sres["search_ci"]

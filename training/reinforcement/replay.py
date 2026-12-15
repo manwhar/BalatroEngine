@@ -251,7 +251,10 @@ class SearchReplayDataset:
         p = Path(path)
         if not p.exists():
             return 0
-        data = torch.load(p, map_location="cpu", weights_only=False)
+        try:
+            data = torch.load(p, map_location="cpu", weights_only=False, mmap=True)
+        except RuntimeError:
+            data = torch.load(p, map_location="cpu", weights_only=False)
         n_saved = int(data["size"])
         n = min(self.capacity, n_saved)
         if n <= 0:

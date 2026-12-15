@@ -254,7 +254,7 @@ Be completely honest about **greedy vs test-time search ceilings** (expert human
 |---|---|---|---|
 | **Stage 1 *(FALSIFIED / CLOSED)*** | **Option A — Combat-Preserving BU Macro Injection (`bc_bu_hybrid_v1`, `bc_bu_hybrid_v2`):** Proved combat preservation works (`cmbt_top1 = 98.4%`), but pure BU macro imitation (`v2`, `0%` RL macro replay) collapsed to **`18.93%`** (`1,500g`, dying in A2–A4 holding `$20–$32`), and `78/22` hybrid (`v1`) hit **`57.68%`** (`5,000g`, `[56.31%..59.04%]`, `b_black 22.5%`) — below RL baseline. *Saved asset:* `bc_bu_hybrid_v1/best.pt` (`91.6%` BU top-3 macro recall) repurposed as Stage 3 `--proposer-weights`. | Completed (`~25 min` total) | **Closed cleanly:** Standalone BU macro BC cannot beat `59%` RL due to DAgger covariate shift; advance to **Stage 3 (`Option B`)**. |
 | **Stage 2 *(Optional)* ** | **Option C — Fixed-SNR VinePPO Polish (`vine_ppo.py`):** Launch from `rl_d512` (or Stage 3 ExIt) only after Stage 3 proves a clear `+3.0%+` search edge, using `ent_coef=0.0002`, `anchor_kl_coef=0.08`, `horizon_antes=0`, `K=12` (`SE ≈ 0.14`, pure `R_T ∈ {0,1}`), `probes_per_cycle=1024`, `lr=1.5e-5`. | **`~45 min`** 10-cycle falsification run | **Pass:** `>= +2.0%` on `1,500g` with `anch_kl < 0.02` & `|pg_loss| > 2*|ent_loss|`. **Kill VinePPO permanently if:** flat `< +1.0%` after 10 cycles. |
-| **Stage 3 *(1,000g CONFIRMED -> EX-IT NEXT)*** | **Option B — High-Precision `SE`-Gated Search (`W=8->32` Sequential Halving) -> Vine-ExIt:** `Test A` (`W=8->32, H=1, ent>=0.70, min_margin=0.03, se_mult=1.0, max=12`) cleared **`66.33%` vs `61.33%` raw Greedy (`+5.00%`)** on `300g` and **confirmed at `65.40%` vs `61.90%` (`+3.50%`, `2.20s/g`, `shop=7,476`, `overrides=579`) on `1,000g`** (`b_checkered 74.6%`, `b_green 74.6%`, `b_anaglyph 50.0%`, `b_nebula 52.2%`, `b_yellow 80.6%`). Next: **Stage 3b (`macro_vine_v1`)** (`ex_it.py --macro-vine-search --compile --ppo-updates 0`, sharp `SE`-confirmed distillation targets, anchor KL `0.5`). | **`~20 min/cycle`** (`~2h` for 6 cycles) | **1,000g Gate PASSED (`+3.50% >= +3.0%`).** **ExIt Gate:** distilled raw greedy `1,500g` `>= 64.5%` within 3–6 cycles -> Gen 2 (`68%–75%+`). |
+| **Stage 3 *(1,000g + OFFLINE OV10 CONFIRMED -> STAGE 3b EX-IT READY)*** | **Option B — High-Precision `SE`-Gated Search (`W=8->32` Sequential Halving) -> Override-Stratified Vine-ExIt:** `Test A` (`W=8->32, H=1, ent>=0.70, min_margin=0.03, se_mult=1.0, max=12`) cleared **`66.33%` vs `61.33%` raw Greedy (`+5.00%`)** on `300g` and **confirmed at `65.40%` vs `61.90%` (`+3.50%`, `2.20s/g`, `overrides=579`) on `1,000g`**. First ExIt run `exit_macro_vine_v1` (Cycles 1–8) stayed flat (`58.4%–60.7%`) due to override dilution (`~350` overrides/cycle = `0.23%` of ~150k steps/cycle; `anchor_kl` collapsed `0.0161 -> 0.00117`). Adding `--override-frac` stratified sampling ([replay.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/replay.py)) + calibrated standalone offline distill on the saved 500k buffer (`macro_vine_offline_ov10`: `ov_frac=0.10, steps=10, lr=1.5e-5, anch_kl=0.50`, `~1.84` override epochs) jumped **`+1.10%` raw on `1,000g` (`63.00%`, `ante=7.20`) in `25s`** (whereas `ov_frac=0.30, 20 steps` overfit `1,114` overrides in `11 ep` -> `59.30%`). Next: multi-cycle **Stage 3b (`macro_vine_v2`)** from `exit_macro_vine_offline_ov10/ckpt.pt` (no `--compile` in `ex_it.py`). | **`~18 min/cycle`** (`~4.5h` for 15 cycles) | **Gates PASSED:** Search `1,000g` `65.40%` (`+3.50%`); Offline `ov10` `1,000g` **`63.00%`** (`+1.10%`). **ExIt Gate:** distilled raw greedy `1,500g` **`>= 64.5%–66%`** -> Gen 2 (`68%–75%+`). |
 | **Stage 4** | **Hard-Deck Mining, De-Scaffolding & Option D Relief Valve:** `b_black`/`b_nebula`/`b_plasma` Ante 1–3 ExIt/Vine mining + rolling-replay `--solver-distill-coef 0.25` -> retire forced solver overrides once `unassisted >= assisted - 0.5%` on `3,000g–5,000g`. Scale `multi_glob_tokens` / `d768` **ONLY IF** search reaches `>= 88%` while distilled greedy `d512` caps `< 83%`. | **`2–4 days`** *(only after Stage 3 works)* | **`3,000g–5,000g` unassisted `>= 80%`**, search+solver **`>= 88%–90%+`**, **`b_black >= 75%+`**. |
 
 ### 4.2 Stage 1 & Diagnostic Tool Commands
@@ -317,20 +317,20 @@ python -m tools.bench_critic_mc \
   --weights training/weights/<RUN>/best.pt \
   --num-states 200 --worlds 16 --out-json tools/<RUN>_critic_mc.json
 
-# Stage 3b Macro-Vine ExIt Distillation (6 cycles x 512 games/cycle, ~20-25 min/cycle = ~2-2.5h total):
+# Stage 3b Override-Stratified Macro-Vine ExIt (calibrated from ov10: no --compile in ex_it.py, ~18 min/cycle):
 python -m training.reinforcement.ex_it \
-  --name macro_vine_v1 \
-  --weights training/weights/rl_d512_e2a_crn_v1/best.pt \
+  --name macro_vine_v2 \
+  --weights training/weights/exit_macro_vine_offline_ov10/ckpt.pt \
   --preset d512 \
   --macro-vine-search --macro-search-max-ante 5 --macro-search-arms 4 \
   --macro-search-stage1-worlds 8 --macro-search-worlds 32 \
   --macro-search-horizon-antes 1 --macro-search-ent-thresh 0.70 \
   --macro-search-min-margin 0.03 --macro-search-se-mult 1.0 \
   --macro-search-max-per-game 12 \
-  --cycles 6 --games-per-cycle 512 --concurrent-games 256 --max-search-workers 2048 \
-  --distill-steps 80 --batch-size 2048 --microbatch-size 512 \
-  --lr 2e-5 --lr-floor 5e-6 --distill-anchor-kl 0.5 \
-  --ppo-updates 0 --eval-every 1 --eval-episodes 300 --eval-seed 100000
+  --cycles 16 --games-per-cycle 512 --concurrent-games 256 --max-search-workers 2048 \
+  --distill-steps 10 --batch-size 2048 --microbatch-size 512 --override-frac 0.10 \
+  --lr 1.5e-5 --lr-floor 5e-6 --distill-anchor-kl 0.50 \
+  --ppo-updates 0 --eval-every 2 --eval-episodes 450 --eval-seed 100000
 
 # Stage 3 Pre-ExIt Search Gate (CONFIRMED: 65.40% vs 61.90% Greedy on 1,000g at 2.20s/game):
 python -m training.reinforcement.eval \
@@ -361,7 +361,8 @@ python -m training.reinforcement.eval \
 - [x] **Steps B & C (`bc_bu_macro_v1`, `vine_step_c_v1..v3`) & Step E (`W=8`) Pivot Falsified:** Proved `--macro-only` BC breaks combat (`0%` WR), fixed `vine_ppo` unweighted-PG leakage + deck + BlindSelect bugs, exposed `ent_coef=0.004` SNR drowning in `step_c_v3`, and proved `W=8, req_margin=0.012` search fails (`-16.67%`) due to Winner's Curse.
 - [x] **Stage 1 (`bc_bu_hybrid_v1`, `bc_bu_hybrid_v2`) Falsified:** Proved combat-preserving BU BC works mechanically (`98.4%` combat top1), but standalone BU macro BC collapses to `18.93%` (`1,500g`, DAgger covariate shift holding `$20–$32`), and `78/22` hybrid `v1` hit `57.68%` (`5,000g`), `-1.0%` below RL baseline. Retained `bc_bu_hybrid_v1/best.pt` (`91.6%` BU top-3 macro recall) as Stage 3 `--proposer-weights`.
 - [x] **Stage 3 Pre-ExIt Gate PASSED (`300g` + `1,000g` Confirmed):** Coalesced `W=8->32` Sequential Halving (`H=1`, `ent>=0.70`, `min_margin=0.03`, `se_mult=1.0`, `max=12`) hit **`66.33%` vs `61.33%` raw Greedy (`+5.00%`)** on `300g` and **confirmed at `65.40%` vs `61.90%` (`+3.50%`, `2.20s/g`, `overrides=579`) on `1,000g`** ([stage3_macro_relaxed_1000.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/stage3_macro_relaxed_1000.json)).
-- [ ] **NEXT — Stage 3b (`macro_vine_v1`, ExIt Distillation, `~2h` for 6 cycles):** Run `ex_it.py --macro-vine-search --compile --ppo-updates 0` (`~20 min/cycle` at `2.20s/g`) and promote on `1,500g` raw eval `>= 64.5%` before launching Gen 2.
+- [x] **Stage 3b Override Dilution Fixed & Offline-Validated (`macro_vine_offline_ov10`):** Cycle 1–8 dilution (`0.23%` overrides -> `anch_kl=0.00117`) resolved via `--override-frac` ([replay.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/replay.py), [ex_it.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/ex_it.py)) + `mmap=True` load. Verified `ov_frac=0.30, steps=20` overfit (`59.30%` 1k raw), while calibrated **`ov_frac=0.10, steps=10, lr=1.5e-5, anch_kl=0.50`** reached **`63.00%` raw (`+1.10%` over `61.90%` baseline on `1,000g`)** ([stage3b_offline_ov10_1000.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/stage3b_offline_ov10_1000.json)).
+- [ ] **NEXT — Stage 3b Online Multi-Cycle (`macro_vine_v2`, ~5h for 16 cycles):** Run `ex_it.py --weights training/weights/exit_macro_vine_offline_ov10/ckpt.pt --override-frac 0.10 --distill-steps 10 --distill-anchor-kl 0.50 --ppo-updates 0` (no `--compile`) and promote on `1,500g` raw eval `>= 65.0%` before launching Gen 2 search.
 - [ ] **Stage 2 *(Optional Post-Search Polish)*:** Fixed-SNR `vine_ppo` polish (`ent_coef=0.0002`, `anchor_kl_coef=0.08`, `horizon_antes=0`, `K=12`) if Stage 3 ExIt hits a plateau.
 - [ ] **Stage 4:** Hard-deck (`b_black`/`b_nebula`/`b_plasma`) mining + rolling `--solver-distill-coef 0.25` de-scaffolding + optional `Option D` (`multi_glob_tokens` / `d768`) if greedy caps `< 83%` -> **`88%–90%+` Gold Stake (`75%–80%+` Black Deck)**.
 

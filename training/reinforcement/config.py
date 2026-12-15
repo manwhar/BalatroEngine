@@ -482,6 +482,7 @@ class ExItConfig:
     macro_search_min_margin: float = 0.03
     macro_search_se_mult: float = 1.0
     macro_search_max_per_game: int = 12
+    macro_search_shop_dollars: float = 0.0
     proposer_weights: str = ""
 
     # Evaluation & checkpointing

@@ -362,6 +362,7 @@ def _collect_search_games(
 
         running_slots = list(range(n_conc))
         parked_slots: list[int] = []
+        pool_cap = engine.macro_vine_pool_cap()
         coalesce_target = min(max(16, n_conc // 2), 32)
         defer_macro = bool(getattr(cfg, "macro_vine_search", False))
 
@@ -515,7 +516,7 @@ def _collect_search_games(
             infos[s] = ninf
             return True
 
-        while running_slots or parked_slots:
+        while running_slots or parked_slots or engine.has_pending_macro_vine():
             prev_done = games_done
             if running_slots:
                 batch_iter += 1
@@ -527,14 +528,34 @@ def _collect_search_games(
                     defer_macro_vine=defer_macro,
                 )
                 next_running: list[int] = []
+                newly_parked: list[int] = []
                 for s, sres in zip(running_slots, sres_list):
                     if sres.action < 0:
-                        parked_slots.append(s)
+                        if defer_macro:
+                            newly_parked.append(s)
+                        else:
+                            parked_slots.append(s)
                     elif _step_slot(s, sres):
                         next_running.append(s)
                 running_slots = next_running
+                if newly_parked:
+                    imm = engine.submit_macro_vine_batch(
+                        newly_parked,
+                        [envs[s] for s in newly_parked],
+                        [infos[s] for s in newly_parked],
+                        [game_ids[s] for s in newly_parked],
+                        [dec_ids[s] for s in newly_parked],
+                    )
+                    for s_i, sres_i in imm:
+                        if _step_slot(s_i, sres_i):
+                            running_slots.append(s_i)
 
-            if parked_slots and (len(parked_slots) >= coalesce_target or not running_slots):
+            if defer_macro and engine.has_pending_macro_vine() and (not running_slots or engine.macro_vine_load() >= pool_cap):
+                n_pump = 32 if not running_slots else 16
+                for s_i, sres_i in engine.step_macro_vine_pool(max_steps=n_pump):
+                    if _step_slot(s_i, sres_i):
+                        running_slots.append(s_i)
+            elif parked_slots and (len(parked_slots) >= coalesce_target or not running_slots):
                 batch_iter += 1
                 p_res = engine.search_batch(
                     [envs[s] for s in parked_slots],
@@ -557,7 +578,7 @@ def _collect_search_games(
                 win_s = f"{wins / games_done:.1%}" if games_done else "--"
                 ov_s = f"{override_cnt / max(1, search_cnt):.1%}" if search_cnt else "--"
                 pbar.set_postfix_str(
-                    f"step={batch_iter} act={len(running_slots) + len(parked_slots)} win={win_s} ov={ov_s}",
+                    f"step={batch_iter} act={len(running_slots) + len(parked_slots)} mv={len(engine._mv_jobs)} win={win_s} ov={ov_s}",
                     refresh=True,
                 )
     finally:
@@ -980,6 +1001,7 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 macro_search_min_margin=float(cfg.macro_search_min_margin),
                 macro_search_se_mult=float(cfg.macro_search_se_mult),
                 macro_search_max_per_game=int(cfg.macro_search_max_per_game),
+                macro_search_shop_dollars=float(cfg.macro_search_shop_dollars),
                 proposer_model=proposer_model,
                 seed=cfg.seed + cycle * 1_000_000,
             )
@@ -1308,6 +1330,7 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
     p.add_argument("--override-frac", type=float, default=dflt.override_frac, help="Fraction of each distillation batch stratified from overrode==True rows.")
     p.add_argument("--distill-steps", type=int, default=dflt.distill_steps_per_cycle)
     p.add_argument("--distill-anchor-kl", type=float, default=dflt.distill_anchor_kl)
+    p.add_argument("--distill-rollback-drop", type=float, default=dflt.distill_rollback_drop, help="Post-distill eval winrate drop threshold vs best.pt before rolling back.")
     p.add_argument("--batch-size", type=int, default=dflt.batch_size)
     p.add_argument("--microbatch-size", type=int, default=dflt.microbatch_size)
     p.add_argument("--lr", type=float, default=dflt.lr)
@@ -1334,6 +1357,7 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
     p.add_argument("--macro-search-min-margin", type=float, default=dflt.macro_search_min_margin)
     p.add_argument("--macro-search-se-mult", type=float, default=dflt.macro_search_se_mult)
     p.add_argument("--macro-search-max-per-game", type=int, default=dflt.macro_search_max_per_game)
+    p.add_argument("--macro-search-shop-dollars", type=float, default=dflt.macro_search_shop_dollars, help="Trigger macro vine search on Shop states with dollars >= threshold (0 disables).")
     p.add_argument("--proposer-weights", default=dflt.proposer_weights)
     p.add_argument("--no-reorder-mask", action="store_true")
     p.add_argument("--critic-type", choices=("scalar", "hl_gauss", "hl_gauss_pwin"), default=dflt.critic_type)
@@ -1397,6 +1421,7 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         override_frac=float(ns.override_frac),
         distill_steps_per_cycle=ns.distill_steps,
         distill_anchor_kl=ns.distill_anchor_kl,
+        distill_rollback_drop=float(ns.distill_rollback_drop),
         batch_size=ns.batch_size,
         microbatch_size=ns.microbatch_size,
         lr=ns.lr,
@@ -1421,6 +1446,7 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         macro_search_min_margin=float(ns.macro_search_min_margin),
         macro_search_se_mult=float(ns.macro_search_se_mult),
         macro_search_max_per_game=int(ns.macro_search_max_per_game),
+        macro_search_shop_dollars=float(ns.macro_search_shop_dollars),
         proposer_weights=str(ns.proposer_weights),
         reorder_mask=not ns.no_reorder_mask,
         critic_type=ns.critic_type,
