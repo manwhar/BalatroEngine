@@ -110,6 +110,9 @@ class VinePPOConfig:
     bu_q_filter: bool = True
     anchor_weights: str = ""
     anchor_kl_coef: float = 0.0
+    macro_anchor_kl_coef: float = -1.0
+    combat_anchor_kl_coef: float = -1.0
+    macro_anchor_refresh_cycles: int = 0
     pg_mix_alpha: float = 0.15
     solver_distill_coef: float = 0.0
 
@@ -120,6 +123,7 @@ class VinePPOConfig:
     critic_lr: float = 2e-4
     critic_lr_min: float = 5e-5
     critic_epochs: int = 6
+    critic_replay_sample: int = 8192
     muon_wd: float = 0.05
     weight_decay: float = 0.0
     muon_max_grad_norm: float = 2.0
@@ -577,7 +581,11 @@ def _collect_vine_cycle(
                 legal_m = info_m["action_mask"][si]
                 if int(legal_m.sum()) < 2:
                     continue
-                if cfg.anchor_kl_coef > 0.0 and st_name == "SelectingHand" and len(combat_samples) < 2048 and float(rng.random()) < 0.08:
+                need_combat_anch = bool(cfg.anchor_weights) and (
+                    cfg.combat_anchor_kl_coef > 0.0
+                    or (cfg.combat_anchor_kl_coef < 0.0 and cfg.anchor_kl_coef > 0.0)
+                )
+                if need_combat_anch and st_name == "SelectingHand" and len(combat_samples) < 2048 and float(rng.random()) < 0.08:
                     combat_samples.append((x_np[si].copy(), legal_m.copy()))
                 if probes_created >= n_target or ante > cfg.max_branch_ante:
                     continue
@@ -801,10 +809,32 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
         mode_lbl = f"KL coef={cfg.bu_kl_coef}->{cfg.bu_kl_end}" if cfg.bu_kl_coef > 0.0 else "arm-proposer only (bu_kl=0.0)"
         print(f"[VinePPO:{cfg.name}] Loaded BU macro teacher ({mode_lbl}): {cfg.bu_teacher_weights}", flush=True)
 
+    split_kl = (cfg.macro_anchor_kl_coef >= 0.0) or (cfg.combat_anchor_kl_coef >= 0.0)
+    eff_macro_kl = cfg.macro_anchor_kl_coef if cfg.macro_anchor_kl_coef >= 0.0 else (0.5 * cfg.anchor_kl_coef)
+    eff_combat_kl = cfg.combat_anchor_kl_coef if cfg.combat_anchor_kl_coef >= 0.0 else (0.5 * cfg.anchor_kl_coef)
+
     rl_anchor: AnchorPolicy | None = None
-    if cfg.anchor_weights and cfg.anchor_kl_coef > 0.0:
+    if cfg.anchor_weights and (
+        eff_combat_kl > 0.0
+        or (eff_macro_kl > 0.0 and cfg.macro_anchor_refresh_cycles <= 0)
+        or (cfg.anchor_kl_coef > 0.0 and not split_kl)
+    ):
         rl_anchor = AnchorPolicy(cfg.anchor_weights, groups, dev, len_buckets=cfg.len_buckets)
-        print(f"[VinePPO:{cfg.name}] Loaded competent RL anchor (coef={cfg.anchor_kl_coef}): {cfg.anchor_weights}", flush=True)
+        print(f"[VinePPO:{cfg.name}] Loaded competent RL anchor: {cfg.anchor_weights}", flush=True)
+
+    macro_anchor: AnchorPolicy | None = None
+    if eff_macro_kl > 0.0:
+        if cfg.macro_anchor_refresh_cycles > 0:
+            macro_anchor = AnchorPolicy.from_model(getattr(model, "_orig_mod", model))
+        else:
+            macro_anchor = rl_anchor
+
+    if (macro_anchor is not None and eff_macro_kl > 0.0) or (rl_anchor is not None and eff_combat_kl > 0.0):
+        print(
+            f"[VinePPO:{cfg.name}] Anchor KL config: macro={eff_macro_kl:.4f} "
+            f"(refresh={cfg.macro_anchor_refresh_cycles}c), combat={eff_combat_kl:.4f}",
+            flush=True,
+        )
 
     opt, _ = build_optimizer(
         model,
@@ -916,6 +946,8 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
             vf_losses: list[float] = []
             kl_vals: list[float] = []
             anchor_kl_vals: list[float] = []
+            macro_anchor_kl_vals: list[float] = []
+            combat_anchor_kl_vals: list[float] = []
             distill_losses: list[float] = []
             critic_rmses: list[float] = []
 
@@ -981,9 +1013,19 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
                         bkl, bkl_v = bu_anchor.macro_action_kl(rx, rm, lp_f, amp=amp, row_mask=qm_t)
                         loss = loss + bu_kl_now * bkl
                         kl_vals.append(bkl_v)
-                    if rl_anchor is not None and cfg.anchor_kl_coef > 0.0:
-                        akl_m, akl_mv = rl_anchor.action_kl(rx, rm, lp_f, amp=amp)
-                        if combat_rows:
+                    use_macro_anch = macro_anchor is not None and eff_macro_kl > 0.0
+                    use_combat_anch = rl_anchor is not None and eff_combat_kl > 0.0 and bool(combat_rows)
+                    if use_macro_anch or use_combat_anch:
+                        active_kls: list[float] = []
+                        akl_m = None
+                        if use_macro_anch:
+                            assert macro_anchor is not None
+                            akl_m, akl_mv = macro_anchor.action_kl(rx, rm, lp_f, amp=amp)
+                            macro_anchor_kl_vals.append(akl_mv)
+                            active_kls.append(akl_mv)
+                        akl_c = None
+                        if use_combat_anch:
+                            assert rl_anchor is not None
                             n_cb = min(64, len(combat_rows))
                             cb_idx = rng.choice(len(combat_rows), size=n_cb, replace=False) if len(combat_rows) > n_cb else np.arange(len(combat_rows))
                             cx = torch.from_numpy(np.stack([combat_rows[int(j)][0] for j in cb_idx])).to(dev)
@@ -992,12 +1034,17 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
                                 cout = model(cx, extra=True)
                                 clp, _ = model.action_dist(cout[0], cout[3], cm)
                             akl_c, akl_cv = rl_anchor.action_kl(cx, cm, clp.float(), amp=amp)
-                            akl_tot = 0.5 * (akl_m + akl_c)
-                            akl_scalar = 0.5 * (akl_mv + akl_cv)
+                            combat_anchor_kl_vals.append(akl_cv)
+                            active_kls.append(akl_cv)
+                        if (not split_kl) and (not combat_rows) and (akl_m is not None) and cfg.anchor_kl_coef > 0.0:
+                            loss = loss + float(cfg.anchor_kl_coef) * akl_m
                         else:
-                            akl_tot, akl_scalar = akl_m, akl_mv
-                        loss = loss + float(cfg.anchor_kl_coef) * akl_tot
-                        anchor_kl_vals.append(akl_scalar)
+                            if akl_m is not None:
+                                loss = loss + float(eff_macro_kl) * akl_m
+                            if akl_c is not None:
+                                loss = loss + float(eff_combat_kl) * akl_c
+                        if active_kls:
+                            anchor_kl_vals.append(float(sum(active_kls) / len(active_kls)))
 
                     loss.backward()
                     if muon_ps:
@@ -1046,7 +1093,7 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
             mb_c = 512
             decoupled_critic = bool(cfg.detach_critic_trunk and critic_opt is not None)
             n_c_epochs = min(max(1, int(cfg.critic_epochs)), max(1, ring_len // 256)) if decoupled_critic else 1
-            sample_n = min(ring_len, 16_384)
+            sample_n = min(ring_len, max(512, int(cfg.critic_replay_sample)))
             orig_non_critic_rg = [p.requires_grad for p in non_critic_ps]
             try:
                 if decoupled_critic:
@@ -1069,8 +1116,13 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
                             opt.zero_grad(set_to_none=True)
                         use_folds = model.critic_folds is not None
                         with torch.autocast("cuda", torch.bfloat16, enabled=amp):
-                            out = model(xb, extra=True, return_folds=use_folds)
-                            ro = out[3][:, 0].detach() if cfg.detach_critic_trunk else out[3][:, 0]
+                            if decoupled_critic and not use_folds:
+                                with torch.no_grad():
+                                    out = model(xb, extra=True, return_folds=False)
+                                ro = out[3][:, 0].detach()
+                            else:
+                                out = model(xb, extra=True, return_folds=use_folds)
+                                ro = out[3][:, 0].detach() if cfg.detach_critic_trunk else out[3][:, 0]
                             v_logits = model.v_dist.forward_logits(ro)
                             v_pred = model.v_dist.expected_value(v_logits)
                             vl = model.v_dist.loss(v_logits, yb)
@@ -1146,6 +1198,8 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
                 "branch_rmse_post": branch_rmse_post,
                 "bu_macro_kl": float(np.mean(kl_vals)) if kl_vals else 0.0,
                 "anchor_kl": float(np.mean(anchor_kl_vals)) if anchor_kl_vals else 0.0,
+                "macro_anchor_kl": float(np.mean(macro_anchor_kl_vals)) if macro_anchor_kl_vals else 0.0,
+                "combat_anchor_kl": float(np.mean(combat_anchor_kl_vals)) if combat_anchor_kl_vals else 0.0,
                 "solver_distill_loss": float(np.mean(distill_losses)) if distill_losses else 0.0,
                 "solver_overrides": cstats["solver_overrides"],
             }
@@ -1193,10 +1247,22 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
             print(
                 f"[VinePPO:{cfg.name}] c={cycle:02d}/{cfg.cycles} | probes={int(cstats['probes'])} "
                 f"(hard={int(cstats['hard_probes'])}, bs={int(cstats['blind_select_probes'])}, bu={int(cstats['bu_pinned_probes'])}, decks={int(cstats['n_probe_decks'])}) | "
-                f"{sps:,.0f} sps | branch_rmse={rmse_s} (rep={ring_len}) | anch_kl={row['anchor_kl']:.4f} | bu_kl={row['bu_macro_kl']:.4f} | "
+                f"{sps:,.0f} sps | branch_rmse={rmse_s} (rep={ring_len}) | anch_kl={row['anchor_kl']:.4f} "
+                f"(m={row['macro_anchor_kl']:.4f}, c={row['combat_anchor_kl']:.4f}) | bu_kl={row['bu_macro_kl']:.4f} | "
                 f"distill={row['solver_distill_loss']:.4f}{ev_s}",
                 flush=True,
             )
+            if (
+                macro_anchor is not None
+                and cfg.macro_anchor_refresh_cycles > 0
+                and (cycle % cfg.macro_anchor_refresh_cycles == 0)
+                and cycle < cfg.cycles
+            ):
+                raw_m = getattr(model, "_orig_mod", model)
+                macro_anchor.model.load_state_dict({k: v.detach().clone() for k, v in raw_m.state_dict().items()})
+                macro_anchor.model.eval()
+                macro_anchor.model.requires_grad_(False)
+                print(f"[VinePPO:{cfg.name}] Refreshed rolling macro anchor at cycle {cycle}", flush=True)
         return {"weights_dir": str(weights_dir), "metrics_dir": str(metrics_dir), "best_eval": best_eval}
     finally:
         main_vec.close()
@@ -1233,6 +1299,9 @@ def parse_args(argv: list[str] | None = None) -> VinePPOConfig:
     p.add_argument("--no-bu-q-filter", action="store_true")
     p.add_argument("--anchor-weights", default="")
     p.add_argument("--anchor-kl-coef", type=float, default=0.0)
+    p.add_argument("--macro-anchor-kl-coef", type=float, default=-1.0)
+    p.add_argument("--combat-anchor-kl-coef", type=float, default=-1.0)
+    p.add_argument("--macro-anchor-refresh-cycles", type=int, default=0)
     p.add_argument("--pg-mix-alpha", type=float, default=0.15)
     p.add_argument("--solver-distill-coef", type=float, default=0.0)
     p.add_argument("--lr", type=float, default=1.5e-5)
@@ -1241,6 +1310,7 @@ def parse_args(argv: list[str] | None = None) -> VinePPOConfig:
     p.add_argument("--critic-lr", type=float, default=2e-4)
     p.add_argument("--critic-lr-min", type=float, default=5e-5)
     p.add_argument("--critic-epochs", type=int, default=6)
+    p.add_argument("--critic-replay-sample", type=int, default=8192)
     p.add_argument("--ent-coef", type=float, default=0.004)
     p.add_argument("--vf-coef", type=float, default=0.25)
     p.add_argument("--detach-critic-trunk", action="store_true")
@@ -1284,6 +1354,9 @@ def parse_args(argv: list[str] | None = None) -> VinePPOConfig:
         bu_q_filter=not ns.no_bu_q_filter,
         anchor_weights=ns.anchor_weights,
         anchor_kl_coef=ns.anchor_kl_coef,
+        macro_anchor_kl_coef=ns.macro_anchor_kl_coef,
+        combat_anchor_kl_coef=ns.combat_anchor_kl_coef,
+        macro_anchor_refresh_cycles=ns.macro_anchor_refresh_cycles,
         pg_mix_alpha=ns.pg_mix_alpha,
         solver_distill_coef=ns.solver_distill_coef,
         lr=ns.lr,
@@ -1292,6 +1365,7 @@ def parse_args(argv: list[str] | None = None) -> VinePPOConfig:
         critic_lr=ns.critic_lr,
         critic_lr_min=ns.critic_lr_min,
         critic_epochs=ns.critic_epochs,
+        critic_replay_sample=ns.critic_replay_sample,
         ent_coef=ns.ent_coef,
         vf_coef=ns.vf_coef,
         detach_critic_trunk=bool(ns.detach_critic_trunk),

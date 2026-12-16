@@ -471,6 +471,7 @@ class BatchedSearchEngine:
         self._mv_vec: BalatroVecEnv | None = None
         self._mv_slot_meta: list[list[Any] | None] = []
         self._mv_free_slots: list[int] = []
+        self._mv_last_act: np.ndarray = np.empty(0, dtype=np.int32)
 
     def _ensure_vec(self, target_slots: int) -> BalatroVecEnv:
         """Selects the smallest power-of-2-tiered `BalatroVecEnv` fitting `target_slots`."""
@@ -506,6 +507,7 @@ class BatchedSearchEngine:
         self._mv_queue.clear()
         self._mv_slot_meta.clear()
         self._mv_free_slots.clear()
+        self._mv_last_act = np.empty(0, dtype=np.int32)
 
     @staticmethod
     def _should_trigger_shop_beam(
@@ -3175,6 +3177,7 @@ class BatchedSearchEngine:
             )
             self._mv_slot_meta = [None] * cap
             self._mv_free_slots = list(range(cap))
+            self._mv_last_act = np.full(cap, -1, dtype=np.int32)
         vec = self._mv_vec
         w1 = min(self.macro_search_stage1_worlds, self.macro_search_worlds)
         max_vine_steps = 450 if self.macro_search_horizon_antes == 0 else (140 * self.macro_search_horizon_antes)
@@ -3253,6 +3256,7 @@ class BatchedSearchEngine:
                         cand = job.cands[ci]
                         # [jid, ci, w, tgt_a, gid, steps, first_step, init_a, init_pks, last_a]
                         self._mv_slot_meta[s_i] = [jid, ci, w, job.tgt_ante, job.game_id, 0, True, cand.action, cand.picks, -1]
+                        self._mv_last_act[s_i] = -1
                         load_idx.append(s_i)
                         load_envs.append(job.env)
                         load_seeds.append(ws)
@@ -3266,30 +3270,26 @@ class BatchedSearchEngine:
                 a_np = np.zeros(cap, dtype=np.int32)
                 pk_np = np.full((cap, 5), -1, dtype=np.int32)
                 cont_slots: list[int] = []
+                first_slots: list[int] = []
                 obs_buf = vec.obs_buffer
                 vec_masks = vec._masks.view(bool)
                 for i in active_slots:
                     sm = self._mv_slot_meta[i]
                     assert sm is not None
                     if sm[6]:
-                        a_np[i] = int(sm[7])
-                        for k_p, pv in enumerate(sm[8][:5]):
-                            pk_np[i, k_p] = pv
-                        sm[6] = False
-                        sm[9] = int(sm[7])
+                        first_slots.append(i)
                     else:
                         cont_slots.append(i)
 
                 if cont_slots:
-                    full_cont = len(cont_slots) == cap
+                    use_full_vec = len(cont_slots) >= (cap // 2)
                     if hasattr(self.model, "len_buckets"):
                         self.model.len_buckets = 1 if len(cont_slots) <= 64 else prev_buckets
-                    if full_cont:
+                    if use_full_vec:
                         mask_c = vec_masks.copy()
-                        for s_i in range(cap):
-                            sm = self._mv_slot_meta[s_i]
-                            if sm is not None and sm[9] == _REORDER_ID and int(mask_c[s_i].sum()) > 1:
-                                mask_c[s_i, _REORDER_ID] = False
+                        ro_block = (self._mv_last_act == _REORDER_ID) & (mask_c.sum(axis=1) > 1)
+                        if ro_block.any():
+                            mask_c[ro_block, _REORDER_ID] = False
                         obs_c = torch.cat(
                             [
                                 torch.from_numpy(obs_buf).to(self.device),
@@ -3304,10 +3304,9 @@ class BatchedSearchEngine:
                     else:
                         c_arr = np.asarray(cont_slots, dtype=np.int64)
                         mask_c = vec_masks[c_arr].copy()
-                        for loc, s_i in enumerate(cont_slots):
-                            sm = self._mv_slot_meta[s_i]
-                            if sm is not None and sm[9] == _REORDER_ID and int(mask_c[loc].sum()) > 1:
-                                mask_c[loc, _REORDER_ID] = False
+                        ro_block = (self._mv_last_act[c_arr] == _REORDER_ID) & (mask_c.sum(axis=1) > 1)
+                        if ro_block.any():
+                            mask_c[ro_block, _REORDER_ID] = False
                         obs_c = torch.cat(
                             [
                                 torch.from_numpy(obs_buf[c_arr]).to(self.device),
@@ -3333,22 +3332,19 @@ class BatchedSearchEngine:
                     acts_c_np = acts_c.cpu().numpy()
                     pks_c_np = pks_c.cpu().numpy()
                     combat_mask_arr = np.zeros(cap, dtype=np.uint8)
-                    if full_cont:
+                    if use_full_vec:
                         a_np[:] = acts_c_np
                         pk_np[:] = pks_c_np
-                        for s_i in range(cap):
-                            sm = self._mv_slot_meta[s_i]
-                            if sm is not None:
-                                sm[9] = int(acts_c_np[s_i])
-                            if self.combat_solver and self._sc_off is not None and int(np.argmax(obs_buf[s_i, self._sc_off : self._sc_off + 10])) in (0, 1, 3):
-                                combat_mask_arr[s_i] = 1
+                        self._mv_last_act[:] = acts_c_np
+                        if self.combat_solver and self._sc_off is not None:
+                            for s_i in cont_slots:
+                                if int(np.argmax(obs_buf[s_i, self._sc_off : self._sc_off + 10])) in (0, 1, 3):
+                                    combat_mask_arr[s_i] = 1
                     else:
                         for loc, s_i in enumerate(cont_slots):
                             a_np[s_i] = int(acts_c_np[loc])
                             pk_np[s_i] = pks_c_np[loc]
-                            sm = self._mv_slot_meta[s_i]
-                            if sm is not None:
-                                sm[9] = int(acts_c_np[loc])
+                            self._mv_last_act[s_i] = int(acts_c_np[loc])
                             if self.combat_solver and self._sc_off is not None and int(np.argmax(obs_buf[s_i, self._sc_off : self._sc_off + 10])) in (0, 1, 3):
                                 combat_mask_arr[s_i] = 1
                     if self.combat_solver and combat_mask_arr.any():
@@ -3359,6 +3355,16 @@ class BatchedSearchEngine:
                             full_combat=self.full_combat,
                             fast_guard=True,
                         )
+
+                for i in first_slots:
+                    sm = self._mv_slot_meta[i]
+                    assert sm is not None
+                    a_np[i] = int(sm[7])
+                    pk_np[i] = -1
+                    for k_p, pv in enumerate(sm[8][:5]):
+                        pk_np[i, k_p] = pv
+                    sm[6] = False
+                    self._mv_last_act[i] = int(sm[7])
 
                 self.total_rollout_steps += len(active_slots)
                 o, _, term, trunc, info = vec.step(a_np, pk_np)
@@ -3374,6 +3380,7 @@ class BatchedSearchEngine:
                     if is_done:
                         won = bool(info["won"][i])
                         self._mv_slot_meta[i] = None
+                        self._mv_last_act[i] = -1
                         self._mv_free_slots.append(i)
                         _on_world_done(jid, ci_t, w_t, 1.0 if won else 0.0)
                         continue
@@ -3381,21 +3388,25 @@ class BatchedSearchEngine:
                         st_s, ante_s, _, _, _, rwon_s, term_s = statuses[i]
                         if rwon_s or ante_s > 8:
                             self._mv_slot_meta[i] = None
+                            self._mv_last_act[i] = -1
                             self._mv_free_slots.append(i)
                             _on_world_done(jid, ci_t, w_t, 1.0)
                             continue
                         if term_s:
                             self._mv_slot_meta[i] = None
+                            self._mv_last_act[i] = -1
                             self._mv_free_slots.append(i)
                             _on_world_done(jid, ci_t, w_t, 0.0)
                             continue
                         if (ante_s >= tgt_a and st_s == "Shop") or steps_t >= max_vine_steps:
                             pending_leaves.append((jid, ci_t, w_t, gid_t, obs_buf[i].copy(), o["selection"][i].copy()))
                             self._mv_slot_meta[i] = None
+                            self._mv_last_act[i] = -1
                             self._mv_free_slots.append(i)
                     elif steps_t >= max_vine_steps:
                         pending_leaves.append((jid, ci_t, w_t, gid_t, obs_buf[i].copy(), o["selection"][i].copy()))
                         self._mv_slot_meta[i] = None
+                        self._mv_last_act[i] = -1
                         self._mv_free_slots.append(i)
                 if len(pending_leaves) >= 128:
                     _flush_leaves()
@@ -4624,8 +4635,9 @@ def evaluate_batched_search(
                     pbar.update(batch_fin)
                 if batch_fin or macro_vine_search:
                     win_txt = f"{wins_live / done_games:.1%}" if done_games else "--"
+                    sps_live = eng.total_rollout_steps / max(1e-3, time.perf_counter() - t0)
                     pbar.set_postfix_str(
-                        f"win={win_txt} act={len(running_slots)} mv={len(eng._mv_jobs)} q={eng.macro_vine_load()} ro={reorders_tot}",
+                        f"win={win_txt} act={len(running_slots)} mv={len(eng._mv_jobs)} q={eng.macro_vine_load()} sps={sps_live:.0f} ro={reorders_tot}",
                         refresh=False,
                     )
         finally:
