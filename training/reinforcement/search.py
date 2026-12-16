@@ -283,6 +283,7 @@ class _MacroVineJob:
     q_worlds: list[dict[int, float]]
     stage: int = 1
     pending_tasks: int = 0
+    cand_seqs: list[list[tuple[int, tuple[int, ...]]]] | None = None
 
 
 @dataclass(slots=True)
@@ -369,6 +370,9 @@ class BatchedSearchEngine:
         macro_search_se_mult: float = 1.5,
         macro_search_max_per_game: int = 4,
         macro_search_shop_dollars: float = 0.0,
+        macro_shop_seq: bool = False,
+        macro_seq_depth: int = 3,
+        macro_early_blind_ante: int = 0,
         proposer_model: Any | None = None,
         seed: int = 0,
     ) -> None:
@@ -428,6 +432,9 @@ class BatchedSearchEngine:
         self.macro_search_se_mult = float(macro_search_se_mult)
         self.macro_search_max_per_game = max(0, int(macro_search_max_per_game))
         self.macro_search_shop_dollars = float(macro_search_shop_dollars)
+        self.macro_shop_seq = bool(macro_shop_seq)
+        self.macro_seq_depth = max(1, min(4, int(macro_seq_depth)))
+        self.macro_early_blind_ante = max(0, int(macro_early_blind_ante))
         self.proposer_model = proposer_model
         self._macro_searches_per_game: dict[int, int] = {}
         self._last_macro_search_round: dict[int, tuple[int, str]] = {}
@@ -472,6 +479,292 @@ class BatchedSearchEngine:
         self._mv_slot_meta: list[list[Any] | None] = []
         self._mv_free_slots: list[int] = []
         self._mv_last_act: np.ndarray = np.empty(0, dtype=np.int32)
+        self._active_seq_plan: dict[int, deque[tuple[int, tuple[int, ...]]]] = {}
+
+    @torch.no_grad()
+    def _build_macro_seq_plans_batch(
+        self,
+        envs: Sequence[BalatroEnv],
+        st_list: Sequence[tuple[Any, ...]],
+        mask_np: np.ndarray,
+        lp_np: np.ndarray,
+        greedy_a_np: np.ndarray,
+        g_pk_np: np.ndarray,
+        proposer_tops: list[list[int]] | None = None,
+    ) -> dict[int, list[list[tuple[int, tuple[int, ...]]]]]:
+        """Builds up to `macro_search_arms` multi-step `(action, picks)` plans per `Shop` job.
+
+        Deterministic Shop actions (`BUY_*`, `REDEEM_*`, `SELL_*`) are expanded up to `depth=macro_seq_depth`
+        in batched `BalatroVecEnv` probes with zero hidden-RNG peeking, unlocking lines such as
+        `SELL_JOKER -> BUY_JOKER -> END_SHOP`, `BUY_JOKER -> END_SHOP`, and `REDEEM -> BUY -> END_SHOP`.
+        Stochastic actions (`REROLL`, `OPEN_*`, `BUY_USE_*`, `USE_CONS_*`) stay length-1 prefixes so
+        each paired CRN world in `_mv_vec` samples independently.
+        """
+        from ..sim.env import ACTION_INDEX, ACTIONS
+
+        end_shop_id = ACTION_INDEX["END_SHOP"]
+        skip_pack_id = ACTION_INDEX["SKIP_PACK"]
+        reroll_id = ACTION_INDEX["REROLL"]
+        exit_ids = {end_shop_id, skip_pack_id}
+        det_shop_ids = {
+            ACTION_INDEX[a]
+            for a in ACTIONS
+            if (a.startswith("BUY_") and not a.startswith("BUY_USE_"))
+            or a.startswith(("REDEEM_", "SELL_JOKER_", "SELL_CONS_"))
+        }
+        buy_redeem_open_ids = {
+            ACTION_INDEX[a]
+            for a in ACTIONS
+            if a.startswith(("BUY_", "REDEEM_", "OPEN_"))
+        }
+        sell_joker_ids = {ACTION_INDEX[a] for a in ACTIONS if a.startswith("SELL_JOKER_")}
+        noise_move_ids = {
+            ACTION_INDEX[a]
+            for a in ACTIONS
+            if a.startswith(("JOKER_RIGHT_", "JOKER_FRONT_", "JOKER_BACK_")) or a == "REORDER_JOKERS"
+        }
+
+        max_arms = self.macro_search_arms
+        depth = self.macro_seq_depth
+        shop_indices = [ji for ji, st in enumerate(st_list) if str(st[0]) == "Shop"]
+        out_map: dict[int, list[list[tuple[int, tuple[int, ...]]]]] = {}
+        if not self.macro_shop_seq or depth <= 1 or not shop_indices:
+            return out_map
+
+        prev_buckets = getattr(self.model, "len_buckets", None)
+        try:
+            def _step_probe_slots(
+                src_envs: list[Any],
+                seqs_per_branch: list[list[tuple[int, tuple[int, ...]]]],
+                step_idx: int,
+            ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+                """Loads `src_envs` into pooled `BalatroVecEnv`, steps `0..step_idx`, returns policy & `V_hat`."""
+                nb = len(seqs_per_branch)
+                pv = self._ensure_vec(nb)
+                sl = list(range(nb))
+                pv.load_slots(sl, src_envs, [987_654 + bi for bi in range(nb)])
+                cap_pv = pv.num_envs
+                last_info: dict[str, np.ndarray] = {}
+                done_b = np.zeros(nb, dtype=bool)
+                for st_k in range(step_idx + 1):
+                    a_b = np.zeros(cap_pv, dtype=np.int32)
+                    pk_b = np.full((cap_pv, 5), -1, dtype=np.int32)
+                    for bi, sq in enumerate(seqs_per_branch):
+                        if st_k < len(sq) and not done_b[bi]:
+                            a_b[bi] = int(sq[st_k][0])
+                            for kp, pv_x in enumerate(sq[st_k][1][:5]):
+                                pk_b[bi, kp] = int(pv_x)
+                    o_b, _, t_b, tr_b, info_b = pv.step(a_b, pk_b)
+                    done_b |= (t_b[:nb] | tr_b[:nb])
+                    last_info = info_b
+                if prev_buckets is not None:
+                    self.model.len_buckets = 1 if nb <= 64 else prev_buckets
+                raw_b = pv.obs_buffer[:nb].copy()
+                sel_b = o_b["selection"][:nb].copy()
+                obs_b = torch.cat([torch.from_numpy(raw_b).to(self.device), torch.from_numpy(sel_b).to(self.device)], dim=1)
+                mask_b_np = last_info["action_mask"][:nb].copy()
+                mask_b = torch.from_numpy(mask_b_np).to(self.device)
+                spec_b = torch.from_numpy(last_info["sel_spec"][:nb]).to(self.device).long()
+                hctx_np_b = np.ascontiguousarray(last_info["hand_ctx"][:nb])
+                hctx_b = torch.from_numpy(hctx_np_b).to(self.device)
+                with torch.autocast("cuda", torch.bfloat16, enabled=self.amp):
+                    out_b = self.model(obs_b, extra=True)
+                    logits_b, val_b, hand_h_b, glob_h_b, hand_info_b, joker_h_b = out_b[:6]
+                    lp_b, _ = self.model.action_dist(logits_b, glob_h_b, mask_b)
+                    ga_b = lp_b.argmax(dim=-1)
+                    pk_out_b, _, _ = decode_greedy_picks_batch(
+                        self.model, ga_b, spec_b, hctx_b, hctx_np_b,
+                        hand_h_b, glob_h_b, hand_info_b, joker_h_b,
+                        obs_t=obs_b, pick_fn=self.net.pick_roll, amp=self.amp,
+                    )
+                    v_b = extract_pwin(
+                        self.model, glob_h_b[:, 0], val_b,
+                        value_source=self.value_source, critic_is_pwin=self.critic_is_pwin,
+                    )
+                return (
+                    mask_b_np,
+                    lp_b.float().cpu().numpy(),
+                    ga_b.cpu().numpy().astype(np.int32),
+                    pk_out_b.cpu().numpy().astype(np.int32),
+                    v_b.float().cpu().numpy().astype(np.float64),
+                    done_b,
+                )
+
+            # 1) Unroll greedy deterministic shop line (steps 0..depth-1)
+            greedy_seqs: dict[int, list[tuple[int, tuple[int, ...]]]] = {}
+            for ji in shop_indices:
+                ga = int(greedy_a_np[ji])
+                gp = tuple(int(p) for p in g_pk_np[ji] if int(p) >= 0)
+                greedy_seqs[ji] = [(ga, gp)]
+
+            active_g = [ji for ji in shop_indices if int(greedy_a_np[ji]) in det_shop_ids]
+            for s_k in range(1, depth):
+                if not active_g:
+                    break
+                m_g, _, ga_g, gpk_g, _, done_g = _step_probe_slots(
+                    [envs[ji] for ji in active_g],
+                    [greedy_seqs[ji] for ji in active_g],
+                    s_k - 1,
+                )
+                next_active_g: list[int] = []
+                for li, ji in enumerate(active_g):
+                    if done_g[li]:
+                        continue
+                    if not bool(m_g[li, end_shop_id]) and not any(bool(m_g[li, bid]) for bid in det_shop_ids):
+                        continue
+                    nxt_a = int(ga_g[li])
+                    nxt_pk = tuple(int(p) for p in gpk_g[li] if int(p) >= 0)
+                    greedy_seqs[ji].append((nxt_a, nxt_pk))
+                    if nxt_a in det_shop_ids and nxt_a not in exit_ids:
+                        next_active_g.append(ji)
+                active_g = next_active_g
+
+            # 2) Build diverse depth-1 root actions per Shop job
+            det_d1_branches: list[tuple[int, int, tuple[int, ...], float]] = []
+            stoch_exit_arms: dict[int, list[tuple[int, tuple[int, ...], float]]] = {ji: [] for ji in shop_indices}
+            for ji in shop_indices:
+                m0 = mask_np[ji]
+                lp0 = lp_np[ji]
+                legal0 = np.flatnonzero(m0)
+                ga = int(greedy_a_np[ji])
+                gp = tuple(int(p) for p in g_pk_np[ji] if int(p) >= 0)
+
+                d1_aids: list[int] = []
+                seen_a: set[int] = set()
+
+                def _add_d1(aid: int) -> None:
+                    if 0 <= aid < len(m0) and bool(m0[aid]) and aid not in seen_a:
+                        if aid in noise_move_ids and aid != ga:
+                            return
+                        seen_a.add(aid)
+                        d1_aids.append(int(aid))
+
+                _add_d1(ga)
+                _add_d1(end_shop_id)
+                if proposer_tops is not None and ji < len(proposer_tops):
+                    for pa in proposer_tops[ji][:2]:
+                        _add_d1(int(pa))
+                ranked = [int(a) for a in legal0[np.argsort(-lp0[legal0])] if int(a) not in noise_move_ids]
+                for aid in ranked:
+                    if len(d1_aids) >= 6:
+                        break
+                    if aid not in sell_joker_ids:
+                        _add_d1(aid)
+                sell_added = sum(1 for a in d1_aids if a in sell_joker_ids)
+                for aid in ranked:
+                    if sell_added >= 2:
+                        break
+                    if aid in sell_joker_ids:
+                        _add_d1(aid)
+                        sell_added += 1
+
+                for aid in d1_aids:
+                    pks = gp if aid == ga else ()
+                    if aid in det_shop_ids:
+                        det_d1_branches.append((ji, aid, pks, float(lp0[aid])))
+                    else:
+                        stoch_exit_arms[ji].append((aid, pks, float(lp0[aid])))
+
+            # 3) Batch-probe all deterministic depth-1 actions -> build depth-2/3 sequences
+            seq_pool: dict[int, list[tuple[list[tuple[int, tuple[int, ...]]], float, str]]] = {
+                ji: [] for ji in shop_indices
+            }
+            for ji in shop_indices:
+                gseq = greedy_seqs[ji]
+                seq_pool[ji].append((gseq, 100.0, "greedy"))
+                for aid, pks, lp_val in stoch_exit_arms[ji]:
+                    sq = [(aid, pks)]
+                    if sq != gseq:
+                        tag = "end" if aid == end_shop_id else ("reroll" if aid == reroll_id else "stoch")
+                        sc = 5.0 if aid == end_shop_id else float(lp_val)
+                        seq_pool[ji].append((sq, sc, tag))
+
+            if det_d1_branches:
+                m1, lp1, ga1, gpk1, v1, done1 = _step_probe_slots(
+                    [envs[b[0]] for b in det_d1_branches],
+                    [[(b[1], b[2])] for b in det_d1_branches],
+                    0,
+                )
+                d2_to_probe: list[tuple[int, list[tuple[int, tuple[int, ...]]], float, str]] = []
+                for bi, (ji, a0, pk0, lp0_val) in enumerate(det_d1_branches):
+                    if done1[bi]:
+                        continue
+                    v_base = float(v1[bi])
+                    seq1 = [(a0, pk0)]
+                    n_a1 = int(ga1[bi])
+                    n_pk1 = tuple(int(p) for p in gpk1[bi] if int(p) >= 0)
+                    seq_g = seq1 + [(n_a1, n_pk1)]
+                    tag_g = "sell_buy" if (a0 in sell_joker_ids and n_a1 in buy_redeem_open_ids) else "det"
+                    if depth >= 3 and n_a1 in det_shop_ids:
+                        d2_to_probe.append((ji, seq_g, v_base + 0.015 * (lp0_val + float(lp1[bi, n_a1])), tag_g))
+                    else:
+                        seq_pool[ji].append((seq_g, v_base + 0.015 * (lp0_val + float(lp1[bi, n_a1])), tag_g))
+
+                    if bool(m1[bi, end_shop_id]) and n_a1 != end_shop_id and a0 not in sell_joker_ids:
+                        seq_pool[ji].append((seq1 + [(end_shop_id, ())], v_base + 0.015 * (lp0_val + float(lp1[bi, end_shop_id])), "buy_end"))
+
+                    m0 = mask_np[ji]
+                    unlocked = [
+                        int(a) for a in np.flatnonzero(m1[bi] & ~m0)
+                        if int(a) in buy_redeem_open_ids
+                    ]
+                    if not unlocked and a0 in sell_joker_ids:
+                        unlocked = [int(a) for a in np.flatnonzero(m1[bi]) if int(a) in buy_redeem_open_ids]
+                    if unlocked:
+                        unlocked.sort(key=lambda a: float(lp1[bi, a]), reverse=True)
+                        best_u = unlocked[0]
+                        if best_u != n_a1:
+                            seq_u = seq1 + [(best_u, ())]
+                            u_tag = "sell_buy" if a0 in sell_joker_ids else "det_unlock"
+                            if depth >= 3 and best_u in det_shop_ids:
+                                d2_to_probe.append((ji, seq_u, v_base + 0.015 * (lp0_val + float(lp1[bi, best_u])) + 0.02, u_tag))
+                            else:
+                                seq_pool[ji].append((seq_u, v_base + 0.015 * (lp0_val + float(lp1[bi, best_u])) + 0.02, u_tag))
+
+                if d2_to_probe:
+                    m2, _, ga2, gpk2, v2, done2 = _step_probe_slots(
+                        [envs[b[0]] for b in d2_to_probe],
+                        [b[1] for b in d2_to_probe],
+                        1,
+                    )
+                    for bi2, (ji, sq2, sc2, tg2) in enumerate(d2_to_probe):
+                        if done2[bi2]:
+                            seq_pool[ji].append((sq2, sc2, tg2))
+                            continue
+                        n_a2 = int(ga2[bi2])
+                        n_pk2 = tuple(int(p) for p in gpk2[bi2] if int(p) >= 0)
+                        seq_pool[ji].append((sq2 + [(n_a2, n_pk2)], float(v2[bi2]) + 0.01, tg2))
+                        if bool(m2[bi2, end_shop_id]) and n_a2 != end_shop_id:
+                            seq_pool[ji].append((sq2 + [(end_shop_id, ())], float(v2[bi2]) + 0.012, tg2))
+
+            # 4) Select up to `max_arms` diverse sequences per Shop job (Arm 0 = greedy_seq)
+            for ji in shop_indices:
+                pool = seq_pool[ji]
+                seen_keys: set[tuple[tuple[int, tuple[int, ...]], ...]] = {tuple(greedy_seqs[ji])}
+                rest = sorted(pool[1:], key=lambda x: x[1], reverse=True)
+                selected_list: list[list[tuple[int, tuple[int, ...]]]] = [greedy_seqs[ji]]
+                for want_tag in ("end", "sell_buy", "reroll", "buy_end"):
+                    if len(selected_list) >= max_arms:
+                        break
+                    for sq, _sc, tg in rest:
+                        k_sq = tuple(sq)
+                        if tg == want_tag and k_sq not in seen_keys:
+                            seen_keys.add(k_sq)
+                            selected_list.append(sq)
+                            break
+                for sq, _sc, _tg in rest:
+                    if len(selected_list) >= max_arms:
+                        break
+                    k_sq = tuple(sq)
+                    if k_sq not in seen_keys:
+                        seen_keys.add(k_sq)
+                        selected_list.append(sq)
+                out_map[ji] = selected_list
+        finally:
+            if prev_buckets is not None:
+                self.model.len_buckets = prev_buckets
+
+        return out_map
 
     def _ensure_vec(self, target_slots: int) -> BalatroVecEnv:
         """Selects the smallest power-of-2-tiered `BalatroVecEnv` fitting `target_slots`."""
@@ -653,6 +946,7 @@ class BatchedSearchEngine:
         macro_search_max_ante: int = 5,
         macro_search_ent_thresh: float = 0.35,
         macro_search_shop_dollars: float = 0.0,
+        macro_early_blind_ante: int = 0,
         proposer_disagrees: bool = False,
         ante: int = 1,
         ent: float = 0.0,
@@ -701,7 +995,18 @@ class BatchedSearchEngine:
                 is_skip_opp = (
                     st_name == "BlindSelect"
                     and bool(mask_np[_SKIP_BLIND_ID])
-                    and (skip_prob >= 0.05 or is_strong_tag or ent >= macro_search_ent_thresh)
+                    and (
+                        skip_prob >= 0.05
+                        or is_strong_tag
+                        or ent >= macro_search_ent_thresh
+                        or (macro_early_blind_ante > 0 and int(ante) <= int(macro_early_blind_ante) and (skip_prob >= 0.02 or ent >= 0.30))
+                    )
+                )
+                is_early_shop = (
+                    st_name == "Shop"
+                    and macro_early_blind_ante > 0
+                    and int(ante) <= int(macro_early_blind_ante)
+                    and ent >= 0.15
                 )
                 is_rich_shop = (
                     st_name == "Shop"
@@ -711,7 +1016,7 @@ class BatchedSearchEngine:
                     and "scalars" in gmap
                     and float(obs_row[gmap["scalars"][0] + 12]) >= float(macro_search_shop_dollars)
                 )
-                if ent >= macro_search_ent_thresh or is_boss_reroll or is_skip_opp or is_rich_shop or proposer_disagrees:
+                if ent >= macro_search_ent_thresh or is_boss_reroll or is_skip_opp or is_early_shop or is_rich_shop or proposer_disagrees:
                     return "macro_vine"
             return None
         if shop_beam:
@@ -1290,6 +1595,10 @@ class BatchedSearchEngine:
         for i in range(bsz):
             gid_i = int(game_ids[i])
             did_i = int(decision_ids[i])
+            if did_i == 0:
+                self._active_seq_plan.pop(gid_i, None)
+                self._macro_searches_per_game.pop(gid_i, None)
+                self._last_macro_search_round.pop(gid_i, None)
             prev = self._last_root_decision.get(gid_i)
             if prev is not None and prev[0] == did_i - 1 and prev[1] == _REORDER_ID and int(mask_np[i].sum()) > 1:
                 mask_np[i, _REORDER_ID] = False
@@ -1429,6 +1738,51 @@ class BatchedSearchEngine:
             st_name, ante_i, _, _, _, run_won, is_term = st_list[i]
             ga = int(greedy_a_np[i])
 
+            # Step 3A: Execute cached deterministic multi-step Shop/Pack suffix if still valid
+            gid_seq = int(game_ids[i])
+            seq_q = self._active_seq_plan.get(gid_seq)
+            if seq_q:
+                if (not is_term) and (not run_won) and st_name in ("Shop", "Pack"):
+                    plan_a, plan_pks = seq_q.popleft()
+                    if not seq_q:
+                        self._active_seq_plan.pop(gid_seq, None)
+                    if 0 <= plan_a < mask_np.shape[1] and bool(mask_np[i, plan_a]):
+                        greedy_pks_s = [int(p) for p in g_pk_np[i] if int(p) >= 0]
+                        plan_pks_l = [int(p) for p in plan_pks if int(p) >= 0]
+                        p_vec = np.where(mask_np[i], probs_np[i], 0.0).astype(np.float32)
+                        s_p = float(p_vec.sum())
+                        if s_p > 0.0:
+                            p_vec /= s_p
+                        pi_imp = (0.15 * p_vec).astype(np.float32)
+                        pi_imp[int(plan_a)] += 0.85
+                        pi_imp /= max(1e-8, float(pi_imp.sum()))
+                        over_s = (int(plan_a) != ga) or (plan_pks_l != greedy_pks_s)
+                        if plan_a == ga and plan_pks_l == greedy_pks_s:
+                            sp_out, pm_out = g_sp_np[i].copy(), g_pm_np[i].copy()
+                        else:
+                            sp_out, pm_out = np.zeros((4,), dtype=np.int32), np.zeros((5,), dtype=np.int32)
+                        results[i] = SearchResult(
+                            action=int(plan_a),
+                            picks=plan_pks_l,
+                            sel_spec=sp_out,
+                            pick_masks=pm_out,
+                            pi_improved=pi_imp,
+                            q_root=float(pwin_np[i]),
+                            v_prior=float(pwin_np[i]),
+                            conf=float(probs_np[i, plan_a]),
+                            used_search=True,
+                            overrode_greedy=over_s,
+                            top3_str=_format_top3(probs_np[i], mask_np[i]),
+                            note="macro_seq_plan",
+                            distill_action=int(plan_a),
+                            distill_picks=list(plan_pks_l),
+                            distill_sel_spec=sp_out,
+                            distill_pick_masks=pm_out,
+                        )
+                        continue
+                else:
+                    self._active_seq_plan.pop(gid_seq, None)
+
             # Full-Combat Oracle bypass applies ONLY when round search is disabled (`search_rounds=False`)
             if self.combat_solver and self.full_combat and (not self.search_rounds) and st_name == "SelectingHand" and not is_term and not run_won:
                 greedy_pks = [int(p) for p in g_pk_np[i] if int(p) >= 0]
@@ -1559,6 +1913,7 @@ class BatchedSearchEngine:
                 macro_search_max_ante=self.macro_search_max_ante,
                 macro_search_ent_thresh=self.macro_search_ent_thresh,
                 macro_search_shop_dollars=self.macro_search_shop_dollars,
+                macro_early_blind_ante=self.macro_early_blind_ante,
                 proposer_disagrees=proposer_disagrees_map.get(i, False),
                 ante=int(ante_i),
                 ent=ent_i,
@@ -2834,10 +3189,13 @@ class BatchedSearchEngine:
         joker_h: torch.Tensor,
         *,
         use_amp: bool,
-    ) -> list[list[MacroCandidate]]:
+        g_pk_np: np.ndarray | None = None,
+        return_seqs: bool = False,
+    ) -> list[list[MacroCandidate]] | tuple[list[list[MacroCandidate]], list[list[list[tuple[int, tuple[int, ...]]]]]]:
         n_m = len(envs)
         proposer_aids_list: list[list[int]] = [[] for _ in range(n_m)]
         if self.proposer_model is not None and n_m > 0:
+            prev_p_buckets = getattr(self.model, "len_buckets", 1) if hasattr(self.proposer_model, "len_buckets") else 1
             prev_p_buckets = getattr(self.proposer_model, "len_buckets", 1)
             try:
                 if hasattr(self.proposer_model, "len_buckets"):
@@ -2863,26 +3221,40 @@ class BatchedSearchEngine:
                 if hasattr(self.proposer_model, "len_buckets"):
                     self.proposer_model.len_buckets = prev_p_buckets
 
+        seq_map: dict[int, list[list[tuple[int, tuple[int, ...]]]]] = {}
+        if self.macro_shop_seq and g_pk_np is not None:
+            seq_map = self._build_macro_seq_plans_batch(
+                envs, st_list, mask_np, lp_np, greedy_a_np, g_pk_np, proposer_tops=proposer_aids_list
+            )
+
         root_cands: list[list[MacroCandidate]] = [[] for _ in range(n_m)]
+        cand_seqs_list: list[list[list[tuple[int, tuple[int, ...]]]]] = [[] for _ in range(n_m)]
         dec_rows: list[int] = []
         dec_aids: list[int] = []
-        dec_meta: list[tuple[int, int]] = []
+        dec_meta: list[tuple[int, int, list[tuple[int, tuple[int, ...]]]]] = []
         for k in range(n_m):
             self.total_searches += 1
             self.shop_searches += 1
             ga = int(greedy_a_np[k])
-            aids = self._select_macro_vine_actions(
-                mask_np[k],
-                lp_np[k],
-                str(st_list[k][0]),
-                max_arms=self.macro_search_arms,
-                greedy_a=ga,
-                proposer_aids=proposer_aids_list[k],
-            )
-            for aid in aids:
-                dec_rows.append(k)
-                dec_aids.append(aid)
-                dec_meta.append((k, aid))
+            if k in seq_map and seq_map[k]:
+                for sq in seq_map[k]:
+                    aid0 = int(sq[0][0])
+                    dec_rows.append(k)
+                    dec_aids.append(aid0)
+                    dec_meta.append((k, aid0, sq))
+            else:
+                aids = self._select_macro_vine_actions(
+                    mask_np[k],
+                    lp_np[k],
+                    str(st_list[k][0]),
+                    max_arms=self.macro_search_arms,
+                    greedy_a=ga,
+                    proposer_aids=proposer_aids_list[k],
+                )
+                for aid in aids:
+                    dec_rows.append(k)
+                    dec_aids.append(aid)
+                    dec_meta.append((k, aid, [(aid, ())]))
 
         if dec_rows:
             r_idx = torch.tensor(dec_rows, device=self.device, dtype=torch.long)
@@ -2903,7 +3275,7 @@ class BatchedSearchEngine:
             pk_d_np = pk_d.cpu().numpy()
             sp_d_np = sp_d.cpu().numpy()
             pm_d_np = pm_d.cpu().numpy()
-            for row_i, (k, aid) in enumerate(dec_meta):
+            for row_i, (k, aid, sq) in enumerate(dec_meta):
                 pks = tuple(int(p) for p in pk_d_np[row_i] if int(p) >= 0)
                 root_cands[k].append(
                     MacroCandidate(
@@ -2913,6 +3285,10 @@ class BatchedSearchEngine:
                         pick_masks=tuple(int(x) for x in pm_d_np[row_i]),
                     )
                 )
+                sq_fixed = [(int(aid), pks)] + list(sq[1:])
+                cand_seqs_list[k].append(sq_fixed)
+        if return_seqs:
+            return root_cands, cand_seqs_list
         return root_cands
 
     def _finalize_macro_vine_job(self, job: _MacroVineJob) -> SearchResult:
@@ -2970,8 +3346,12 @@ class BatchedSearchEngine:
 
         chosen = cands[best_ci]
         overrode = (chosen.action != job.ga) or (list(chosen.picks) != job.greedy_pks)
-        if chosen.action != job.ga:
+        if best_ci != greedy_ci:
             self.overrides += 1
+        if best_ci != greedy_ci and job.cand_seqs is not None and len(job.cand_seqs[best_ci]) > 1:
+            self._active_seq_plan[job.game_id] = deque(job.cand_seqs[best_ci][1:])
+        else:
+            self._active_seq_plan.pop(job.game_id, None)
 
         p_prior = np.where(job.mask_row, job.probs_row, 0.0).astype(np.float32)
         s_p = float(p_prior.sum())
@@ -3098,8 +3478,9 @@ class BatchedSearchEngine:
             pwin_np = pwin_t.float().cpu().numpy()
             st_list = [e.status() for e in envs]
 
-            root_cands = self._prepare_macro_vine_candidates(
-                envs, st_list, mask_np, lp_np, greedy_a_np, x_t, spec_t, hctx_t, hctx_np, hand_h, glob_h, hand_info, joker_h, use_amp=use_amp
+            root_cands, cand_seqs_list = self._prepare_macro_vine_candidates(
+                envs, st_list, mask_np, lp_np, greedy_a_np, x_t, spec_t, hctx_t, hctx_np, hand_h, glob_h, hand_info, joker_h,
+                use_amp=use_amp, g_pk_np=g_pk_np, return_seqs=True,
             )
 
             immediate: list[tuple[int, SearchResult]] = []
@@ -3112,9 +3493,13 @@ class BatchedSearchEngine:
                 self._macro_searches_per_game[gid_k] = self._macro_searches_per_game.get(gid_k, 0) + 1
 
                 cands = root_cands[k]
+                c_seqs = cand_seqs_list[k] if k < len(cand_seqs_list) else None
                 ga = int(greedy_a_np[k])
                 greedy_pks = [int(p) for p in g_pk_np[k] if int(p) >= 0]
-                greedy_ci = next((ci for ci, c in enumerate(cands) if c.action == ga), 0) if cands else 0
+                if self.macro_shop_seq and str(st_list[k][0]) == "Shop" and cands:
+                    greedy_ci = 0
+                else:
+                    greedy_ci = next((ci for ci, c in enumerate(cands) if c.action == ga), 0) if cands else 0
                 start_ante = int(st_list[k][1])
                 tgt_ante = (start_ante + self.macro_search_horizon_antes) if self.macro_search_horizon_antes > 0 else 99
 
@@ -3138,6 +3523,7 @@ class BatchedSearchEngine:
                     q_worlds=[{} for _ in range(len(cands))],
                     stage=1,
                     pending_tasks=len(cands) * w1 if len(cands) > 1 else 0,
+                    cand_seqs=c_seqs,
                 )
                 if len(cands) <= 1:
                     immediate.append((int(slot_keys[k]), self._finalize_macro_vine_job(job)))
@@ -3254,8 +3640,8 @@ class BatchedSearchEngine:
                             continue
                         s_i = self._mv_free_slots.pop()
                         cand = job.cands[ci]
-                        # [jid, ci, w, tgt_a, gid, steps, first_step, init_a, init_pks, last_a]
-                        self._mv_slot_meta[s_i] = [jid, ci, w, job.tgt_ante, job.game_id, 0, True, cand.action, cand.picks, -1]
+                        # [jid, ci, w, tgt_a, gid, steps, first_step, init_a, init_pks, last_a, seq_pos]
+                        self._mv_slot_meta[s_i] = [jid, ci, w, job.tgt_ante, job.game_id, 0, True, cand.action, cand.picks, -1, 1]
                         self._mv_last_act[s_i] = -1
                         load_idx.append(s_i)
                         load_envs.append(job.env)
@@ -3279,7 +3665,24 @@ class BatchedSearchEngine:
                     if sm[6]:
                         first_slots.append(i)
                     else:
-                        cont_slots.append(i)
+                        seq_handled = False
+                        job_s = self._mv_jobs.get(int(sm[0]))
+                        if job_s is not None and job_s.cand_seqs is not None and len(sm) > 10:
+                            c_seq = job_s.cand_seqs[int(sm[1])]
+                            s_pos = int(sm[10])
+                            if s_pos < len(c_seq):
+                                na, npks = c_seq[s_pos]
+                                if 0 <= na < vec_masks.shape[1] and bool(vec_masks[i, na]):
+                                    sm[7] = int(na)
+                                    sm[8] = npks
+                                    sm[10] = s_pos + 1
+                                    sm[6] = True
+                                    first_slots.append(i)
+                                    seq_handled = True
+                                else:
+                                    sm[10] = len(c_seq)
+                        if not seq_handled:
+                            cont_slots.append(i)
 
                 if cont_slots:
                     use_full_vec = len(cont_slots) >= (cap // 2)
@@ -4417,6 +4820,9 @@ def evaluate_batched_search(
     macro_search_se_mult: float = 1.5,
     macro_search_max_per_game: int = 4,
     macro_search_shop_dollars: float = 0.0,
+    macro_shop_seq: bool = False,
+    macro_seq_depth: int = 3,
+    macro_early_blind_ante: int = 0,
     proposer_model: Any | None = None,
 ) -> dict[str, Any]:
     """High-throughput multiplexed search benchmark over `episodes` full games (15 decks balanced)."""
@@ -4474,6 +4880,9 @@ def evaluate_batched_search(
         macro_search_se_mult=macro_search_se_mult,
         macro_search_max_per_game=macro_search_max_per_game,
         macro_search_shop_dollars=macro_search_shop_dollars,
+        macro_shop_seq=macro_shop_seq,
+        macro_seq_depth=macro_seq_depth,
+        macro_early_blind_ante=macro_early_blind_ante,
         proposer_model=proposer_model,
         seed=seed,
     )
@@ -4747,6 +5156,9 @@ def evaluate_with_search(
     macro_search_se_mult: float = 1.5,
     macro_search_max_per_game: int = 4,
     macro_search_shop_dollars: float = 0.0,
+    macro_shop_seq: bool = False,
+    macro_seq_depth: int = 3,
+    macro_early_blind_ante: int = 0,
     proposer_model: Any | None = None,
 ) -> dict[str, Any]:
     """Benchmarks lookahead search across `episodes` full games (dispatches batched Gumbel/Shop/Beam/MacroVine when requested)."""
@@ -4803,6 +5215,9 @@ def evaluate_with_search(
             macro_search_se_mult=macro_search_se_mult,
             macro_search_max_per_game=macro_search_max_per_game,
             macro_search_shop_dollars=macro_search_shop_dollars,
+            macro_shop_seq=macro_shop_seq,
+            macro_seq_depth=macro_seq_depth,
+            macro_early_blind_ante=macro_early_blind_ante,
             proposer_model=proposer_model,
         )
 

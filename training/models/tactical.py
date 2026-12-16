@@ -277,6 +277,10 @@ BOOSTER_ECON_FEATURES = 6
 JOKER_ECON_SLOTS = 20
 JOKER_ECON_FEATURES = 4
 
+DISCARD_CTX_FEATURES: int = 16
+DISCARD_CARD_FEATURES: int = 4
+RUN_HISTORY_FEATURES: int = 32
+
 
 class ShopEconEncoder(nn.Module):
     """Encodes Phase E1 shop interest-break, booster, and rental/perishable consequences via ZeroLinear."""
@@ -379,4 +383,31 @@ class ShopEconEncoder(nn.Module):
         out[:, self.open_ids] = out[:, self.open_ids] + self._slot_bias(self.open_bias, boost_econ, econ_ctx, dt)
         out[:, self.sell_joker_ids] = out[:, self.sell_joker_ids] + self._slot_bias(self.sell_joker_bias, joker_econ, econ_ctx, dt)
         out[:, self.macro_econ_ids] = out[:, self.macro_econ_ids] + self.macro_econ_bias(econ_ctx).to(dt) * active
+        return out
+
+
+class DiscardEncoder(nn.Module):
+    """Encodes Tier 2A Rust hypergeometric discard draw-odds and per-card discard utility."""
+
+    def __init__(self, d: int, actions: list[str]) -> None:
+        super().__init__()
+        self.d = int(d)
+        self.glob_proj = ZeroLinear(DISCARD_CTX_FEATURES, 2 * self.d)
+        self.hand_card_proj = ZeroLinear(DISCARD_CARD_FEATURES, self.d)
+        self.discard_bias = ZeroLinear(DISCARD_CTX_FEATURES, 1)
+        self.discard_action_id = actions.index("DISCARD")
+
+    def global_features(self, disc_ctx: torch.Tensor) -> torch.Tensor:
+        has_pv = (disc_ctx[:, 0:1] > 0.5).to(disc_ctx.dtype)
+        return self.glob_proj(symlog(disc_ctx)) * has_pv
+
+    def hand_token_bias(self, disc_ctx: torch.Tensor, disc_cards: torch.Tensor) -> torch.Tensor:
+        has_pv = (disc_ctx[:, 0:1] > 0.5).to(disc_cards.dtype).unsqueeze(-1)
+        return self.hand_card_proj(disc_cards) * has_pv
+
+    def apply_action_bias(self, logits: torch.Tensor, disc_ctx: torch.Tensor) -> torch.Tensor:
+        has_pv = (disc_ctx[:, 0:1] > 0.5).to(logits.dtype)
+        bias = self.discard_bias(symlog(disc_ctx)).to(logits.dtype) * has_pv
+        out = logits.clone()
+        out[:, self.discard_action_id] = out[:, self.discard_action_id] + bias.squeeze(-1)
         return out

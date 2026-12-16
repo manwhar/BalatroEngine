@@ -18,7 +18,14 @@ from . import hand_select as HS
 from . import speed as SP
 from .critic import AuxiliaryHeads, CrossFittedCriticEnsemble, HLGaussValueHead, make_hl_gauss_head
 from .layers import FastEncoder, FastEncoderLayer, ZeroLinear, pad_inputs, symlog
-from .tactical import RustMaskGate, ShopEconEncoder, ShopPreviewEncoder, TacticalEncoder
+from .tactical import (
+    RUN_HISTORY_FEATURES,
+    DiscardEncoder,
+    RustMaskGate,
+    ShopEconEncoder,
+    ShopPreviewEncoder,
+    TacticalEncoder,
+)
 
 CARD_GROUPS = ["hand", "jokers", "consumables", "shop", "vouchers", "boosters", "pack"]
 MAX_HAND = 24
@@ -328,6 +335,19 @@ class Policy(nn.Module):
         self.shop_econ: ShopEconEncoder | None = (
             ShopEconEncoder(d, self.actions) if "shop_econ_ctx" in self.g else None
         )
+        self.discard_enc: DiscardEncoder | None = (
+            DiscardEncoder(d, self.actions)
+            if ("discard_preview" in self.g and "discard_card_ev" in self.g)
+            else None
+        )
+        self.run_hist_proj: ZeroLinear | None = (
+            ZeroLinear(RUN_HISTORY_FEATURES, 2 * d)
+            if "run_history_ctx" in self.g
+            else None
+        )
+        self.fool_proj: ZeroLinear | None = (
+            ZeroLinear(d, d) if "run_history_ctx" in self.g else None
+        )
 
     def _value_scalar(self, ro: torch.Tensor) -> torch.Tensor:
         if self.v_dist is not None:
@@ -440,18 +460,31 @@ class Policy(nn.Module):
         else:
             ec_ctx = ec_shop = ec_boost = ec_joker = None
             h_sec = 0
+        if self.discard_enc is not None:
+            dc_ctx = self.part(x, "discard_preview")[:, 0]
+            dc_cards = self.part(x, "discard_card_ev")
+            h_disc = self.discard_enc.global_features(dc_ctx)
+        else:
+            dc_ctx = dc_cards = None
+            h_disc = 0
+        if self.run_hist_proj is not None:
+            rh_ctx = self.part(x, "run_history_ctx")[:, 0]
+            h_rhist = self.run_hist_proj(symlog(rh_ctx))
+        else:
+            rh_ctx = None
+            h_rhist = 0
         if self.glob_split_heads is not None:
             glob_toks = torch.stack(
                 [
                     self.glob_split_heads[0](h_base + h_spv + h_sec),
                     self.glob_split_heads[1](h_base + h_ds),
-                    self.glob_split_heads[2](h_ctx + h_mac + h_bs),
-                    self.glob_split_heads[3](h_base + h_tact),
+                    self.glob_split_heads[2](h_ctx + h_mac + h_bs + h_rhist),
+                    self.glob_split_heads[3](h_base + h_tact + h_disc),
                 ],
                 dim=1,
             )
         else:
-            h0 = h_base + h_ctx + h_ds + h_mac + h_bs + h_tact + h_spv + h_sec
+            h0 = h_base + h_ctx + h_ds + h_mac + h_bs + h_tact + h_spv + h_sec + h_disc + h_rhist
             glob_toks = self.glob[2](self.glob[1](h0))[:, None]
         bt = self.part(x, "blind_tags")[:, 0].long()
         blind = (
@@ -462,6 +495,10 @@ class Policy(nn.Module):
             + self.big_tag_delta(bt[:, 1].clamp(0, N_TAG))
             + self.boss(bt[:, 2].clamp(0, N_BLIND))
         )
+        if self.fool_proj is not None and rh_ctx is not None:
+            fool_id = rh_ctx[:, 1].long().clamp(0, N_CENTER)
+            has_fool = (rh_ctx[:, 0:1] > 0.5).to(blind.dtype)
+            blind = blind + self.fool_proj(self.center(fool_id)) * has_fool
         if self.deck_emb is not None and self.stake_emb is not None:
             blind = blind + self.deck_emb(sc[:, 38].long().clamp(0, 19)) + self.stake_emb(sc[:, 37].long().clamp(0, 9))
 
@@ -513,6 +550,10 @@ class Policy(nn.Module):
             h_bias = self.tactical.hand_token_bias(tc_tact)
             is_hand_tok = (sub < self.card_rows) & (c_idx < MAX_HAND)
             ct = ct + h_bias.gather(1, c_idx.clamp(max=MAX_HAND - 1)[..., None].expand(-1, -1, self.d)) * is_hand_tok[..., None]
+        if self.discard_enc is not None and dc_ctx is not None and dc_cards is not None:
+            d_bias = self.discard_enc.hand_token_bias(dc_ctx, dc_cards)
+            is_hand_tok = (sub < self.card_rows) & (c_idx < MAX_HAND)
+            ct = ct + d_bias.gather(1, c_idx.clamp(max=MAX_HAND - 1)[..., None].expand(-1, -1, self.d)) * is_hand_tok[..., None]
         if self.shop_preview is not None and shop_pv is not None:
             sp_bias = self.shop_preview.card_token_biases(shop_pv, vouch_pv, pack_pv, joker_pv, cons_pv)
             is_card_tok = sub < self.card_rows
@@ -546,6 +587,8 @@ class Policy(nn.Module):
         logits = torch.where(self.verb >= 0, card, glob_l)
         if self.tactical is not None and pp_tact is not None and tc_tact is not None:
             logits = self.tactical.apply_action_bias(logits, pp_tact, tc_tact)
+        if self.discard_enc is not None and dc_ctx is not None:
+            logits = self.discard_enc.apply_action_bias(logits, dc_ctx)
         if self.shop_preview is not None and sc_pv is not None:
             logits = self.shop_preview.apply_action_bias(
                 logits, sc_pv, shop_pv, vouch_pv, pack_pv, joker_pv, cons_pv
@@ -967,14 +1010,41 @@ class Policy(nn.Module):
         return pk, lp_pk, sp_t, pm_
 
     @torch.no_grad()
-    def act(self, x, mask, spec_t, hctx_t, hctx_np=None, amp: bool = False, pick_fn=None, greedy: bool = False):
+    def act(
+        self,
+        x,
+        mask,
+        spec_t,
+        hctx_t,
+        hctx_np=None,
+        amp: bool = False,
+        pick_fn=None,
+        greedy: bool = False,
+        action_temp: torch.Tensor | float = 1.0,
+        return_behav_lp: bool = False,
+    ):
         """Samples (or takes greedy argmax when `greedy=True`) an action and its card picks."""
         with torch.autocast("cuda", torch.bfloat16, enabled=amp and x.device.type == "cuda"):
             out = self(x, extra=True)
             logits, v = out[0], out[1]
             lp_a, _ = self.action_dist(logits, out[3], mask)
-        a = lp_a.argmax(-1) if greedy else torch.multinomial(lp_a.exp(), 1, True).squeeze(1)
-        lp = lp_a.gather(1, a[:, None]).squeeze(1)
+        if greedy:
+            a = lp_a.argmax(-1)
+            lp = lp_a.gather(1, a[:, None]).squeeze(1)
+            mu_lp = lp
+        elif isinstance(action_temp, torch.Tensor) or float(action_temp) != 1.0:
+            if isinstance(action_temp, torch.Tensor):
+                t = action_temp.to(lp_a.device, dtype=torch.float32).clamp(min=1e-3)[:, None]
+            else:
+                t = max(1e-3, float(action_temp))
+            mu_lp_a = F.log_softmax((lp_a.float() / t).masked_fill(~mask, -1e9), dim=-1)
+            a = torch.multinomial(mu_lp_a.exp(), 1, True).squeeze(1)
+            lp = lp_a.gather(1, a[:, None]).squeeze(1)
+            mu_lp = mu_lp_a.gather(1, a[:, None]).squeeze(1).to(lp.dtype)
+        else:
+            a = torch.multinomial(lp_a.exp(), 1, True).squeeze(1)
+            lp = lp_a.gather(1, a[:, None]).squeeze(1)
+            mu_lp = lp
         pk, lp_pk, sp_t, pm_ = self.decode_action_picks(
             x,
             a,
@@ -991,6 +1061,8 @@ class Policy(nn.Module):
             record=True,
         )
         lp = lp + lp_pk
+        if return_behav_lp:
+            return a, lp, v.float(), pk, sp_t, pm_, (mu_lp + lp_pk)
         return a, lp, v.float(), pk, sp_t, pm_
 
     def act_greedy(self, x, mask, spec_t, hctx_t, hctx_np=None, amp: bool = False, pick_fn=None):

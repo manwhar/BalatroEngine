@@ -1296,7 +1296,7 @@ def test_phase_e0_kl_safety_toggle_exempt_utility_swap_and_rust_fixes() -> None:
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     groups, obs_size = obs_layout()
-    assert obs_size == 9343, f"Expected obs_size=9343, got {obs_size}"
+    assert obs_size == 9487, f"Expected obs_size=9487, got {obs_size}"
     gmap = {name: (off, r, c) for name, off, r, c in groups}
 
     # 1. KL controller outlier clamp & min floor
@@ -1555,7 +1555,7 @@ def test_phase_e1_utility_swap_fix_9343_migration_and_crn_collector() -> None:
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     groups, obs_size = obs_layout()
-    assert obs_size == 9343 and len(groups) == 34
+    assert obs_size == 9487 and len(groups) == 37
     gmap = {n: (o, r, c) for n, o, r, c in groups}
 
     # 1. utility_swap lethal guard regression: never touch DISCARD or lethal High Card (ACT_PLAY) on last hand
@@ -2265,6 +2265,145 @@ def test_async_macro_vine_pool_full_run() -> None:
     print(f"PASS: test_async_macro_vine_pool_full_run (shop={sres['searches_shop']}, sec={sres['elapsed_sec']:.1f}s)")
 
 
+def test_step3a_macro_shop_sequence_and_plan_cache() -> None:
+    from training.reinforcement.search import BatchedSearchEngine, _MacroVineJob, evaluate_batched_search
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, _ = obs_layout()
+    net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, embed_from="", len_buckets=1)
+    eng = BatchedSearchEngine(
+        net,
+        dev,
+        max_workers=128,
+        threads=4,
+        amp=(dev.type == "cuda"),
+        macro_vine_search=True,
+        macro_search_max_ante=5,
+        macro_search_arms=5,
+        macro_search_stage1_worlds=2,
+        macro_search_worlds=4,
+        macro_search_horizon_antes=0,
+        macro_search_ent_thresh=0.10,
+        macro_search_min_margin=0.01,
+        macro_search_se_mult=0.5,
+        macro_shop_seq=True,
+        macro_seq_depth=3,
+        macro_early_blind_ante=2,
+    )
+    try:
+        # Advance an env into a Shop state with guaranteed Round 1 combat clear on stake=1
+        env = BalatroEnv(deck="b_red", stake=1, max_steps=100, reorder_mask=True, obs_hide_face_down=True, disable_softlocks=True)
+        _, info = env.reset(seed=4242)
+        for _ in range(80):
+            st_n = str(env.status()[0])
+            if st_n == "Shop":
+                break
+            m = info["action_mask"]
+            if st_n == "SelectingHand":
+                obs_t = torch.cat([torch.from_numpy(env.obs_buffer).unsqueeze(0).to(dev), torch.from_numpy(env._selbuf).unsqueeze(0).to(dev)], dim=1)
+                a_t, _, _, pk_t, _, _ = net.model.act(
+                    obs_t, torch.from_numpy(m).unsqueeze(0).to(dev),
+                    torch.from_numpy(info["sel_spec"]).unsqueeze(0).to(dev).long(),
+                    torch.from_numpy(info["hand_ctx"]).unsqueeze(0).to(dev),
+                    info["hand_ctx"][None, ...], amp=False, greedy=True,
+                )
+                aid = int(a_t[0].item())
+                pks = [int(p) for p in pk_t[0].cpu().numpy() if int(p) >= 0]
+                sdec = env.solve_combat(aid, pks, full_combat=True)
+                if sdec is not None:
+                    aid, pks = int(sdec[0]), [int(p) for p in sdec[1] if int(p) >= 0]
+            elif st_n == "BlindSelect":
+                aid, pks = ACTION_INDEX["SELECT_BLIND"], []
+            elif st_n == "RoundEval":
+                aid, pks = ACTION_INDEX["CASH_OUT"], []
+            else:
+                aid = int(np.flatnonzero(m)[0])
+                pks = []
+            _, _, term, trunc, info = env.step((aid, pks))
+            if term or trunc:
+                _, info = env.reset(seed=4243)
+        assert str(env.status()[0]) == "Shop", f"Failed to reach Shop, status={env.status()}"
+
+        # Verify multi-step plans are built & executed in submit_macro_vine_batch + step_macro_vine_pool
+        imm = eng.submit_macro_vine_batch([0], [env], [info], [9001], [0])
+        assert not imm or eng.has_pending_macro_vine()
+        done_jobs = []
+        for _ in range(120):
+            done_jobs.extend(eng.step_macro_vine_pool(max_steps=16))
+            if done_jobs or not eng.has_pending_macro_vine():
+                break
+        assert len(done_jobs) == 1, f"Expected 1 finished macro seq job, got {len(done_jobs)}"
+        assert eng.total_rollout_steps > 0
+
+        # Verify _finalize_macro_vine_job caches suffix plan when best_ci != greedy_ci even if step 0 == ga
+        end_id = ACTION_INDEX["END_SHOP"]
+        buy0_id = ACTION_INDEX["BUY_0"]
+        mask_row = info["action_mask"].copy()
+        mask_row[end_id] = True
+        mask_row[buy0_id] = True
+        probs_row = np.zeros(len(ACTIONS), dtype=np.float32)
+        probs_row[buy0_id] = 0.6
+        probs_row[end_id] = 0.4
+        lp_row = np.log(np.clip(probs_row, 1e-8, 1.0))
+        from training.reinforcement.mcts import MacroCandidate
+        job_mock = _MacroVineJob(
+            job_id=999,
+            slot_key=0,
+            env=env,
+            game_id=9002,
+            decision_id=1,
+            tgt_ante=99,
+            cands=[MacroCandidate(buy0_id, ()), MacroCandidate(buy0_id, ())],
+            greedy_ci=0,
+            ga=buy0_id,
+            greedy_pks=[],
+            mask_row=mask_row,
+            probs_row=probs_row,
+            lp_row=lp_row,
+            pwin_val=0.5,
+            q_worlds=[{0: 0.2, 1: 0.2, 2: 0.2, 3: 0.2}, {0: 0.8, 1: 0.8, 2: 0.8, 3: 0.8}],
+            cand_seqs=[[(buy0_id, ()), (buy0_id, ())], [(buy0_id, ()), (end_id, ())]],
+        )
+        _ = eng._finalize_macro_vine_job(job_mock)
+        assert 9002 in eng._active_seq_plan and list(eng._active_seq_plan[9002]) == [(end_id, ())]
+        # Consume cached suffix plan via search_batch
+        res_cached = eng.search_batch([env], [info], [9002], [2])
+        assert res_cached[0].action == end_id and res_cached[0].note == "macro_seq_plan"
+        assert 9002 not in eng._active_seq_plan
+        env.close()
+    finally:
+        eng.close()
+
+    # Full end-to-end batched eval smoke with --macro-shop-seq flags
+    sres = evaluate_batched_search(
+        net,
+        dev,
+        episodes=8,
+        stake=1,
+        seed=777,
+        batch_games=8,
+        max_workers=128,
+        search_rounds=False,
+        search_shops=False,
+        macro_vine_search=True,
+        macro_search_max_ante=3,
+        macro_search_arms=4,
+        macro_search_stage1_worlds=2,
+        macro_search_worlds=4,
+        macro_search_horizon_antes=0,
+        macro_search_ent_thresh=0.20,
+        macro_shop_seq=True,
+        macro_seq_depth=3,
+        macro_early_blind_ante=2,
+        macro_search_max_per_game=2,
+        max_steps=80,
+        threads=4,
+        amp=(dev.type == "cuda"),
+    )
+    assert sres["search_games"] == 8
+    print(f"PASS: test_step3a_macro_shop_sequence_and_plan_cache (shop={sres['searches_shop']}, sec={sres['elapsed_sec']:.1f}s)")
+
+
 if __name__ == "__main__":
     test_gumbel_mcts_operators()
     test_symbolic_macro_candidates_and_utility_reorders()
@@ -2285,6 +2424,7 @@ if __name__ == "__main__":
     test_replay_dataset_and_bf16_safety()
     test_macro_vine_rich_shop_proposer_and_cli_flags()
     test_async_macro_vine_pool_full_run()
+    test_step3a_macro_shop_sequence_and_plan_cache()
     test_ex_it_end_to_end_cycle()
     test_ex_it_preserves_pwin_critic_and_split_clip()
     print("ALL PHASE 4 TESTS PASSED!")

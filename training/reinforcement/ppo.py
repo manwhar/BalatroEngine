@@ -529,7 +529,7 @@ class PPOTrainer:
                 b.pick_masks[j],
                 lp,
                 amp=use_amp,
-                pick_fn=self.pick_train,
+                pick_fn=None,
             )
             akl_loss = akl * (float(anchor_coef) * len(j) / float(nb))
             aux_m["anchor_kl"] = akl_val

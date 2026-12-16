@@ -165,13 +165,14 @@ def load_checkpoint(
     aux_heads: bool | None = None,
     aux_version: int | None = None,
     critic_folds: int | None = None,
+    multi_glob_tokens: bool | None = None,
 ) -> tuple[Policy, dict[str, Any], dict[str, Any]]:
     """Loads `Policy`, model config, and raw checkpoint payload from a `.pt` file or run dir.
 
-    Supports zero-disruption migration from older `8282` / `8512` / `9175`-dim or `scalar`-critic
-    checkpoints into newer `9343`-dim / `hl_gauss_pwin` / `aux_version=2` / `shop_econ` models:
-    - Missing `ZeroLinear` projections (`glob_deck_stats`, `glob_macro`, `tactical`, `shop_econ`)
-      remain exact zeros, preserving step-0 policy logits bit-for-bit.
+    Supports zero-disruption migration from older `8282` / `8512` / `9175` / `9343`-dim or `scalar`-critic
+    checkpoints into newer `9487`-dim / `hl_gauss_pwin` / `aux_version=2` / Tier 2A models:
+    - Missing `ZeroLinear` projections (`glob_deck_stats`, `glob_macro`, `tactical`, `shop_econ`,
+      `discard_enc`, `run_hist_proj`, `fool_proj`) remain exact zeros, preserving step-0 policy logits bit-for-bit.
     - When migrating `scalar -> hl_gauss*`, transfers the critic hidden layer `v.0` -> `v_dist.net.0`.
     """
     p = Path(path)
@@ -202,6 +203,11 @@ def load_checkpoint(
         mc["critic_folds"] = int(critic_folds) if int(critic_folds) >= 2 else 0
     else:
         mc.setdefault("critic_folds", src_folds)
+    src_multi_glob = bool(mc.get("multi_glob_tokens", False))
+    if multi_glob_tokens is not None:
+        mc["multi_glob_tokens"] = bool(multi_glob_tokens)
+    else:
+        mc.setdefault("multi_glob_tokens", src_multi_glob)
 
     model = make_policy_from_config(mc, groups).to(dev)
     src_sd = ck["model"]
@@ -232,16 +238,30 @@ def load_checkpoint(
                     to_load[dk] = src_sd[sk]
                     transferred.append(f"{sk}->{dk}")
 
+    # Warm-initialize split global token heads from single `glob.2` when migrating `multi_glob_tokens=False -> True`
+    if (not src_multi_glob) and bool(mc.get("multi_glob_tokens", False)):
+        for h_i in range(4):
+            for suffix in ("weight", "bias"):
+                sk = f"glob.2.{suffix}"
+                dk = f"glob_split_heads.{h_i}.1.{suffix}"
+                if dk not in to_load and dk in dst_sd and sk in src_sd and dst_sd[dk].shape == src_sd[sk].shape:
+                    to_load[dk] = src_sd[sk]
+                    transferred.append(f"{sk}->{dk}")
+
     missing, unexpected = model.load_state_dict(to_load, strict=False)
     # Fail loudly if any core trunk / embedding / action head weights failed to load
     allowed_missing_prefixes = (
         "glob_deck_stats.",
         "glob_macro.",
         "glob_bosses_seen.",
+        "glob_split_heads.",
         "tactical.",
         "rust_mask.",
         "shop_preview.",
         "shop_econ.",
+        "discard_enc.",
+        "run_hist_proj.",
+        "fool_proj.",
         "critic_folds.",
         "v_dist.",
         "aux.",
@@ -288,6 +308,7 @@ def build_policy(
     aux_heads: bool | None = None,
     aux_version: int | None = None,
     critic_folds: int | None = None,
+    multi_glob_tokens: bool | None = None,
     embed_from: str | Path | None = None,
     weights: str | Path | None = None,
     len_buckets: int = 4,
@@ -305,6 +326,7 @@ def build_policy(
             aux_heads=aux_heads,
             aux_version=aux_version,
             critic_folds=critic_folds,
+            multi_glob_tokens=multi_glob_tokens,
         )
         emb: list[nn.Parameter] = [
             m.weight
@@ -322,6 +344,7 @@ def build_policy(
             aux_heads=bool(aux_heads),
             aux_version=int(aux_version if aux_version is not None else 1),
             critic_folds=int(critic_folds or 0),
+            multi_glob_tokens=bool(multi_glob_tokens) if multi_glob_tokens is not None else False,
         )
         model = make_policy_from_config(mc, groups).to(device)
         emb_path = embed_from if embed_from is not None else PRESETS[preset]["embed_from"]

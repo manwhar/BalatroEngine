@@ -64,6 +64,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         aux_heads=cfg.aux_heads,
         aux_version=cfg.aux_version,
         critic_folds=cfg.critic_folds or None,
+        multi_glob_tokens=(True if cfg.multi_glob_tokens else None),
         weights=init_weights,
         len_buckets=cfg.len_buckets,
         compile_model=cfg.compile_model,
@@ -78,7 +79,13 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         anchor_path = cfg.anchor_weights or cfg.weights or init_weights
         if not anchor_path:
             raise ValueError("Phase 3 anchor KL requires --anchor-weights or --weights when anchor_kl_coef > 0")
-        anchor = AnchorPolicy(anchor_path, groups, device, len_buckets=cfg.len_buckets)
+        anchor = AnchorPolicy(
+            anchor_path,
+            groups,
+            device,
+            len_buckets=cfg.len_buckets,
+            multi_glob_tokens=(True if cfg.multi_glob_tokens else None),
+        )
         if cfg.unblock_skip_prob > 0.0 and resumed_payload is None:
             unblock_skip_blind(anchor.model, cfg.unblock_skip_prob)
         print(
@@ -205,6 +212,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             fast_guard=cfg.fast_guard,
             combat_weights_estimator=w_est,
             mask_solver_actor=cfg.mask_solver_actor,
+            macro_temp=cfg.macro_temp,
         )
         crn_collector.reset()
         batch_steps = max(cfg.num_envs * cfg.num_steps, int(cfg.crn_batch_steps))
@@ -230,6 +238,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             fast_guard=cfg.fast_guard,
             combat_weights_estimator=w_est,
             mask_solver_actor=cfg.mask_solver_actor,
+            macro_temp=cfg.macro_temp,
         )
         collector.reset()
         batch_steps = cfg.num_envs * cfg.num_steps
@@ -529,6 +538,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument("--critic-type", choices=("scalar", "hl_gauss", "hl_gauss_pwin"), default=None)
     p.add_argument("--critic-folds", type=int, default=0, help="Enable E-fold cross-fitted critic heads (>=2).")
+    p.add_argument("--multi-glob-tokens", action="store_true", help="Enable/migrate to 4-token split global stem.")
     p.add_argument("--aux-heads", action="store_true", help="Enable unbiased P(win)/P(ante)/dollars aux heads.")
     p.add_argument("--aux-version", type=int, default=None, help="Aux head version (1=legacy, 2=7-Ante survival).")
     p.add_argument("--aux-coef", type=float, default=0.25)
@@ -542,6 +552,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--crn-rloo-weight", type=float, default=0.5, help="Blend weight on centered RLOO advantage vs Phase-TD.")
     p.add_argument("--crn-phase-lambda", type=float, default=0.95, help="Blind-boundary lambda for Phase-TD(lambda).")
     p.add_argument("--crn-max-ep-steps", type=int, default=750, help="Max steps per full episode before safety cap.")
+    p.add_argument("--macro-temp", type=float, default=1.0, help="Boltzmann exploration temperature on Shop/BlindSelect/Pack steps in CRN mode.")
     p.add_argument("--no-dr-grpo", action="store_true", help="Disable constant-scale Dr. GRPO advantage scaling.")
     p.add_argument("--dr-grpo-adv-scale", type=float, default=0.35, help="Constant divisor for Dr. GRPO advantages.")
     p.add_argument("--pool-b-frac", type=float, default=0.15, help="Fraction of CRN groups drawn from Pool B rare-synergy starts.")
@@ -743,6 +754,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         vf_coef=ns.vf_coef,
         critic_type=critic_type,
         critic_folds=int(ns.critic_folds),
+        multi_glob_tokens=bool(ns.multi_glob_tokens),
         aux_heads=aux_heads,
         aux_version=aux_version,
         aux_coef=ns.aux_coef,
@@ -754,6 +766,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         crn_rloo_weight=ns.crn_rloo_weight,
         crn_phase_lambda=ns.crn_phase_lambda,
         crn_max_ep_steps=ns.crn_max_ep_steps,
+        macro_temp=float(ns.macro_temp),
         dr_grpo=not ns.no_dr_grpo,
         dr_grpo_adv_scale=ns.dr_grpo_adv_scale,
         pool_b_frac=ns.pool_b_frac,

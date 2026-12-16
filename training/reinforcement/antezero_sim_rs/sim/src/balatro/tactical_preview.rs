@@ -551,7 +551,14 @@ pub(super) fn write_tactical_preview(
 						s0 > prev_s0
 					}
 				} else {
-					s0 > prev_s0
+					let hv = held_card_value_from(&held_vals, nh, mask);
+					let prev_hv = held_card_value_from(&held_vals, nh, prev_mask);
+					let score_close = (s0 - prev_s0).abs() <= 0.05 * s0.max(prev_s0).max(1.0);
+					if score_close && (hv - prev_hv).abs() > 1e-9 {
+						hv > prev_hv
+					} else {
+						s0 > prev_s0
+					}
 				}
 			}
 		};
@@ -918,7 +925,7 @@ mod tests {
 
 	#[test]
 	fn play_masks_match_best_and_respect_boss_blinds() {
-		assert_eq!(OBS_SIZE, 9343);
+		assert_eq!(OBS_SIZE, 9487);
 		let masks_end = OBS_GROUPS
 			.iter()
 			.take_while(|(n, ..)| *n != "shop_cap_ctx")

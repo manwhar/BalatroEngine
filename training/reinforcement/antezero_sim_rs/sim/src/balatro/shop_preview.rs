@@ -450,7 +450,7 @@ mod tests {
 
 	#[test]
 	fn obs_layout_offsets_9144() {
-		assert_eq!(OBS_SIZE, 9343);
+		assert_eq!(OBS_SIZE, 9487);
 		assert_eq!(group_off("play_masks"), (8640, 12, 24));
 		assert_eq!(group_off("shop_cap_ctx"), (8928, 1, 16));
 		assert_eq!(group_off("shop_preview"), (8944, 8, 4));
@@ -521,7 +521,7 @@ mod tests {
 		gs.areas.jokers[0].core.face_down = true;
 		env.load_game(gs, false);
 		env.write_all_obs(&mut obs, &mut sel, &mut mask, &mut sp, &mut hc);
-		assert!(obs[9175..OBS_SIZE].iter().all(|&v| v == 0.0));
+		assert!(obs[9175..9343].iter().all(|&v| v == 0.0));
 	}
 
 	#[test]

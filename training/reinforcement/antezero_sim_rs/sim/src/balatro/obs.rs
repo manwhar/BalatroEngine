@@ -5,6 +5,9 @@
 
 use std::cmp::Ordering;
 
+use super::discard_preview::{
+	DISCARD_CARD_F, DISCARD_CTX_F, RUN_HISTORY_F, write_discard_preview, write_run_history_ctx,
+};
 use super::hand_eval::{CoreCtx, HS_CTX, MAX_HAND};
 use super::ids::{
 	CARD_BACK_CENTER_F, N_JOKER_KEYS, N_VOUCHER_KEYS, back_id, blind_id, card_extras, center_id,
@@ -72,7 +75,7 @@ pub const SEL_F: usize = 8 + 12 + MAX_HAND;
 /// (cards selected) are 0 because no card is ever selected, see [`SEL_F`];
 /// scalar 32 (play blocked) is only set between the events of a draw, and
 /// scalar 46 (inflation) only in challenge runs, which are not simulated.
-pub const OBS_GROUPS: [(&str, usize, usize); 34] = [
+pub const OBS_GROUPS: [(&str, usize, usize); 37] = [
 	("scalars", 1, SCALAR_F),
 	("hand_levels", 12, HAND_LEVEL_F),
 	("hand", MAX_HAND, CARD_F),
@@ -107,6 +110,9 @@ pub const OBS_GROUPS: [(&str, usize, usize); 34] = [
 	("shop_econ_items", MAX_SHOP, SHOP_ECON_ITEM_F),
 	("booster_econ", MAX_BOOST, BOOSTER_ECON_F),
 	("joker_econ", MAX_JOKERS, JOKER_ECON_F),
+	("discard_preview", 1, DISCARD_CTX_F),
+	("discard_card_ev", MAX_HAND, DISCARD_CARD_F),
+	("run_history_ctx", 1, RUN_HISTORY_F),
 ];
 
 /// The length of the observation: the sum of [`OBS_GROUPS`].
@@ -119,7 +125,7 @@ pub const OBS_SIZE: usize = {
 	}
 	total
 };
-const _: () = assert!(OBS_SIZE == 9343);
+const _: () = assert!(OBS_SIZE == 9487);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlayingZone {
@@ -517,11 +523,17 @@ pub(super) fn write_obs_with_cache(
 	let (play_out, rest) = out[preview_off..shop_pv_off].split_at_mut(tactical_off - preview_off);
 	let (ctx_out, masks_out) = rest.split_at_mut(masks_off - tactical_off);
 	write_tactical_preview(g, ox.hide, play_out, ctx_out, masks_out);
-	let bosses_off = OBS_SIZE - SHOP_ECON_TOTAL_F - BOSSES_SEEN_F;
-	let econ_off = OBS_SIZE - SHOP_ECON_TOTAL_F;
+	let tier2_tail = DISCARD_CTX_F + MAX_HAND * DISCARD_CARD_F + RUN_HISTORY_F;
+	let bosses_off = OBS_SIZE - tier2_tail - SHOP_ECON_TOTAL_F - BOSSES_SEEN_F;
+	let econ_off = bosses_off + BOSSES_SEEN_F;
+	let disc_ctx_off = econ_off + SHOP_ECON_TOTAL_F;
+	let run_hist_off = disc_ctx_off + DISCARD_CTX_F + MAX_HAND * DISCARD_CARD_F;
 	write_shop_previews(g, ox.hide, preview_cache, &mut out[shop_pv_off..bosses_off]);
 	write_bosses_seen(g, &mut out[bosses_off..econ_off]);
-	write_shop_econ(g, ox.hide, &mut out[econ_off..OBS_SIZE]);
+	write_shop_econ(g, ox.hide, &mut out[econ_off..disc_ctx_off]);
+	let (disc_ctx_out, disc_card_out) = out[disc_ctx_off..run_hist_off].split_at_mut(DISCARD_CTX_F);
+	write_discard_preview(g, ox.hide, disc_ctx_out, disc_card_out);
+	write_run_history_ctx(g, &mut out[run_hist_off..OBS_SIZE]);
 }
 
 /// Writes binary `1.0` flags for every boss blind already seen in the current run.

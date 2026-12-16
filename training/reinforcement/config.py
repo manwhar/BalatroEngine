@@ -213,9 +213,10 @@ class RLConfig:
     muon_max_grad_norm: float = 2.0
     adam_max_grad_norm: float = 1.0
 
-    # Phase 1 / E1 / E3: Distributional critic (`hl_gauss` | `hl_gauss_pwin`), cross-fitted folds & aux heads
+    # Phase 1 / E1 / E3 / Tier 2B: Distributional critic (`hl_gauss` | `hl_gauss_pwin`), cross-fitted folds & aux heads
     critic_type: str = "scalar"      # "scalar" | "hl_gauss" | "hl_gauss_pwin"
     critic_folds: int = 0            # >=2 adds E-fold out-of-fold cross-fitted critic heads
+    multi_glob_tokens: bool = False  # Upgrade/run 4-token split global stem
     aux_heads: bool = False
     aux_version: int = 1             # 1 = legacy 3-head; 2 = 3-head + masked 7-Ante survival
     aux_coef: float = 0.25
@@ -229,6 +230,7 @@ class RLConfig:
     crn_rloo_weight: float = 0.5
     crn_phase_lambda: float = 0.95
     crn_max_ep_steps: int = 750
+    macro_temp: float = 1.0          # Boltzmann temperature on Shop/BlindSelect/Pack steps during CRN rollouts
     dr_grpo: bool = True
     dr_grpo_adv_scale: float = 0.35
     pool_b_frac: float = 0.15

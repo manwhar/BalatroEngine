@@ -395,6 +395,7 @@ class AsyncCRNCollector:
         fast_guard: bool = True,
         combat_weights_estimator=None,
         mask_solver_actor: bool = False,
+        macro_temp: float = 1.0,
     ) -> None:
         self.env = env
         self.net = net
@@ -419,6 +420,7 @@ class AsyncCRNCollector:
         self.fast_guard = bool(fast_guard)
         self.combat_weights_estimator = combat_weights_estimator
         self.mask_solver_actor = bool(mask_solver_actor)
+        self.macro_temp = max(1.0, float(macro_temp))
         self._gmap: dict[str, tuple[int, int, int]] = dict(getattr(net.model, "g", {}))
 
         self.obs_len = int(env.obs_size)
@@ -642,14 +644,37 @@ class AsyncCRNCollector:
 
         while self._ready_steps < target_steps:
             x, mask, spec_t, hctx_t, hctx_np = self._build_dev_inputs()
-            with torch.no_grad():
-                a, lp, v, pk, sp, pm = model.act(
-                    x, mask, spec_t, hctx_t, hctx_np, amp=self.amp, pick_fn=self.net.pick_roll
-                )
-
-            behav_lp = lp
             pre_mask_np = self._info["action_mask"]
             pre_obs_np = self.env.obs_buffer
+            if self.macro_temp > 1.0 and sc_off >= 0:
+                is_macro = (
+                    (pre_obs_np[:, sc_off + 0] > 0.5)
+                    | (pre_obs_np[:, sc_off + 3] > 0.5)
+                    | (pre_obs_np[:, sc_off + 4 : sc_off + 9].max(axis=1) > 0.5)
+                )
+                temp_t = torch.where(
+                    torch.from_numpy(is_macro).to(self.dev),
+                    float(self.macro_temp),
+                    1.0,
+                )
+                with torch.no_grad():
+                    a, lp, v, pk, sp, pm, behav_lp = model.act(
+                        x,
+                        mask,
+                        spec_t,
+                        hctx_t,
+                        hctx_np,
+                        amp=self.amp,
+                        pick_fn=self.net.pick_roll,
+                        action_temp=temp_t,
+                        return_behav_lp=True,
+                    )
+            else:
+                with torch.no_grad():
+                    a, lp, v, pk, sp, pm = model.act(
+                        x, mask, spec_t, hctx_t, hctx_np, amp=self.amp, pick_fn=self.net.pick_roll
+                    )
+                behav_lp = lp
             bs_can_skip = pre_mask_np[:, _SKIP_BLIND_ID] & pre_mask_np[:, _SELECT_BLIND_ID]
             if bs_can_skip.any():
                 skip_opps += int(bs_can_skip.sum())

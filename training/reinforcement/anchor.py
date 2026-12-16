@@ -27,12 +27,14 @@ class AnchorPolicy:
         dev: torch.device,
         *,
         len_buckets: int = 4,
+        multi_glob_tokens: bool | None = None,
     ) -> None:
         net = build_policy(
             groups,
             dev,
             weights=weights_path,
             len_buckets=len_buckets,
+            multi_glob_tokens=multi_glob_tokens,
             compile_model=False,
         )
         self.model = net.model
@@ -83,7 +85,7 @@ class AnchorPolicy:
                 pick_fn=pick_fn or self.pick_fn,
                 return_extras=False,
             )
-        delta = (ref_lp.float() - cur_lp.float()).clamp(-10.0, 10.0)
+        delta = (ref_lp.float() - cur_lp.float()).clamp(-3.0, 3.0)
         kl_vec = delta.exp() - 1.0 - delta
         kl_mean = kl_vec.mean()
         return kl_mean, float(kl_mean.detach().item())

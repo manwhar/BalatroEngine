@@ -5,6 +5,7 @@
 //! observation of 8282 floats.
 
 mod deckfix;
+mod discard_preview;
 mod hand_eval;
 mod ids;
 mod macro_ctx;
