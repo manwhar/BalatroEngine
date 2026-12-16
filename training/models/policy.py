@@ -182,6 +182,10 @@ class Policy(nn.Module):
         self.blind = nn.Embedding(N_BLIND + 1, d)
         self.boss = nn.Embedding(N_BLIND + 1, d)
         self.tag = nn.Embedding(N_TAG + 1, d)
+        self.big_tag_delta = nn.Embedding(N_TAG + 1, d)
+        nn.init.zeros_(self.big_tag_delta.weight)
+        self.tag_hand_emb = nn.Embedding(13, d)
+        nn.init.zeros_(self.tag_hand_emb.weight)
         n_hist = 16 * 6 + N_CENTER + 1 + 6 + 6 + 2
         self.deck = nn.Sequential(nn.Linear(n_hist, 2 * d), nn.GELU(), nn.Linear(2 * d, d))
         self.readout = nn.Parameter(torch.zeros(d))
@@ -263,6 +267,10 @@ class Policy(nn.Module):
         self.count_emb = nn.Embedding(17, d)
         self.hand_emb = nn.Embedding(13, d)
         nn.init.zeros_(self.hand_emb.weight)
+        self.pick_step_emb = nn.Embedding(6, d)
+        nn.init.zeros_(self.pick_step_emb.weight)
+        self.pick_pos_gate = nn.Embedding(5, d)
+        nn.init.zeros_(self.pick_pos_gate.weight)
         self.jmove_gate = nn.Linear(d, 1)
         nn.init.zeros_(self.jmove_gate.weight)
         nn.init.zeros_(self.jmove_gate.bias)
@@ -352,7 +360,7 @@ class Policy(nn.Module):
         f_cards = x[:, self.card_off : self.card_off + self.card_rows * self.cf].reshape(
             bsz, self.card_rows, self.cf
         )
-        n = 4 + (f_cards[..., 0] > 0).sum(1) + (self.part(x, "tags")[..., 0].long() > 0).sum(1)
+        n = self.prefix_tokens + (f_cards[..., 0] > 0).sum(1) + (self.part(x, "tags")[..., 0].long() > 0).sum(1)
         fdeck = self.part(x, "deck")
         ids_d = fdeck.long()
         n = n + ((fdeck[..., 0] > 0) & ((ids_d[..., 1] != C_BASE) | (ids_d[..., 4] > 0) | (ids_d[..., 5] > 0))).sum(1)
@@ -451,6 +459,7 @@ class Policy(nn.Module):
             + self.boss(sc[:, 27].long().clamp(0, N_BLIND))
             + self.tag(bt[:, 0].clamp(0, N_TAG))
             + self.tag(bt[:, 1].clamp(0, N_TAG))
+            + self.big_tag_delta(bt[:, 1].clamp(0, N_TAG))
             + self.boss(bt[:, 2].clamp(0, N_BLIND))
         )
         if self.deck_emb is not None and self.stake_emb is not None:
@@ -462,7 +471,9 @@ class Policy(nn.Module):
         deck = self.deck(self.deck_counts(fdeck, keep=~special))
         f_cards = x[:, self.card_off : self.card_off + self.card_rows * self.cf].reshape(bsz, self.card_rows, self.cf)
         cm = f_cards[..., 0] > 0
-        tg = self.part(x, "tags")[..., 0].long()
+        tg_raw = self.part(x, "tags")
+        tg = tg_raw[..., 0].long()
+        tg_hand = tg_raw[..., 1].long()
         tm = tg > 0
         keep = torch.cat([torch.ones(bsz, self.prefix_tokens, dtype=torch.bool, device=x.device), cm, tm, special], dim=1)
         all_cards = torch.cat([f_cards, fdeck], dim=1)
@@ -511,7 +522,12 @@ class Policy(nn.Module):
             is_card_tok = sub < self.card_rows
             ct = ct + ec_bias.gather(1, c_idx.clamp(max=self.card_rows - 1)[..., None].expand(-1, -1, self.d)) * is_card_tok[..., None]
         t_idx = (sub - self.card_rows).clamp(0, tg.shape[1] - 1)
-        tt = self.tag(tg.gather(1, t_idx).clamp(0, N_TAG)) + self.group.weight[len(CARD_GROUPS) + 1]
+        th = tg_hand.gather(1, t_idx)
+        tt = (
+            self.tag(tg.gather(1, t_idx).clamp(0, N_TAG))
+            + self.tag_hand_emb(th.clamp(0, 12))
+            + self.group.weight[len(CARD_GROUPS) + 1]
+        )
         ct = torch.where(is_tag[..., None], tt, ct)
 
         seq = torch.cat([self.readout.expand(bsz, -1)[:, None], glob_toks, blind[:, None], deck[:, None], ct], dim=1)
@@ -656,10 +672,14 @@ class Policy(nn.Module):
             chosen = torch.zeros(bsz, 5, MAX_HAND, dtype=torch.bool, device=dev)
             chosen[:, 1:] = oh[:, :-1].cumsum(1) > 0
             count = is_card.long().cumsum(1) - is_card.long()
-            picked_h = items_h.gather(1, cc[..., None].expand(-1, -1, items_h.shape[2])) * is_card[..., None]
+            picked_h = (
+                items_h.gather(1, cc[..., None].expand(-1, -1, items_h.shape[2]))
+                * (1.0 + self.pick_pos_gate.weight[None, :5, :])
+                * is_card[..., None]
+            )
             cond = torch.zeros_like(picked_h)
             cond[:, 1:] = picked_h[:, :-1].cumsum(1)
-            q = q0[:, None, :] + self.sel_cond(cond)
+            q = q0[:, None, :] + self.sel_cond(cond) + self.pick_step_emb.weight[None, :5, :]
             if hand_info is not None:
                 r_idx, s_idx, wild, need, ff_sc = self._prep_hand_info(hand_info)
                 prep4 = (
@@ -729,7 +749,7 @@ class Policy(nn.Module):
         n_live = torch.zeros(bsz, device=dev)
         rec = []
         for k in range(5):
-            q = q0 + self.sel_cond(cond)
+            q = q0 + self.sel_cond(cond) + self.pick_step_emb.weight[k]
             if prep is not None:
                 he = self.hand_emb.weight[12] if k == 0 else self.hand_emb(self._eval_hand(chosen, prep))
                 q = q + he * use_he[:, None]
@@ -755,7 +775,11 @@ class Policy(nn.Module):
                 cc = c.clamp(max=MAX_HAND - 1)
                 chosen = chosen | (F.one_hot(cc, MAX_HAND).bool() & card[:, None])
                 count = count + card.long()
-                cond = cond + items_h.gather(1, cc[:, None, None].expand(-1, 1, items_h.shape[2])).squeeze(1) * card[:, None]
+                cond = cond + (
+                    items_h.gather(1, cc[:, None, None].expand(-1, 1, items_h.shape[2])).squeeze(1)
+                    * (1.0 + self.pick_pos_gate.weight[k])
+                    * card[:, None]
+                )
                 done = done | (c == MAX_HAND)
         if record:
             return torch.stack(outs, 1), lp_sum, ent_sum / n_live.clamp(min=1), torch.stack(rec, 1)

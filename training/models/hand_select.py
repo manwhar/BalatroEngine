@@ -250,5 +250,5 @@ def verb_targets(sel_verbs: list[str] | tuple[str, ...]) -> tuple[list[int], lis
     for name in sel_verbs:
         h = HS_ANY if name == "PLAY" else PLAY_HAND_ACTIONS.index(name) if name in PLAY_HAND_ACTIONS else -1
         ht.append(h)
-        he.append(h >= 0 or name == "DISCARD")
+        he.append(h >= 0)
     return ht, he

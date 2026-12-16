@@ -246,6 +246,10 @@ def load_checkpoint(
         "v_dist.",
         "aux.",
         "v.",
+        "big_tag_delta.",
+        "tag_hand_emb.",
+        "pick_step_emb.",
+        "pick_pos_gate.",
     )
     bad_missing = [k for k in missing if not k.startswith(allowed_missing_prefixes)]
     if bad_missing:

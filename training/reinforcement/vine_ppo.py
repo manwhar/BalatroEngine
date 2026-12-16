@@ -90,7 +90,7 @@ class VinePPOConfig:
     main_envs: int = 96
     branch_envs: int = 1024
     env_threads: int = 16
-    max_ep_steps: int = 750
+    max_ep_steps: int = 2000
 
     max_branch_ante: int = 6
     max_probes_per_game: int = 8
@@ -113,13 +113,13 @@ class VinePPOConfig:
     macro_anchor_kl_coef: float = -1.0
     combat_anchor_kl_coef: float = -1.0
     macro_anchor_refresh_cycles: int = 0
-    pg_mix_alpha: float = 0.15
+    pg_mix_alpha: float = 0.0
     solver_distill_coef: float = 0.0
 
     # Optimization
     lr: float = 1.5e-5
     lr_min: float = 5e-6
-    actor_epochs: int = 3
+    actor_epochs: int = 1
     critic_lr: float = 2e-4
     critic_lr_min: float = 5e-5
     critic_epochs: int = 6
@@ -304,33 +304,19 @@ def _build_macro_arms(
     if bu_action >= 0:
         _pin(int(bu_action))
 
-    # Composite SELL_JOKER_i -> BUY_j arm when joker slots are capped
-    if state_name == "Shop" and len(chosen_specs) < max_arms + 1:
-        sells = [ai for ai in legal_list if _SELL_JOKER_START <= ai < _SELL_JOKER_END]
-        buys = [ai for ai in legal_list if _BUY_START <= ai < _BUY_END]
-        if sells and buys and len(sells) >= 4:
-            s_top = max(sells, key=lambda a: float(root_lp[a]))
-            b_top = max(buys, key=lambda a: float(root_lp[a]))
-            for rep_i in range(len(chosen_specs) - 1, -1, -1):
-                old_a, old_b = chosen_specs[rep_i]
-                if old_a not in pinned_ids and old_b is None:
-                    chosen_ids.discard(old_a)
-                    chosen_specs[rep_i] = (s_top, b_top)
-                    break
-            else:
-                if len(chosen_specs) < max_arms + 1:
-                    chosen_specs.append((s_top, b_top))
-
     probs = np.exp(root_lp - float(np.max(root_lp)))
     out: list[tuple[int, int | None, _ProbeArm]] = []
     seen_acts: set[int] = set()
     for a1, a2 in chosen_specs:
-        if a1 in seen_acts and a2 is None:
+        if a1 in seen_acts:
             continue
         res = _step_to_child(snap, a1, net, dev, amp=amp, follow_up_action=a2)
         if res is None:
             continue
         c_env, c_obs, c_done, c_won = res
+        if c_done:
+            c_env.close()
+            continue
         seen_acts.add(a1)
         out.append(
             (
@@ -341,7 +327,7 @@ def _build_macro_arms(
                     child_env=c_env,
                     child_obs=c_obs,
                     prior_prob=float(probs[a1]),
-                    is_composite_sell_buy=(a2 is not None),
+                    is_composite_sell_buy=False,
                 ),
             )
         )
@@ -538,6 +524,12 @@ def _collect_vine_cycle(
             main_vec.apply_combat_solver(exec_a, exec_pk, None, full_combat=False, fast_guard=cfg.fast_guard)
 
             overrode = (exec_a != a_np) | np.any(exec_pk != pk_np, axis=1)
+            need_combat_anch = bool(cfg.anchor_weights) and (
+                cfg.combat_anchor_kl_coef > 0.0
+                or (cfg.combat_anchor_kl_coef < 0.0 and cfg.anchor_kl_coef > 0.0)
+            )
+            asp_np = asp_t.cpu().numpy() if need_combat_anch else None
+            pm_np = pm_t.cpu().numpy() if need_combat_anch else None
             if bool(overrode.any()) and cfg.solver_distill_coef > 0.0 and len(distill_samples) < 4096:
                 solver_overrides += int(overrode.sum())
                 for si in np.flatnonzero(overrode):
@@ -581,12 +573,24 @@ def _collect_vine_cycle(
                 legal_m = info_m["action_mask"][si]
                 if int(legal_m.sum()) < 2:
                     continue
-                need_combat_anch = bool(cfg.anchor_weights) and (
-                    cfg.combat_anchor_kl_coef > 0.0
-                    or (cfg.combat_anchor_kl_coef < 0.0 and cfg.anchor_kl_coef > 0.0)
-                )
                 if need_combat_anch and st_name == "SelectingHand" and len(combat_samples) < 2048 and float(rng.random()) < 0.08:
-                    combat_samples.append((x_np[si].copy(), legal_m.copy()))
+                    c_act = int(exec_a[si])
+                    c_pk_arr = exec_pk[si].astype(np.int64).copy()
+                    if bool(overrode[si]):
+                        c_pks = [int(p) for p in c_pk_arr if int(p) >= 0]
+                        c_sp, c_pm = compute_pick_masks(
+                            model.sel_vmap.cpu(),
+                            model.sel_ht.cpu(),
+                            c_act,
+                            c_pks,
+                            main_vec._specs[si],
+                            main_vec._hctx[si],
+                        )
+                    else:
+                        assert asp_np is not None and pm_np is not None
+                        c_sp = asp_np[si].astype(np.int64).copy()
+                        c_pm = pm_np[si].astype(np.int32).copy()
+                    combat_samples.append((x_np[si].copy(), legal_m.copy(), c_act, c_sp, c_pk_arr, c_pm))
                 if probes_created >= n_target or ante > cfg.max_branch_ante:
                     continue
                 if st_name not in ("Shop", "BlindSelect") and not st_name.endswith("Pack"):
@@ -993,10 +997,12 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
                         ratio = (lp_cur - lp0_t).clamp(-4.0, 4.0).exp()
                         pi_sub = F.softmax(lp0_t, dim=0)
                         w_sub = (1.0 - alpha_mix) * pi_sub + (alpha_mix / float(len(a_ids)))
+                        p_cov = lp0_t.exp().sum().clamp(max=1.0)
+                        w_eff = p_cov * w_sub
                         v_bar = (w_sub * q_t).sum()
-                        adv_arms = q_t - v_bar  # sum(w_sub * adv_arms) == 0 -> zero mass leak to unprobed actions!
-                        s1 = w_sub * ratio * adv_arms
-                        s2 = w_sub * ratio.clamp(1.0 - cfg.ppo_clip, 1.0 + cfg.ppo_clip) * adv_arms
+                        adv_arms = q_t - v_bar  # sum(w_eff * adv_arms) == 0 -> zero mass leak to unprobed actions!
+                        s1 = w_eff * ratio * adv_arms
+                        s2 = w_eff * ratio.clamp(1.0 - cfg.ppo_clip, 1.0 + cfg.ppo_clip) * adv_arms
                         pg_terms.append(-torch.minimum(s1, s2).sum())
                         # Optional BU Q-filter: apply BU KL only if Q(s, a_BU) >= best non-BU arm - 0.01
                         if cfg.bu_q_filter and r.bu_act_idx >= 0:
@@ -1030,10 +1036,22 @@ def train_vine_ppo(cfg: VinePPOConfig) -> dict[str, Any]:
                             cb_idx = rng.choice(len(combat_rows), size=n_cb, replace=False) if len(combat_rows) > n_cb else np.arange(len(combat_rows))
                             cx = torch.from_numpy(np.stack([combat_rows[int(j)][0] for j in cb_idx])).to(dev)
                             cm = torch.from_numpy(np.stack([combat_rows[int(j)][1] for j in cb_idx])).to(dev)
+                            ca = torch.tensor([combat_rows[int(j)][2] for j in cb_idx], device=dev, dtype=torch.long)
+                            csp = torch.from_numpy(np.stack([combat_rows[int(j)][3] for j in cb_idx])).to(dev, dtype=torch.long)
+                            cpk = torch.from_numpy(np.stack([combat_rows[int(j)][4] for j in cb_idx])).to(dev, dtype=torch.long)
+                            cpm = torch.from_numpy(np.stack([combat_rows[int(j)][5] for j in cb_idx])).to(dev, dtype=torch.int32)
                             with torch.autocast("cuda", torch.bfloat16, enabled=amp):
                                 cout = model(cx, extra=True)
                                 clp, _ = model.action_dist(cout[0], cout[3], cm)
-                            akl_c, akl_cv = rl_anchor.action_kl(cx, cm, clp.float(), amp=amp)
+                            akl_c_act, akl_cv_act = rl_anchor.action_kl(cx, cm, clp.float(), amp=amp)
+                            cur_jlp, _, _ = model.evaluate_actions(
+                                cx, cm, ca, csp, cpk, cpm, amp=amp, pick_fn=net.pick_train, return_extras=False
+                            )
+                            akl_c_j, akl_cv_j = rl_anchor.kl_penalty(
+                                cx, cm, ca, csp, cpk, cpm, cur_jlp, amp=amp, pick_fn=net.pick_train
+                            )
+                            akl_c = 0.5 * (akl_c_act + akl_c_j)
+                            akl_cv = 0.5 * (akl_cv_act + akl_cv_j)
                             combat_anchor_kl_vals.append(akl_cv)
                             active_kls.append(akl_cv)
                         if (not split_kl) and (not combat_rows) and (akl_m is not None) and cfg.anchor_kl_coef > 0.0:
@@ -1283,6 +1301,7 @@ def parse_args(argv: list[str] | None = None) -> VinePPOConfig:
     p.add_argument("--main-envs", type=int, default=96)
     p.add_argument("--branch-envs", type=int, default=1024)
     p.add_argument("--env-threads", type=int, default=16)
+    p.add_argument("--max-ep-steps", type=int, default=2000)
     p.add_argument("--max-branch-ante", type=int, default=6)
     p.add_argument("--max-probes-per-game", type=int, default=8)
     p.add_argument("--arms-per-probe", type=int, default=4)
@@ -1302,11 +1321,11 @@ def parse_args(argv: list[str] | None = None) -> VinePPOConfig:
     p.add_argument("--macro-anchor-kl-coef", type=float, default=-1.0)
     p.add_argument("--combat-anchor-kl-coef", type=float, default=-1.0)
     p.add_argument("--macro-anchor-refresh-cycles", type=int, default=0)
-    p.add_argument("--pg-mix-alpha", type=float, default=0.15)
+    p.add_argument("--pg-mix-alpha", type=float, default=0.0)
     p.add_argument("--solver-distill-coef", type=float, default=0.0)
     p.add_argument("--lr", type=float, default=1.5e-5)
     p.add_argument("--lr-min", type=float, default=5e-6)
-    p.add_argument("--actor-epochs", type=int, default=3)
+    p.add_argument("--actor-epochs", type=int, default=1)
     p.add_argument("--critic-lr", type=float, default=2e-4)
     p.add_argument("--critic-lr-min", type=float, default=5e-5)
     p.add_argument("--critic-epochs", type=int, default=6)
@@ -1338,6 +1357,7 @@ def parse_args(argv: list[str] | None = None) -> VinePPOConfig:
         main_envs=ns.main_envs,
         branch_envs=ns.branch_envs,
         env_threads=ns.env_threads,
+        max_ep_steps=ns.max_ep_steps,
         max_branch_ante=ns.max_branch_ante,
         max_probes_per_game=ns.max_probes_per_game,
         arms_per_probe=ns.arms_per_probe,
