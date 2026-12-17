@@ -17,7 +17,7 @@ from ..sim.env import ACTIONS, IDS, SEL_FEATURES, SEL_VERBS
 from . import hand_select as HS
 from . import speed as SP
 from .critic import AuxiliaryHeads, CrossFittedCriticEnsemble, HLGaussValueHead, make_hl_gauss_head
-from .layers import FastEncoder, FastEncoderLayer, ZeroLinear, pad_inputs, symlog
+from .layers import FastEncoder, FastEncoderLayer, GatedLoRA, ZeroLinear, pad_inputs, symlog
 from .tactical import (
     RUN_HISTORY_FEATURES,
     DiscardEncoder,
@@ -145,6 +145,7 @@ class Policy(nn.Module):
         aux_version: int = 1,
         critic_folds: int = 0,
         multi_glob_tokens: bool = False,
+        macro_lora_rank: int = 0,
     ):
         super().__init__()
         self.d = d
@@ -154,6 +155,7 @@ class Policy(nn.Module):
         self.aux_version = int(aux_version)
         self.n_critic_folds = int(critic_folds) if int(critic_folds) >= 2 else 0
         self.multi_glob_tokens = bool(multi_glob_tokens)
+        self.macro_lora_rank = max(0, int(macro_lora_rank))
         self.prefix_tokens = 7 if self.multi_glob_tokens else 4
         self.actions, self.sel_verbs = ACTIONS, SEL_VERBS
         self.deck_emb = nn.Embedding(20, d) if deck_emb else None
@@ -196,7 +198,7 @@ class Policy(nn.Module):
         n_hist = 16 * 6 + N_CENTER + 1 + 6 + 6 + 2
         self.deck = nn.Sequential(nn.Linear(n_hist, 2 * d), nn.GELU(), nn.Linear(2 * d, d))
         self.readout = nn.Parameter(torch.zeros(d))
-        self.enc = FastEncoder(FastEncoderLayer(d, heads), layers)
+        self.enc = FastEncoder(FastEncoderLayer(d, heads, lora_rank=self.macro_lora_rank), layers)
         self.norm = nn.LayerNorm(d)
 
         verb, slot, glob = action_table(self.actions)
@@ -205,6 +207,8 @@ class Policy(nn.Module):
         self.n_glob_act = len(glob)
         self.verb_head = nn.Linear(d, len(VERBS))
         self.glob_head = nn.Linear(d, self.n_glob_act)
+        self.verb_lora = GatedLoRA(d, len(VERBS), self.macro_lora_rank) if self.macro_lora_rank > 0 else None
+        self.glob_act_lora = GatedLoRA(d, self.n_glob_act, self.macro_lora_rank) if self.macro_lora_rank > 0 else None
         if self.critic_type in ("hl_gauss", "hl_gauss_pwin"):
             self.v = None
             self.v_dist: HLGaussValueHead | None = make_hl_gauss_head(d, self.critic_type)
@@ -574,16 +578,29 @@ class Policy(nn.Module):
         seq = torch.cat([self.readout.expand(bsz, -1)[:, None], glob_toks, blind[:, None], deck[:, None], ct], dim=1)
         pad = ~keep
         use_folds = bool(return_folds and self.critic_folds is not None)
+        macro_gate = (
+            ((sc[:, 0] > 0.5) | (sc[:, 3] > 0.5) | (sc[:, 4:9].max(dim=1).values > 0.5))
+            if self.macro_lora_rank > 0
+            else None
+        )
+        has_macro_gate = macro_gate is not None and bool(macro_gate.any())
         if use_folds:
-            h_raw, h_mid = self.enc(seq, src_key_padding_mask=pad, return_mid=True)
+            h_raw, h_mid = self.enc(seq, src_key_padding_mask=pad, return_mid=True, macro_gate=macro_gate)
             h = self.norm(h_raw)
         else:
             h_mid = None
-            h = self.norm(self.enc(seq, src_key_padding_mask=pad))
+            h = self.norm(self.enc(seq, src_key_padding_mask=pad, macro_gate=macro_gate))
         ro = h[:, 0]
         verb_logits = self.verb_head(h)
+        if self.verb_lora is not None and has_macro_gate:
+            assert macro_gate is not None
+            verb_logits = verb_logits + macro_gate.to(verb_logits.dtype)[:, None, None] * self.verb_lora(h)
         card = verb_logits[torch.arange(bsz, device=x.device)[:, None], tok, self.verb.clamp(min=0)]
-        glob_l = self.glob_head(ro)[:, self.aslot.clamp(max=self.n_glob_act - 1)]
+        glob_act = self.glob_head(ro)
+        if self.glob_act_lora is not None and has_macro_gate:
+            assert macro_gate is not None
+            glob_act = glob_act + macro_gate.to(glob_act.dtype)[:, None] * self.glob_act_lora(ro)
+        glob_l = glob_act[:, self.aslot.clamp(max=self.n_glob_act - 1)]
         logits = torch.where(self.verb >= 0, card, glob_l)
         if self.tactical is not None and pp_tact is not None and tc_tact is not None:
             logits = self.tactical.apply_action_bias(logits, pp_tact, tc_tact)

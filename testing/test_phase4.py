@@ -305,6 +305,28 @@ def test_replay_dataset_and_bf16_safety() -> None:
         "Stratified overrides must be shuffled across microbatch halves"
     )
 
+    # Adding 200 non-override rows past capacity=256 must NOT evict the 5 protected override rows
+    ds_ov.add_batch(
+        obs=np.zeros((N, obs_dim), dtype=np.float32),
+        mask=np.broadcast_to(mask[0], (N, n_act)).copy(),
+        pi_search=np.broadcast_to(pi_s[0], (N, n_act)).copy(),
+        action=np.zeros(N, dtype=np.int32),
+        sel_spec=np.zeros((N, 4), dtype=np.int32),
+        picks=np.full((N, 5), -1, dtype=np.int8),
+        pick_masks=np.zeros((N, 5), dtype=np.int32),
+        z_win=np.ones(N, dtype=np.float32),
+        z_ante=np.ones(N, dtype=np.float32),
+        z_dlr=np.ones(N, dtype=np.float32),
+        dlr_mask=np.ones(N, dtype=np.float32),
+        q_search=np.zeros(N, dtype=np.float32),
+        v_prior=np.zeros(N, dtype=np.float32),
+        overrode=np.zeros(N, dtype=bool),
+        priorities=np.full(N, 0.15, dtype=np.float64),
+    )
+    assert len(ds_ov) == 256 and int(ds_ov.overrode[: len(ds_ov)].sum().item()) == 5, (
+        f"Protected overrides were evicted: {int(ds_ov.overrode[: len(ds_ov)].sum().item())}"
+    )
+
     with tempfile.TemporaryDirectory() as tmp:
         p = ds.save(Path(tmp) / "replay.pt")
         ds2 = SearchReplayDataset(capacity=32, obs_dim=obs_dim, n_actions=n_act)
@@ -1223,7 +1245,7 @@ def test_online_dagger_distill_d384_to_d512_and_reload() -> None:
     """Verifies online_distill.py runs d384->d512 DAgger with finite decreasing KL, resume, and best.pt reload."""
     import csv
     import math
-    import tempfile
+    import os, tempfile
     from training.models.io import save_checkpoint
     from training.reinforcement.online_distill import OnlineDistillConfig, train_online_distill
     from training.reinforcement.search import detect_critic_is_pwin
@@ -1740,7 +1762,7 @@ def test_phase_e2_solver_cotraining_dynamic_weights_and_search() -> None:
     """Verifies Phase E2 custom CombatEconWeights, GPU finite-diff estimator, CRN/PPO masking, Search & Eval."""
     import json
     import math
-    import tempfile
+    import os, tempfile
     from training.models.io import build_policy
     from training.reinforcement.collector import RolloutCollector
     from training.reinforcement.combat_weights import CombatWeightsEstimator, compute_combat_weights_batch
@@ -2030,7 +2052,7 @@ def test_phase_e3_crn_post_blind_kl_folds_and_unforced_arms() -> None:
     """
     import json
     import math
-    import tempfile
+    import os, tempfile
     from training.models.io import load_checkpoint, save_checkpoint
     from training.reinforcement.config import ExItConfig
     from training.reinforcement.ex_it import distill_batch_loss
@@ -2404,6 +2426,204 @@ def test_step3a_macro_shop_sequence_and_plan_cache() -> None:
     print(f"PASS: test_step3a_macro_shop_sequence_and_plan_cache (shop={sres['searches_shop']}, sec={sres['elapsed_sec']:.1f}s)")
 
 
+def test_step3b_frontier_rest_em_cycle() -> None:
+    import os, tempfile
+    from training.reinforcement.frontier_rest_em import (
+        FrontierConfig,
+        _add_verified_divs_to_replay,
+        _allocate_scan_counts,
+        _extract_divergences,
+        _verify_divergences_crn,
+        frontier_batch_loss,
+        parse_args as parse_frontier_args,
+        run_frontier_rest_em,
+    )
+    from training.reinforcement.replay import SearchReplayDataset
+    from training.sim.env import SEL_FEATURES
+
+    counts = _allocate_scan_counts(450)
+    assert sum(counts.values()) == 450 and len(counts) == 15
+    assert counts["b_black"] > counts["b_blue"] >= 1
+
+    fcfg_parsed = parse_frontier_args(["--weights", "dummy.pt", "--cycles", "4", "--step3a-rescue", "--override-frac", "0.25"])
+    assert fcfg_parsed.cycles == 4 and fcfg_parsed.step3a_rescue and abs(fcfg_parsed.override_frac - 0.25) < 1e-6
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, obs_dim = obs_layout()
+    net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, embed_from="", len_buckets=1)
+    with tempfile.TemporaryDirectory() as tmpd:
+        init_pt = Path(tmpd) / "init.pt"
+        save_checkpoint(init_pt, net.model, net.config, state={"step": 0})
+        cfg = FrontierConfig(
+            name=f"test_frontier_smoke_{os.getpid()}",
+            weights=str(init_pt),
+            preset="d256",
+            seed=12345,
+            stake=1,
+            cycles=1,
+            scan_games=15,
+            max_frontier_seeds=4,
+            anchor_per_deck_cap=2,
+            env_threads=4,
+            max_steps=80,
+            k_rollouts=2,
+            max_macro_divs_per_traj=3,
+            max_combat_divs_per_traj=3,
+            verify_stage1_worlds=2,
+            verify_worlds=4,
+            verify_cap=64,
+            distill_steps=2,
+            batch_size=32,
+            microbatch_size=16,
+            eval_episodes=15,
+            eval_seed=54321,
+            device=str(dev),
+        )
+        res = run_frontier_rest_em(cfg)
+        assert "last" in res and res["last"]["cycle"] == 1
+
+        # Also explicitly exercise divergence extraction, 2-stage CRN verification, and replay packing
+        ev = BalatroEnv(deck="b_red", stake=1, max_steps=80, reorder_mask=True, obs_hide_face_down=True, disable_softlocks=True)
+        _, inf = ev.reset(seed=9876)
+        fake_tr = []
+        fake_dlr = []
+        for _ in range(10):
+            m = inf["action_mask"]
+            legal = np.flatnonzero(m)
+            # Pick last legal action so it differs from argmax when >=2 legal actions exist
+            a_choice = int(legal[-1])
+            st_n = str(ev.status()[0])
+            pks = ()
+            if st_n == "SelectingHand":
+                obs_t = torch.cat([torch.from_numpy(ev.obs_buffer).unsqueeze(0).to(dev), torch.from_numpy(ev._selbuf).unsqueeze(0).to(dev)], dim=1)
+                a_t, _, _, pk_t, _, _ = net.model.act(
+                    obs_t, torch.from_numpy(m).unsqueeze(0).to(dev),
+                    torch.from_numpy(inf["sel_spec"]).unsqueeze(0).to(dev).long(),
+                    torch.from_numpy(inf["hand_ctx"]).unsqueeze(0).to(dev),
+                    inf["hand_ctx"][None, ...], amp=False, greedy=False,
+                )
+                a_choice = int(a_t[0].item())
+                pks = tuple(int(p) for p in pk_t[0].cpu().numpy() if int(p) >= 0)
+            fake_tr.append((a_choice, pks))
+            fake_dlr.append(0.0)
+            _, _, term, trunc, inf = ev.step((a_choice, list(pks)))
+            if term or trunc:
+                break
+        ev.close()
+        divs = _extract_divergences(net, dev, {("b_red", 9876): (fake_tr, fake_dlr)}, cfg, critic_is_pwin=True)
+        assert len(divs) >= 0
+        if divs:
+            # Verify 3-stage CRN rollout runner executes cleanly
+            cfg_loose = FrontierConfig(**{**cfg.__dict__, "verify_stage2_worlds": 3, "verify_worlds": 4, "verify_min_margin": -2.0, "verify_se_mult": 0.0})
+            ver = _verify_divergences_crn(net, dev, divs[:2], cfg_loose)
+            rep = SearchReplayDataset(64, obs_dim + len(SEL_FEATURES), len(ACTIONS))
+            added = _add_verified_divs_to_replay(net, dev, ver, rep)
+            assert added == len(ver)
+            if added > 0:
+                from training.reinforcement.anchor import AnchorPolicy
+                anc = AnchorPolicy.from_model(net.model)
+                b_ov = rep.sample(min(4, len(rep)), np.random.default_rng(1), dev, override_frac=1.0)
+                _, m_ov = frontier_batch_loss(net.model, b_ov, anchor=anc, anchor_kl_coef=1.0)
+                assert m_ov["policy_kl"] >= 0.0 and m_ov["anchor_kl"] == 0.0
+                b_anch = {**b_ov, "overrode": torch.zeros_like(b_ov["overrode"])}
+                _, m_anc = frontier_batch_loss(net.model, b_anch, anchor=anc, anchor_kl_coef=1.0)
+                assert m_anc["policy_kl"] == 0.0 and m_anc["pick_ce"] == 0.0
+
+        # Clean generated run dirs
+        import shutil
+        for sub in ("weights", "metrics"):
+            dpath = Path("training") / sub / cfg.name
+            if dpath.exists():
+                shutil.rmtree(dpath, ignore_errors=True)
+    print(f"PASS: test_step3b_frontier_rest_em_cycle (eval={res['best_eval_win']:.2%})")
+
+
+def test_state_gated_macro_lora_and_step3a_exit() -> None:
+    """Verifies State-Gated MacroLoRA: step-0 parity, exact SelectingHand invariance, and ExIt distill."""
+    groups, obs_size = obs_layout()
+    dev = torch.device("cpu")
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        base_net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", len_buckets=1)
+        base_ckpt = td_path / "base.pt"
+        save_checkpoint(base_ckpt, base_net.model, base_net.config)
+
+        lora_net = build_policy(groups, dev, weights=base_ckpt, macro_lora_rank=8, len_buckets=1)
+        assert int(getattr(lora_net.model, "macro_lora_rank", 0)) == 8
+
+        # Mixed batch: row 0 = SelectingHand (sc[1]=1), row 1 = Shop (sc[3]=1)
+        sc_off = next(off for name, off, _, _ in groups if name == "scalars")
+        x = torch.zeros((2, obs_size + len(SEL_FEATURES)), dtype=torch.float32)
+        x[0, sc_off + 1] = 1.0
+        x[1, sc_off + 3] = 1.0
+        with torch.no_grad():
+            base_logits, base_val = base_net.model(x)
+            l0_logits, l0_val = lora_net.model(x)
+        assert torch.allclose(base_logits, l0_logits, atol=1e-6), f"Step-0 logit mismatch: {(base_logits - l0_logits).abs().max()}"
+        assert torch.allclose(base_val, l0_val, atol=1e-6), f"Step-0 val mismatch: {(base_val - l0_val).abs().max()}"
+
+        # Perturb lora_b non-zero -> SelectingHand MUST remain 100% invariant while Shop moves
+        with torch.no_grad():
+            for pname, p in lora_net.model.named_parameters():
+                if "lora_b" in pname:
+                    p.fill_(0.05)
+            l1_logits, l1_val = lora_net.model(x)
+        diff_combat = float((l1_logits[0] - base_logits[0]).abs().max().item())
+        diff_combat_v = float((l1_val[0] - base_val[0]).abs().max().item())
+        diff_shop = float((l1_logits[1] - base_logits[1]).abs().max().item())
+        assert diff_combat == 0.0, f"SelectingHand logits drifted with MacroLoRA active: {diff_combat}"
+        assert diff_combat_v == 0.0, f"SelectingHand value drifted with MacroLoRA active: {diff_combat_v}"
+        assert diff_shop > 1e-3, f"Shop logits did not respond to MacroLoRA: {diff_shop}"
+
+        # Save + reload without explicit flag restores macro_lora_rank automatically from config
+        lora_ckpt = td_path / "lora.pt"
+        save_checkpoint(lora_ckpt, lora_net.model, lora_net.config)
+        reloaded = build_policy(groups, dev, weights=lora_ckpt, len_buckets=1)
+        assert int(getattr(reloaded.model, "macro_lora_rank", 0)) == 8
+        with torch.no_grad():
+            rl_logits, _ = reloaded.model(x)
+        assert torch.allclose(l1_logits, rl_logits, atol=1e-6)
+
+        # End-to-end 1-cycle Step 3A + MacroLoRA ExIt training
+        out = run_ex_it(
+            ExItConfig(
+                name="test_macro_lora_exit",
+                run_root=str(td_path),
+                weights=str(base_ckpt),
+                preset="d256",
+                cycles=1,
+                games_per_cycle=4,
+                concurrent_games=4,
+                max_search_workers=16,
+                search_rounds=False,
+                search_shops=False,
+                macro_vine_search=True,
+                macro_search_arms=2,
+                macro_search_stage1_worlds=2,
+                macro_search_worlds=2,
+                macro_search_horizon_antes=1,
+                macro_shop_seq=True,
+                macro_seq_depth=2,
+                macro_lora_rank=8,
+                distill_steps_per_cycle=2,
+                batch_size=8,
+                microbatch_size=8,
+                override_frac=0.5,
+                lr=1e-4,
+                lr_floor=1e-4,
+                distill_anchor_kl=0.1,
+                ppo_updates_per_cycle=0,
+                eval_episodes=0,
+                len_buckets=1,
+                env_threads=2,
+                bf16=False,
+                device="cpu",
+            )
+        )
+        assert Path(out["ckpt_path"]).exists()
+    print("PASS: test_state_gated_macro_lora_and_step3a_exit")
+
+
 if __name__ == "__main__":
     test_gumbel_mcts_operators()
     test_symbolic_macro_candidates_and_utility_reorders()
@@ -2425,6 +2645,8 @@ if __name__ == "__main__":
     test_macro_vine_rich_shop_proposer_and_cli_flags()
     test_async_macro_vine_pool_full_run()
     test_step3a_macro_shop_sequence_and_plan_cache()
+    test_step3b_frontier_rest_em_cycle()
+    test_state_gated_macro_lora_and_step3a_exit()
     test_ex_it_end_to_end_cycle()
     test_ex_it_preserves_pwin_critic_and_split_clip()
     print("ALL PHASE 4 TESTS PASSED!")

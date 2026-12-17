@@ -1,0 +1,422 @@
+{
+  "greedy_win": 0.616,
+  "greedy_ci": [
+    0.5911202413520845,
+    0.640287108996516
+  ],
+  "greedy_ante": 7.088666666666667,
+  "greedy_blinds": 20.093333333333334,
+  "greedy_games": 1500,
+  "greedy_per_deck": {
+    "b_red": {
+      "games": 100.0,
+      "wins": 66.0,
+      "win_rate": 0.66,
+      "mean_ante": 7.39,
+      "mean_blinds": 21.08
+    },
+    "b_blue": {
+      "games": 100.0,
+      "wins": 84.0,
+      "win_rate": 0.84,
+      "mean_ante": 8.23,
+      "mean_blinds": 23.32
+    },
+    "b_yellow": {
+      "games": 100.0,
+      "wins": 83.0,
+      "win_rate": 0.83,
+      "mean_ante": 8.23,
+      "mean_blinds": 23.46
+    },
+    "b_green": {
+      "games": 100.0,
+      "wins": 68.0,
+      "win_rate": 0.68,
+      "mean_ante": 7.61,
+      "mean_blinds": 21.5
+    },
+    "b_black": {
+      "games": 100.0,
+      "wins": 28.0,
+      "win_rate": 0.28,
+      "mean_ante": 4.87,
+      "mean_blinds": 13.71
+    },
+    "b_magic": {
+      "games": 100.0,
+      "wins": 69.0,
+      "win_rate": 0.69,
+      "mean_ante": 7.36,
+      "mean_blinds": 20.9
+    },
+    "b_nebula": {
+      "games": 100.0,
+      "wins": 53.0,
+      "win_rate": 0.53,
+      "mean_ante": 6.75,
+      "mean_blinds": 19.2
+    },
+    "b_ghost": {
+      "games": 100.0,
+      "wins": 64.0,
+      "win_rate": 0.64,
+      "mean_ante": 7.3,
+      "mean_blinds": 20.75
+    },
+    "b_abandoned": {
+      "games": 100.0,
+      "wins": 61.0,
+      "win_rate": 0.61,
+      "mean_ante": 6.75,
+      "mean_blinds": 18.8
+    },
+    "b_checkered": {
+      "games": 100.0,
+      "wins": 54.0,
+      "win_rate": 0.54,
+      "mean_ante": 7.13,
+      "mean_blinds": 20.48
+    },
+    "b_zodiac": {
+      "games": 100.0,
+      "wins": 73.0,
+      "win_rate": 0.73,
+      "mean_ante": 7.37,
+      "mean_blinds": 20.7
+    },
+    "b_painted": {
+      "games": 100.0,
+      "wins": 57.0,
+      "win_rate": 0.57,
+      "mean_ante": 7.06,
+      "mean_blinds": 19.97
+    },
+    "b_anaglyph": {
+      "games": 100.0,
+      "wins": 41.0,
+      "win_rate": 0.41,
+      "mean_ante": 5.91,
+      "mean_blinds": 17.01
+    },
+    "b_plasma": {
+      "games": 100.0,
+      "wins": 56.0,
+      "win_rate": 0.56,
+      "mean_ante": 7.17,
+      "mean_blinds": 20.33
+    },
+    "b_erratic": {
+      "games": 100.0,
+      "wins": 67.0,
+      "win_rate": 0.67,
+      "mean_ante": 7.2,
+      "mean_blinds": 20.19
+    }
+  },
+  "greedy_ante_hist": {
+    "b_red": [
+      5,
+      3,
+      7,
+      2,
+      7,
+      4,
+      2,
+      70
+    ],
+    "b_blue": [
+      1,
+      5,
+      0,
+      2,
+      3,
+      3,
+      1,
+      85
+    ],
+    "b_yellow": [
+      1,
+      2,
+      2,
+      2,
+      4,
+      5,
+      1,
+      83
+    ],
+    "b_green": [
+      2,
+      6,
+      4,
+      4,
+      3,
+      4,
+      4,
+      73
+    ],
+    "b_black": [
+      16,
+      16,
+      11,
+      11,
+      7,
+      6,
+      1,
+      32
+    ],
+    "b_magic": [
+      6,
+      4,
+      4,
+      4,
+      8,
+      3,
+      1,
+      70
+    ],
+    "b_nebula": [
+      5,
+      11,
+      5,
+      4,
+      6,
+      7,
+      4,
+      58
+    ],
+    "b_ghost": [
+      2,
+      6,
+      7,
+      3,
+      11,
+      2,
+      0,
+      69
+    ],
+    "b_abandoned": [
+      6,
+      10,
+      8,
+      6,
+      5,
+      2,
+      1,
+      62
+    ],
+    "b_checkered": [
+      0,
+      5,
+      6,
+      6,
+      14,
+      7,
+      1,
+      61
+    ],
+    "b_zodiac": [
+      5,
+      7,
+      7,
+      2,
+      4,
+      2,
+      0,
+      73
+    ],
+    "b_painted": [
+      0,
+      11,
+      3,
+      9,
+      7,
+      3,
+      7,
+      60
+    ],
+    "b_anaglyph": [
+      12,
+      11,
+      8,
+      5,
+      5,
+      9,
+      7,
+      43
+    ],
+    "b_plasma": [
+      0,
+      4,
+      4,
+      9,
+      10,
+      13,
+      3,
+      57
+    ],
+    "b_erratic": [
+      4,
+      9,
+      5,
+      3,
+      8,
+      2,
+      0,
+      69
+    ]
+  },
+  "greedy_loss_ante_hist": {
+    "b_red": [
+      5,
+      3,
+      7,
+      2,
+      7,
+      4,
+      2,
+      4
+    ],
+    "b_blue": [
+      1,
+      5,
+      0,
+      2,
+      3,
+      3,
+      1,
+      1
+    ],
+    "b_yellow": [
+      1,
+      2,
+      2,
+      2,
+      4,
+      5,
+      1,
+      0
+    ],
+    "b_green": [
+      2,
+      6,
+      4,
+      4,
+      3,
+      4,
+      4,
+      5
+    ],
+    "b_black": [
+      16,
+      16,
+      11,
+      11,
+      7,
+      6,
+      1,
+      4
+    ],
+    "b_magic": [
+      6,
+      4,
+      4,
+      4,
+      8,
+      3,
+      1,
+      1
+    ],
+    "b_nebula": [
+      5,
+      11,
+      5,
+      4,
+      6,
+      7,
+      4,
+      5
+    ],
+    "b_ghost": [
+      2,
+      6,
+      7,
+      3,
+      11,
+      2,
+      0,
+      5
+    ],
+    "b_abandoned": [
+      6,
+      10,
+      8,
+      6,
+      5,
+      2,
+      1,
+      1
+    ],
+    "b_checkered": [
+      0,
+      5,
+      6,
+      6,
+      14,
+      7,
+      1,
+      7
+    ],
+    "b_zodiac": [
+      5,
+      7,
+      7,
+      2,
+      4,
+      2,
+      0,
+      0
+    ],
+    "b_painted": [
+      0,
+      11,
+      3,
+      9,
+      7,
+      3,
+      7,
+      3
+    ],
+    "b_anaglyph": [
+      12,
+      11,
+      8,
+      5,
+      5,
+      9,
+      7,
+      2
+    ],
+    "b_plasma": [
+      0,
+      4,
+      4,
+      9,
+      10,
+      13,
+      3,
+      1
+    ],
+    "b_erratic": [
+      4,
+      9,
+      5,
+      3,
+      8,
+      2,
+      0,
+      2
+    ]
+  },
+  "eval_sec": 183.20437385700643
+}

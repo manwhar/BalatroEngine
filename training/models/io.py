@@ -60,6 +60,7 @@ def model_config(
     aux_version: int = 1,
     critic_folds: int = 0,
     multi_glob_tokens: bool = False,
+    macro_lora_rank: int = 0,
 ) -> dict[str, Any]:
     """Returns canonical model config dict stored alongside checkpoints."""
     base = dict(PRESETS[preset])
@@ -75,6 +76,7 @@ def model_config(
         "aux_version": int(aux_version),
         "critic_folds": int(critic_folds) if int(critic_folds) >= 2 else 0,
         "multi_glob_tokens": bool(multi_glob_tokens),
+        "macro_lora_rank": max(0, int(macro_lora_rank)),
     }
 
 
@@ -91,6 +93,7 @@ def make_policy_from_config(mc: dict[str, Any], groups) -> Policy:
         aux_version=int(mc.get("aux_version", 1)),
         critic_folds=int(mc.get("critic_folds", 0)),
         multi_glob_tokens=bool(mc.get("multi_glob_tokens", False)),
+        macro_lora_rank=int(mc.get("macro_lora_rank", 0)),
     )
 
 
@@ -166,6 +169,7 @@ def load_checkpoint(
     aux_version: int | None = None,
     critic_folds: int | None = None,
     multi_glob_tokens: bool | None = None,
+    macro_lora_rank: int | None = None,
 ) -> tuple[Policy, dict[str, Any], dict[str, Any]]:
     """Loads `Policy`, model config, and raw checkpoint payload from a `.pt` file or run dir.
 
@@ -208,6 +212,11 @@ def load_checkpoint(
         mc["multi_glob_tokens"] = bool(multi_glob_tokens)
     else:
         mc.setdefault("multi_glob_tokens", src_multi_glob)
+    src_macro_lora = int(mc.get("macro_lora_rank", 0))
+    if macro_lora_rank is not None:
+        mc["macro_lora_rank"] = max(0, int(macro_lora_rank))
+    else:
+        mc.setdefault("macro_lora_rank", src_macro_lora)
 
     model = make_policy_from_config(mc, groups).to(dev)
     src_sd = ck["model"]
@@ -270,8 +279,15 @@ def load_checkpoint(
         "tag_hand_emb.",
         "pick_step_emb.",
         "pick_pos_gate.",
+        "verb_lora.",
+        "glob_act_lora.",
     )
-    bad_missing = [k for k in missing if not k.startswith(allowed_missing_prefixes)]
+    bad_missing = [
+        k
+        for k in missing
+        if not k.startswith(allowed_missing_prefixes)
+        and "_lora." not in k
+    ]
     if bad_missing:
         raise RuntimeError(f"Unexpected missing keys loading {p}: {bad_missing}")
     if missing or transferred:
@@ -309,6 +325,7 @@ def build_policy(
     aux_version: int | None = None,
     critic_folds: int | None = None,
     multi_glob_tokens: bool | None = None,
+    macro_lora_rank: int | None = None,
     embed_from: str | Path | None = None,
     weights: str | Path | None = None,
     len_buckets: int = 4,
@@ -327,6 +344,7 @@ def build_policy(
             aux_version=aux_version,
             critic_folds=critic_folds,
             multi_glob_tokens=multi_glob_tokens,
+            macro_lora_rank=macro_lora_rank,
         )
         emb: list[nn.Parameter] = [
             m.weight
@@ -345,6 +363,7 @@ def build_policy(
             aux_version=int(aux_version if aux_version is not None else 1),
             critic_folds=int(critic_folds or 0),
             multi_glob_tokens=bool(multi_glob_tokens) if multi_glob_tokens is not None else False,
+            macro_lora_rank=int(macro_lora_rank or 0),
         )
         model = make_policy_from_config(mc, groups).to(device)
         emb_path = embed_from if embed_from is not None else PRESETS[preset]["embed_from"]

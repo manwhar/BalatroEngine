@@ -71,6 +71,7 @@ def distill_batch_loss(
     anchor_kl_coef: float = 0.0,
     amp: bool = False,
     pick_fn=None,
+    macro_only_actor: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Computes `KL(pi_search || pi_theta) + pick_CE + HL-Gauss(V, z_win) + aux + anchor_KL`."""
     pick_fn = pick_fn or model.pick_cards
@@ -87,6 +88,11 @@ def distill_batch_loss(
     mb_ep_seed = batch.get("ep_seed")
     w = batch["weights"].float()
     am = batch["actor_mask"].float() if "actor_mask" in batch else torch.ones_like(w)
+    if macro_only_actor:
+        sc_off = model.g["scalars"][0]
+        sc_x = xb[:, sc_off : sc_off + 10]
+        is_mac_x = (sc_x[:, 0] > 0.5) | (sc_x[:, 3] > 0.5) | (sc_x[:, 4:9].max(dim=1).values > 0.5)
+        am = am * is_mac_x.float()
     w_act = w * am
     w_sum = w.sum().clamp(min=1e-6)
     w_act_sum = w_act.sum().clamp(min=1e-6)
@@ -806,6 +812,7 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
         )
     else:
         build_critic = cfg.critic_type if cfg.critic_type is not None else (None if init_weights else "hl_gauss")
+        lora_rank_arg = int(cfg.macro_lora_rank) if int(cfg.macro_lora_rank) > 0 else None
         net = build_policy(
             groups,
             device,
@@ -814,6 +821,7 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             aux_heads=cfg.aux_heads,
             aux_version=cfg.aux_version,
             critic_folds=cfg.critic_folds,
+            macro_lora_rank=lora_rank_arg,
             weights=init_weights,
             len_buckets=cfg.len_buckets,
             compile_model=bool(cfg.compile_model),
@@ -841,11 +849,24 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
         proposer_model.requires_grad_(False)
     resolved_critic_type = str(net.config.get("critic_type", getattr(net.model, "critic_type", "hl_gauss")))
     resolved_aux_ver = int(net.config.get("aux_version", 1))
+    macro_lora_active = int(getattr(net.model, "macro_lora_rank", 0)) > 0
+    if macro_lora_active:
+        n_lora_p = 0
+        for pname, param in net.model.named_parameters():
+            keep_grad = ("_lora." in pname) or ("lora_" in pname)
+            param.requires_grad_(keep_grad)
+            if keep_grad:
+                n_lora_p += int(param.numel())
+        print(
+            f"[ExIt:{cfg.name}] State-Gated MacroLoRA active (rank={net.model.macro_lora_rank}, "
+            f"trainable={n_lora_p:,} params; SelectingHand/Critic 100% frozen).",
+            flush=True,
+        )
     opt, emb_ids = build_optimizer(
         net.model,
-        optimizer=cfg.optimizer,
+        optimizer=("adamw" if macro_lora_active else cfg.optimizer),
         lr=cfg.lr,
-        weight_decay=cfg.weight_decay,
+        weight_decay=(0.01 if macro_lora_active else cfg.weight_decay),
         muon_wd=cfg.muon_wd,
         embed_adam=cfg.embed_adam,
         fast_opt=True,
@@ -1002,6 +1023,9 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 macro_search_se_mult=float(cfg.macro_search_se_mult),
                 macro_search_max_per_game=int(cfg.macro_search_max_per_game),
                 macro_search_shop_dollars=float(cfg.macro_search_shop_dollars),
+                macro_shop_seq=bool(cfg.macro_shop_seq),
+                macro_seq_depth=int(cfg.macro_seq_depth),
+                macro_early_blind_ante=int(cfg.macro_early_blind_ante),
                 proposer_model=proposer_model,
                 seed=cfg.seed + cycle * 1_000_000,
             )
@@ -1057,15 +1081,17 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                             net.model,
                             sub,
                             pick_weight=cfg.pick_weight,
-                            value_weight=cfg.value_weight,
-                            aux_coef=cfg.aux_coef,
+                            value_weight=(0.0 if macro_lora_active else cfg.value_weight),
+                            aux_coef=(0.0 if macro_lora_active else cfg.aux_coef),
                             ent_reg=cfg.ent_reg,
                             anchor=distill_anchor,
                             anchor_kl_coef=cfg.distill_anchor_kl,
                             amp=amp,
                             pick_fn=pick_fn,
+                            macro_only_actor=macro_lora_active,
                         )
-                        (loss_sub * scale).backward()
+                        if loss_sub.requires_grad:
+                            (loss_sub * scale).backward()
                         for mk, mv in m_sub.items():
                             step_m[mk] = step_m.get(mk, 0.0) + mv * scale
                     opts = getattr(opt, "opts", None)
@@ -1358,6 +1384,10 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
     p.add_argument("--macro-search-se-mult", type=float, default=dflt.macro_search_se_mult)
     p.add_argument("--macro-search-max-per-game", type=int, default=dflt.macro_search_max_per_game)
     p.add_argument("--macro-search-shop-dollars", type=float, default=dflt.macro_search_shop_dollars, help="Trigger macro vine search on Shop states with dollars >= threshold (0 disables).")
+    p.add_argument("--macro-shop-seq", action="store_true", help="Step 3A: expand multi-step deterministic Shop/Pack sequences and cache winning suffix plans.")
+    p.add_argument("--macro-seq-depth", type=int, default=dflt.macro_seq_depth)
+    p.add_argument("--macro-early-blind-ante", type=int, default=dflt.macro_early_blind_ante)
+    p.add_argument("--macro-lora-rank", type=int, default=dflt.macro_lora_rank)
     p.add_argument("--proposer-weights", default=dflt.proposer_weights)
     p.add_argument("--no-reorder-mask", action="store_true")
     p.add_argument("--critic-type", choices=("scalar", "hl_gauss", "hl_gauss_pwin"), default=dflt.critic_type)
@@ -1447,6 +1477,10 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         macro_search_se_mult=float(ns.macro_search_se_mult),
         macro_search_max_per_game=int(ns.macro_search_max_per_game),
         macro_search_shop_dollars=float(ns.macro_search_shop_dollars),
+        macro_shop_seq=bool(ns.macro_shop_seq),
+        macro_seq_depth=int(ns.macro_seq_depth),
+        macro_early_blind_ante=int(ns.macro_early_blind_ante),
+        macro_lora_rank=int(ns.macro_lora_rank),
         proposer_weights=str(ns.proposer_weights),
         reorder_mask=not ns.no_reorder_mask,
         critic_type=ns.critic_type,

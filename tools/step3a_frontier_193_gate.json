@@ -1,0 +1,47 @@
+{
+  "frontier_total": 193,
+  "wins": 22,
+  "win_rate": 0.11398963730569948,
+  "b_black": {
+    "games": 97,
+    "wins": 7,
+    "win_rate": 0.07216494845360824,
+    "mean_ante": 3.3195876288659796
+  },
+  "non_black": {
+    "games": 96,
+    "wins": 15,
+    "win_rate": 0.15625
+  },
+  "per_deck": {
+    "b_black": {
+      "games": 97,
+      "wins": 7,
+      "win_rate": 0.07216494845360824,
+      "mean_ante": 3.3195876288659796
+    },
+    "b_nebula": {
+      "games": 34,
+      "wins": 6,
+      "win_rate": 0.17647058823529413,
+      "mean_ante": 4.5588235294117645
+    },
+    "b_anaglyph": {
+      "games": 33,
+      "wins": 6,
+      "win_rate": 0.18181818181818182,
+      "mean_ante": 4.484848484848484
+    },
+    "b_plasma": {
+      "games": 29,
+      "wins": 3,
+      "win_rate": 0.10344827586206896,
+      "mean_ante": 4.896551724137931
+    }
+  },
+  "shop_searches": 1287,
+  "overrides": 153,
+  "seq_plan_uses": 45,
+  "elapsed_sec": 261.26292325899703,
+  "sec_per_game": 1.3536939028963577
+}

@@ -485,7 +485,11 @@ class ExItConfig:
     macro_search_se_mult: float = 1.0
     macro_search_max_per_game: int = 12
     macro_search_shop_dollars: float = 0.0
+    macro_shop_seq: bool = False
+    macro_seq_depth: int = 3
+    macro_early_blind_ante: int = 0
     proposer_weights: str = ""
+    macro_lora_rank: int = 0
 
     # Evaluation & checkpointing
     eval_every_cycles: int = 1

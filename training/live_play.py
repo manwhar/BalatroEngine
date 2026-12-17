@@ -31,7 +31,7 @@ import urllib.request
 import numpy as np
 import torch
 
-from .models.io import build_policy
+from .models.io import load_checkpoint
 from .sim.env import ACTION_INDEX, ACTIONS, BalatroEnv, obs_layout, translate_action_to_lua_codes
 
 WEIGHTS_ROOT = Path(__file__).resolve().parent / "weights"
@@ -39,20 +39,56 @@ WEIGHTS_ROOT = Path(__file__).resolve().parent / "weights"
 _SUIT_GLYPH = {"S": "♠", "H": "♥", "C": "♣", "D": "♦"}
 
 
+class _NetWrap:
+    def __init__(self, model: Any) -> None:
+        self.model = model
+
+    def pick_roll(self, *args: Any, **kwargs: Any) -> Any:
+        return self.model.pick_cards(*args, **kwargs)
+
+
+def _wsl_gateway_ip() -> str | None:
+    """Returns Windows host gateway IP when running under WSL2 NAT, else None."""
+    try:
+        if "microsoft" not in Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower():
+            return None
+        for line in Path("/proc/net/route").read_text(encoding="utf-8", errors="ignore").splitlines()[1:]:
+            cols = line.strip().split()
+            if len(cols) >= 3 and cols[1] == "00000000":
+                gw_hex = cols[2]
+                b = bytes.fromhex(gw_hex)
+                if len(b) == 4:
+                    return ".".join(str(x) for x in b[::-1])
+    except Exception:
+        pass
+    return None
+
+
+def _candidate_hosts(host_arg: str) -> list[str]:
+    if host_arg and host_arg.lower() != "auto":
+        return [host_arg]
+    hosts = ["127.0.0.1"]
+    gw = _wsl_gateway_ip()
+    if gw and gw not in hosts:
+        hosts.append(gw)
+    return hosts
+
+
 def discover_best_checkpoint(weights_root: Path = WEIGHTS_ROOT) -> Path:
-    """Finds the best available checkpoint, prioritizing RL > Critic Warmup > Behavior Cloning."""
+    """Finds the best verified checkpoint (defaults to `vine_vine_stage2_h0_v1/last.pt` if present)."""
     if not weights_root.exists():
         raise FileNotFoundError(f"Weights directory not found: {weights_root}")
 
-    for prefix in ("exit_", "rl_", "critic_", "cw_", "bc_"):
-        cands = [
-            p
-            for p in weights_root.glob(f"{prefix}*/best.pt")
-            if p.is_file()
-        ]
-        if cands:
-            cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-            return cands[0]
+    verified = weights_root / "vine_vine_stage2_h0_v1" / "last.pt"
+    if verified.is_file():
+        return verified
+
+    for prefix in ("vine_", "exit_", "rl_", "critic_", "cw_", "bc_"):
+        for fname in ("best.pt", "last.pt"):
+            cands = [p for p in weights_root.glob(f"{prefix}*/{fname}") if p.is_file()]
+            if cands:
+                cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                return cands[0]
 
     any_pt = [p for p in weights_root.rglob("*.pt") if p.is_file()]
     if any_pt:
@@ -196,8 +232,9 @@ def choose_action_with_diagnostics(
 
     with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
         out = net.model(x, extra=True)
-        logits, val_t = out[0], out[1]
+        logits = out[0]
         lp_a, _ = net.model.action_dist(logits, out[3], mask_t)
+        val_t = net.model.predict_value_oof(x, amp=use_amp)
 
     probs = lp_a[0].exp()
     if greedy or temperature <= 0.0:
@@ -242,10 +279,10 @@ def choose_action_with_diagnostics(
 
 def _load_model(weights_path: Path, device: torch.device, preset: str | None) -> tuple[Any, str]:
     ck = torch.load(weights_path, map_location="cpu", weights_only=False)
-    inferred_preset = preset or str(ck.get("preset") or "run95")
     groups, _ = obs_layout()
-    net = build_policy(groups, device, preset=inferred_preset, weights=str(weights_path))
-    net.model.eval()
+    model, _mc, _ex = load_checkpoint(str(weights_path), groups, device)
+    model.eval()
+    net = _NetWrap(model)
     label = f"{weights_path.parent.name}/{weights_path.name}"
     if "epoch" in ck:
         label += f" (ep {ck['epoch']})"
@@ -283,18 +320,33 @@ def _apply_jokers_reordered_flag(env: BalatroEnv, info: dict[str, Any]) -> None:
             break
 
 
+def _compact_card_names(items: list[dict[str, Any]] | None) -> list[str]:
+    out: list[str] = []
+    for it in items or ():
+        if isinstance(it, dict):
+            out.append(str(it.get("key") or it.get("name") or it.get("card") or "?"))
+    return out
+
+
 def run_live_loop(args: argparse.Namespace) -> None:
     device = torch.device(args.device)
     auto_mode = str(args.weights).lower() == "auto"
     weights_path = discover_best_checkpoint() if auto_mode else Path(args.weights)
     last_mtime = weights_path.stat().st_mtime
     net, model_label = _load_model(weights_path, device, args.preset)
-    print(f"[LivePlay] Loaded {model_label} on {device}", flush=True)
-    print(f"[LivePlay] Connecting to Balatro mod at http://{args.host}:{args.port}/ ...", flush=True)
-    print("[LivePlay] In Balatro: load ANY seed/deck/stake and press F9 (Play/Pause), F10 (Speed), F11 (Step 1).", flush=True)
+    hosts = _candidate_hosts(args.host)
+    client = ModRPCClient(host=hosts[0], port=args.port)
+    host_idx = 0
+    log_path = Path(args.log_jsonl) if getattr(args, "log_jsonl", "") else None
+    if log_path is not None:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+    print(f"[LivePlay] Loaded {model_label} on {device} (reorder_mask={bool(args.reorder_mask)})", flush=True)
+    print(f"[LivePlay] Connecting to Balatro mod (hosts={hosts}, port={args.port}) ...", flush=True)
+    if log_path is not None:
+        print(f"[LivePlay] Step notes log -> {log_path}", flush=True)
+    print("[LivePlay] In Balatro: load ANY seed/deck/stake and press F9 (Play/Pause), F10 (Speed), F11 (Step 1), F8 (HUD).", flush=True)
 
-    client = ModRPCClient(host=args.host, port=args.port)
-    reorder_mask = bool(getattr(args, "reorder_mask", False))
+    reorder_mask = bool(args.reorder_mask)
     env = BalatroEnv(record=True, reorder_mask=reorder_mask, disable_softlocks=False)
     searcher = None
     if getattr(args, "search", False):
@@ -347,6 +399,9 @@ def run_live_loop(args: argparse.Namespace) -> None:
                 if connected_once:
                     print("[LivePlay] Lost connection to Balatro; waiting to reconnect...", flush=True)
                     connected_once = False
+                if len(hosts) > 1:
+                    host_idx = (host_idx + 1) % len(hosts)
+                    client = ModRPCClient(host=hosts[host_idx], port=args.port)
                 time.sleep(0.5)
                 continue
             except Exception as exc:
@@ -355,7 +410,7 @@ def run_live_loop(args: argparse.Namespace) -> None:
                 continue
 
             if not connected_once:
-                print("[LivePlay] Connected to Balatro! Ready when you press F9 (Play) or F11 (Step 1).", flush=True)
+                print(f"[LivePlay] Connected to Balatro ({client.url})! Press F9 (Play/Pause) or F11 (Step 1).", flush=True)
                 connected_once = True
 
             want_step = bool(st.get("active") or st.get("step_once"))
@@ -445,8 +500,8 @@ def run_live_loop(args: argparse.Namespace) -> None:
 
             # Format human-readable action & picked cards for both terminal and in-game HUD
             hand_list = state_dict.get("hand") or []
-            joker_list = state_dict.get("jokers") or []
             pick_note = ""
+            picked_cards: list[str] = []
             if picks:
                 if act_name == "REORDER_JOKERS":
                     pick_note = " " + str(picks)
@@ -454,22 +509,58 @@ def run_live_loop(args: argparse.Namespace) -> None:
                     picked_cards = [_fmt_card(hand_list[i]) for i in picks if i < len(hand_list)]
                     pick_note = " [" + " ".join(picked_cards) + "]"
 
-            val_str = f"V={val:+.2f}" if math.isfinite(val) else ""
+            run_num = max(1, int(st.get("run_num") or 1))
+            next_step_num = int(st.get("step_num") or 0) + 1
+            step_id = f"{run_num}-{next_step_num}"
+            val_str = f"Pwin={val:.1%}" if math.isfinite(val) else ""
             action_label = f"{act_name}{pick_note} ({conf:.0%})"
             print(
-                f"  [A{state_dict.get('ante')} R{state_dict.get('round')} ${state_dict.get('dollars', 0):.0f} "
-                f"{state_dict.get('state'):14s}] {action_label:34s} {val_str:8s} | {top3_str} -> {lua_codes}",
+                f"  [{step_id:6s} | A{state_dict.get('ante')} R{state_dict.get('round')} ${state_dict.get('dollars', 0):.0f} "
+                f"{state_dict.get('state'):14s}] {action_label:34s} {val_str:11s} | {top3_str} -> {lua_codes}",
                 flush=True,
             )
 
             hud_payload = {
                 "model": model_label,
+                "step_id": step_id,
                 "last_action": action_label,
                 "confidence": f"{conf:.0%}",
                 "value": val_str,
                 "top3": top3_str,
                 "error_msg": "",
             }
+
+            if log_path is not None:
+                try:
+                    rec = {
+                        "ts": time.time(),
+                        "step_id": step_id,
+                        "run_num": run_num,
+                        "step_num": next_step_num,
+                        "weights": str(weights_path),
+                        "seed": state_dict.get("seed"),
+                        "deck": state_dict.get("back"),
+                        "stake": state_dict.get("stake"),
+                        "ante": state_dict.get("ante"),
+                        "round": state_dict.get("round"),
+                        "dollars": state_dict.get("dollars"),
+                        "state": state_dict.get("state"),
+                        "action": act_name,
+                        "picks": picks,
+                        "pick_cards": picked_cards,
+                        "lua_codes": lua_codes,
+                        "conf": round(conf, 4),
+                        "p_win": round(val, 4) if math.isfinite(val) else None,
+                        "top3": top3_str,
+                        "hand": [_fmt_card(c) for c in hand_list],
+                        "jokers": _compact_card_names(state_dict.get("jokers")),
+                        "consumables": _compact_card_names(state_dict.get("consumables")),
+                        "shop_jokers": _compact_card_names(state_dict.get("shop_jokers")),
+                    }
+                    with log_path.open("a", encoding="utf-8") as lf:
+                        lf.write(json.dumps(rec) + "\n")
+                except Exception:
+                    pass
 
             # Execute translated native Lua sequence (usually 1 action; move_hand/move_joker may emit multiple)
             step_once_mode = bool(st.get("step_once"))
@@ -482,6 +573,10 @@ def run_live_loop(args: argparse.Namespace) -> None:
                         {
                             "action": lua_act,
                             "hud": hud_payload,
+                            "step_id": step_id,
+                            "run_num": run_num,
+                            "step_num": next_step_num,
+                            "count_step": (idx_c == 0),
                             "settle": True,
                             "consume_step_once": step_once_mode and is_last,
                             "timeout": 25.0,
@@ -510,13 +605,15 @@ def parse_args() -> argparse.Namespace:
         help="Path to checkpoint .pt file, or 'auto' to pick the latest best RL > CW > BC checkpoint.",
     )
     p.add_argument("--preset", default=None, help="Override model preset (inferred from checkpoint by default).")
-    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--host", default="auto", help="Bridge host ('auto' tries 127.0.0.1 then WSL2 Windows gateway).")
     p.add_argument("--port", type=int, default=12346)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--sample", action="store_true", help="Sample from policy instead of greedy argmax.")
     p.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature when --sample is set.")
     p.add_argument("--watch-weights", action="store_true", help="Hot-reload checkpoint if updated on disk.")
-    p.add_argument("--reorder-mask", action="store_true", help="Mask provably neutral joker reorders.")
+    p.add_argument("--reorder-mask", action="store_true", default=True, help="Mask provably neutral joker reorders (default True).")
+    p.add_argument("--no-reorder-mask", dest="reorder_mask", action="store_false", help="Disable reorder mask.")
+    p.add_argument("--log-jsonl", default="tools/live_watch_log.jsonl", help="Path to append structured step logs keyed by step_id.")
     p.add_argument("--search", action="store_true", help="Enable risk-gated determinized RoundSearch lookahead.")
     p.add_argument("--search-endgame", action="store_true", help="Also run lookahead in Ante 8 shops/packs.")
     p.add_argument("--search-shop", action="store_true", help="Enable Phase 4 value-bootstrapped Gumbel shop search.")

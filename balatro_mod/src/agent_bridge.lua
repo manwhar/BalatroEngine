@@ -217,10 +217,17 @@ M.in_tick = false
 M.waiters = {}
 M.pack_size = nil
 M.client_last_seen = 0
+M.run_num = 0
+M.step_num = 0
+M.last_run_token = ""
+
+local _step_font = nil
+local _small_font = nil
 
 M.hud = {
     model = "Not connected (run: python -m training.live_play)",
     status = "IDLE",
+    step_id = "",
     last_action = "",
     confidence = "",
     value = "",
@@ -250,11 +257,41 @@ local function install_hooks()
         local orig_start = Game.start_run
         function Game:start_run(...)
             M.pack_size = nil
+            M.run_num = M.run_num + 1
+            M.step_num = 0
+            M.last_run_token = ""
+            M.hud.step_id = string.format("%d-0", M.run_num)
             M.hud.last_action = ""
+            M.hud.value = ""
             M.hud.top3 = ""
             M.hud.error_msg = ""
             return orig_start(self, ...)
         end
+    end
+end
+
+local function ensure_run_tracking()
+    if not (G and G.GAME and G.STATES) then return end
+    local s = G.STATE
+    local S = G.STATES
+    if s == S.MENU or s == S.SPLASH or G.GAME.round_resets == nil then return end
+    local seed = (G.GAME.pseudorandom and G.GAME.pseudorandom.seed) or ""
+    local back = (G.GAME.selected_back and G.GAME.selected_back.effect
+        and G.GAME.selected_back.effect.center and G.GAME.selected_back.effect.center.key) or ""
+    local stake = (G.GAME.stake) or 1
+    local tok = string.format("%s:%s:%s", tostring(seed), tostring(back), tostring(stake))
+    if M.run_num == 0 then
+        M.run_num = 1
+        M.step_num = 0
+        M.last_run_token = tok
+        M.hud.step_id = "1-0"
+    elseif M.last_run_token == "" then
+        M.last_run_token = tok
+    elseif tok ~= M.last_run_token then
+        M.run_num = M.run_num + 1
+        M.step_num = 0
+        M.last_run_token = tok
+        M.hud.step_id = string.format("%d-0", M.run_num)
     end
 end
 
@@ -832,6 +869,7 @@ local function update_hud_from_params(h)
     if type(h) ~= "table" then return end
     if h.model ~= nil then M.hud.model = tostring(h.model) end
     if h.status ~= nil then M.hud.status = tostring(h.status) end
+    if h.step_id ~= nil then M.hud.step_id = tostring(h.step_id) end
     if h.last_action ~= nil then M.hud.last_action = tostring(h.last_action) end
     if h.confidence ~= nil then M.hud.confidence = tostring(h.confidence) end
     if h.value ~= nil then M.hud.value = tostring(h.value) end
@@ -844,6 +882,7 @@ local function handle_rpc(c, req)
     local method = req.method
     local params = type(req.params) == "table" and req.params or {}
     M.client_last_seen = now()
+    ensure_run_tracking()
 
     if method == "status" then
         update_hud_from_params(params.hud)
@@ -866,6 +905,9 @@ local function handle_rpc(c, req)
             stake = (G and G.GAME and G.GAME.stake) or 1,
             ante = (G and G.GAME and G.GAME.round_resets and G.GAME.round_resets.ante) or 0,
             round = (G and G.GAME and G.GAME.round) or 0,
+            run_num = M.run_num,
+            step_num = M.step_num,
+            step_id = M.hud.step_id,
         })
 
     elseif method == "hud" then
@@ -908,6 +950,19 @@ local function handle_rpc(c, req)
         local a = params.action
         if type(a) ~= "table" or type(a.type) ~= "string" then
             return http_reply(c, id, nil, "missing params.action.type")
+        end
+        if params.run_num ~= nil then
+            M.run_num = tonumber(params.run_num) or M.run_num
+        end
+        if params.step_num ~= nil then
+            M.step_num = tonumber(params.step_num) or M.step_num
+        elseif params.count_step ~= false then
+            M.step_num = M.step_num + 1
+        end
+        if params.step_id ~= nil and tostring(params.step_id) ~= "" then
+            M.hud.step_id = tostring(params.step_id)
+        else
+            M.hud.step_id = string.format("%d-%d", math.max(1, M.run_num), M.step_num)
         end
         update_hud_from_params(params.hud)
         if params.consume_step_once then
@@ -975,11 +1030,29 @@ local function handle_rpc(c, req)
     end
 end
 
+local function is_allowed_peer(ip)
+    if not ip or ip == "" then return true end
+    if ip == "127.0.0.1" or ip == "::1" then return true end
+    if ip:match("^127%.") or ip:match("^10%.") or ip:match("^192%.168%.") then return true end
+    local b2 = tonumber(ip:match("^172%.(%d+)%."))
+    if b2 and b2 >= 16 and b2 <= 31 then return true end
+    return false
+end
+
 local function poll_server()
     if not _sock then return end
     if not _client then
         local c = _sock:accept()
         if not c then return end
+        local peer_ip = nil
+        if c.getpeername then
+            local ok_p, ip_p = pcall(c.getpeername, c)
+            if ok_p then peer_ip = ip_p end
+        end
+        if not is_allowed_peer(peer_ip) then
+            pcall(function() c:close() end)
+            return
+        end
         c:settimeout(0)
         _client = c
         _buf = ""
@@ -1020,12 +1093,17 @@ end
 function M.init()
     install_hooks()
     if _sock then return end
-    local s, err = socket.bind("127.0.0.1", PORT)
+    local s, err = socket.bind("*", PORT)
+    local bind_host = "*"
+    if not s then
+        bind_host = "127.0.0.1"
+        s, err = socket.bind("127.0.0.1", PORT)
+    end
     if s then
         s:settimeout(0)
         _sock = s
         M.server_ok = true
-        print(string.format("AGENT_BRIDGE: Listening on 127.0.0.1:%d (F9=Play/Pause, F10=Speed, F11=Step)", PORT))
+        print(string.format("AGENT_BRIDGE: Listening on %s:%d (F9=Play/Pause, F10=Speed, F11=Step, F8=HUD)", bind_host, PORT))
     else
         M.server_ok = false
         M.server_err = tostring(err)
@@ -1130,22 +1208,37 @@ end
 
 function M.draw_hud()
     if not M.hud_visible then return end
+    ensure_run_tracking()
     local connected = (now() - M.client_last_seen) < 4.0
-    -- Show HUD whenever active, connected to live_play.py, or stepping once
-    if not (M.active or M.step_once or connected) then return end
+    local has_step = (M.hud.step_id ~= "" and M.hud.step_id ~= nil) or (in_run() and M.run_num > 0)
+    -- Show HUD whenever active, connected to live_play.py, stepping once, or displaying a tracked step
+    if not (M.active or M.step_once or connected or has_step) then return end
 
     love.graphics.push("all")
     local sw = love.graphics.getWidth()
-    local bw = math.min(sw - 40, 960)
-    local bx = math.floor((sw - bw) * 0.5)
+    if not _step_font then
+        local ok_f, f = pcall(love.graphics.newFont, 26)
+        _step_font = ok_f and f or love.graphics.getFont()
+    end
+    if not _small_font then
+        local ok_s, fs = pcall(love.graphics.newFont, 13)
+        _small_font = ok_s and fs or love.graphics.getFont()
+    end
+
+    local step_label = (M.hud.step_id ~= "" and M.hud.step_id) or (M.run_num > 0 and string.format("%d-%d", M.run_num, M.step_num) or "--")
+    local badge_w = math.max(138, math.min(200, _step_font:getWidth(step_label) + 34))
+    local badge_h = 56
+    local badge_x = sw - badge_w - 14
+    local badge_y = 8
+
+    local bw = math.min(sw - badge_w - 42, 900)
+    local bx = math.max(14, math.floor((sw - badge_w - 22 - bw) * 0.5))
     local by = 8
-    local bh = (M.hud.top3 ~= "" or M.hud.error_msg ~= "") and 54 or 32
+    local bh = (M.hud.top3 ~= "" or M.hud.error_msg ~= "" or M.hud.last_action ~= "") and 56 or 34
 
-    -- Background panel
-    love.graphics.setColor(0.05, 0.06, 0.10, 0.86)
+    -- Top-Center Control & Decision Banner
+    love.graphics.setColor(0.05, 0.06, 0.10, 0.88)
     love.graphics.rectangle("fill", bx, by, bw, bh, 8, 8)
-
-    -- Accent border
     if M.hud.error_msg ~= "" then
         love.graphics.setColor(0.95, 0.30, 0.30, 0.95)
     elseif M.active then
@@ -1156,23 +1249,28 @@ function M.draw_hud()
     love.graphics.setLineWidth(2)
     love.graphics.rectangle("line", bx, by, bw, bh, 8, 8)
 
-    -- Line 1: Mode | Model | Speed | Hotkeys
+    local is_over = (G and G.STATE and G.STATES and G.STATE == G.STATES.GAME_OVER)
     local mode_str = M.active and "PLAYING" or (M.step_once and "STEPPING" or "PAUSED")
     if is_win_screen() then
         mode_str = "WON RUN!"
+    elseif is_over then
+        mode_str = "GAME OVER (Hold [R] for Run #" .. tostring(M.run_num + 1) .. ")"
     elseif is_menu_paused() then
         mode_str = "MENU PAUSED"
     elseif not connected then
-        mode_str = mode_str .. " (START: python -m training.live_play)"
+        mode_str = mode_str .. " (START: live_play)"
     end
 
     local line1 = string.format(
-        "AI AGENT: %s   |   %s   |   %s   |   [F9] Play/Pause  [F10] Speed  [F11] Step  [F8] Hide",
+        "AI [%s]: %s  |  %s  |  %s  |  [F9] Play  [F10] Speed  [F11] Step  [F8] Hide",
+        step_label,
         mode_str,
         M.hud.model,
         SPEED_MODES[M.speed_idx].name
     )
-    if M.active and connected then
+    if is_over then
+        love.graphics.setColor(1.0, 0.45, 0.45, 1.0)
+    elseif M.active and connected then
         love.graphics.setColor(0.35, 1.0, 0.55, 1.0)
     elseif not connected then
         love.graphics.setColor(1.0, 0.75, 0.30, 1.0)
@@ -1181,10 +1279,9 @@ function M.draw_hud()
     end
     love.graphics.print(line1, bx + 12, by + 8)
 
-    -- Line 2: Last decision, confidence, value estimate, top-3 choices (or error)
     if M.hud.error_msg ~= "" then
         love.graphics.setColor(1.0, 0.45, 0.45, 1.0)
-        love.graphics.print("ERR: " .. M.hud.error_msg, bx + 12, by + 30)
+        love.graphics.print("ERR: " .. M.hud.error_msg, bx + 12, by + 31)
     elseif M.hud.top3 ~= "" or M.hud.last_action ~= "" then
         local parts = {}
         if M.hud.last_action ~= "" then
@@ -1197,8 +1294,37 @@ function M.draw_hud()
             parts[#parts + 1] = "Top-3: " .. M.hud.top3
         end
         love.graphics.setColor(0.82, 0.90, 1.0, 0.98)
-        love.graphics.print(table.concat(parts, "   |   "), bx + 12, by + 30)
+        love.graphics.print(table.concat(parts, "   |   "), bx + 12, by + 31)
     end
+
+    -- Top-Right Giant Step Identifier Badge (e.g. "1-19" for Run 1, Step 19)
+    love.graphics.setColor(0.04, 0.05, 0.09, 0.94)
+    love.graphics.rectangle("fill", badge_x, badge_y, badge_w, badge_h, 10, 10)
+    if is_over then
+        love.graphics.setColor(0.98, 0.32, 0.32, 0.98)
+    elseif M.active and connected then
+        love.graphics.setColor(0.28, 0.95, 0.52, 0.98)
+    else
+        love.graphics.setColor(1.0, 0.84, 0.25, 0.98)
+    end
+    love.graphics.setLineWidth(2.5)
+    love.graphics.rectangle("line", badge_x, badge_y, badge_w, badge_h, 10, 10)
+
+    love.graphics.setFont(_small_font)
+    local sub_txt = is_over and string.format("RUN %d LOST", M.run_num)
+        or (M.run_num > 0 and string.format("RUN %d | STEP %d", M.run_num, M.step_num) or "STEP ID")
+    local sub_w = _small_font:getWidth(sub_txt)
+    love.graphics.setColor(0.75, 0.88, 1.0, 0.95)
+    love.graphics.print(sub_txt, badge_x + math.floor((badge_w - sub_w) * 0.5), badge_y + 5)
+
+    love.graphics.setFont(_step_font)
+    local step_w = _step_font:getWidth(step_label)
+    if is_over then
+        love.graphics.setColor(1.0, 0.45, 0.45, 1.0)
+    else
+        love.graphics.setColor(1.0, 0.95, 0.42, 1.0)
+    end
+    love.graphics.print(step_label, badge_x + math.floor((badge_w - step_w) * 0.5), badge_y + 21)
 
     love.graphics.pop()
 end

@@ -108,7 +108,19 @@ class SearchReplayDataset:
         else:
             prio = np.maximum(1e-3, np.asarray(priorities, dtype=np.float64))
 
-        idx = (np.arange(n, dtype=np.int64) + self.ptr) % self.capacity
+        cap = self.capacity
+        raw_idx = (np.arange(n, dtype=np.int64) + self.ptr) % cap
+        idx = raw_idx
+        next_ptr = int((self.ptr + n) % cap)
+        if n < cap and bool(self.overrode[torch.from_numpy(raw_idx)].any()):
+            cur_ov = int(self.overrode[: self.size].sum().item())
+            if cur_ov < max(1, cap // 4):
+                order = (np.arange(cap, dtype=np.int64) + self.ptr) % cap
+                prot = self.overrode[torch.from_numpy(order)].numpy()
+                avail = order[~prot]
+                if len(avail) >= n:
+                    idx = avail[:n]
+                    next_ptr = int((idx[-1] + 1) % cap)
         idx_t = torch.from_numpy(idx)
 
         self.obs[idx_t] = obs_t
@@ -137,7 +149,7 @@ class SearchReplayDataset:
         )
         self.priorities[idx] = prio
 
-        self.ptr = int((self.ptr + n) % self.capacity)
+        self.ptr = next_ptr
         self.size = min(self.capacity, self.size + n)
         self.total_added += n
         return n
@@ -220,23 +232,23 @@ class SearchReplayDataset:
         dst.parent.mkdir(parents=True, exist_ok=True)
         n = self.size
         payload: dict[str, Any] = {
-            "obs": self.obs[:n],
-            "mask": self.mask[:n],
-            "pi_search": self.pi_search[:n],
-            "action": self.action[:n],
-            "sel_spec": self.sel_spec[:n],
-            "picks": self.picks[:n],
-            "pick_masks": self.pick_masks[:n],
-            "z_win": self.z_win[:n],
-            "z_ante": self.z_ante[:n],
-            "z_dlr": self.z_dlr[:n],
-            "dlr_mask": self.dlr_mask[:n],
-            "q_search": self.q_search[:n],
-            "v_prior": self.v_prior[:n],
-            "overrode": self.overrode[:n],
-            "actor_mask": self.actor_mask[:n],
-            "ep_seed": self.ep_seed[:n],
-            "priorities": self.priorities[:n],
+            "obs": self.obs[:n].clone(),
+            "mask": self.mask[:n].clone(),
+            "pi_search": self.pi_search[:n].clone(),
+            "action": self.action[:n].clone(),
+            "sel_spec": self.sel_spec[:n].clone(),
+            "picks": self.picks[:n].clone(),
+            "pick_masks": self.pick_masks[:n].clone(),
+            "z_win": self.z_win[:n].clone(),
+            "z_ante": self.z_ante[:n].clone(),
+            "z_dlr": self.z_dlr[:n].clone(),
+            "dlr_mask": self.dlr_mask[:n].clone(),
+            "q_search": self.q_search[:n].clone(),
+            "v_prior": self.v_prior[:n].clone(),
+            "overrode": self.overrode[:n].clone(),
+            "actor_mask": self.actor_mask[:n].clone(),
+            "ep_seed": self.ep_seed[:n].clone(),
+            "priorities": self.priorities[:n].copy(),
             "size": n,
             "ptr": self.ptr,
             "total_added": self.total_added,

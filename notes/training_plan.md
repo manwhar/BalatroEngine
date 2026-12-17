@@ -436,3 +436,68 @@ python -m training.reinforcement.eval \
 1. **Expose -> Don't Clobber:** Keep all tactical heuristics (`Burglar`/`Cartomancer`/`Perkeo`/`Mail`/`Burnt`, `DNA`/`Sixth`/`Trading`) as optional **MCTS / VinePPO candidate arms** evaluated by full-run `Q_K(s, a)` rather than post-search overrides or `actor_mask=0`.
 2. **Always Train Actor Under `--no-mask-solver-actor`:** Never repeat `e2a_v2`'s unsupervised drift; pair any rollout combat assist with direct actor distillation + VinePPO advantage updates on macro states.
 3. **Hard Graduation Gate in Step D:** Promote checkpoints ONLY on **`3,000g–5,000g` purely unassisted (`--combat-solver` OFF, `--no-lethal-verb-guard`, keeping only invariant `--reorder-mask`)** parity once `unassisted_greedy >= assisted_greedy - 0.5%`.
+
+
+---
+
+### Step 3A Implementation & Gate Benchmarks (Multi-Step Intra-Shop Sequence Search)
+
+- **Code & Unit Verification:**
+  - Added `--macro-shop-seq`, `--macro-seq-depth`, and `--macro-early-blind-ante` in `training/reinforcement/search.py` and `training/reinforcement/eval.py`.
+  - `_build_macro_seq_plans_batch` unrolls Greedy's deterministic shop line up to `macro_seq_depth` and expands diverse deterministic root shop sequences (`SELL_JOKER -> BUY -> END_SHOP`, `BUY -> END_SHOP`, `REDEEM -> BUY -> END_SHOP`, plus length-1 `END_SHOP`, `REROLL`, `OPEN_*` without hidden-RNG peeking). `step_macro_vine_pool` executes the prefix inside `_mv_vec` (`seq_pos`), and `_finalize_macro_vine_job` caches confirmed suffix steps into `self._active_seq_plan[game_id]`.
+  - Full `testing/test_phase4.py` suite (including `test_step3a_macro_shop_sequence_and_plan_cache`) passed (`ALL PHASE 4 TESTS PASSED!`, `1m22s`).
+- **`b_black` 97-Seed Attribution (`tools/frontier_193_seeds.json`, Greedy `0/97`):**
+  - `CombatSolver(full_combat=False)` (surgical): **`10/97 (10.31%)`**, `mean_ante=3.38`, `counts=[1, 18, 425, 0]`.
+  - `CombatSolver(full_combat=True)` (Ante `<= 2` CRN-24 discard sim): **`7/97 (7.22%)`**, `mean_ante=3.23`, `counts=[5, 1313, 882, 45]` (worse due to macro-blind play/discard overrides).
+  - `Pass@16 (macro_temp=1.18)`: **`32/97 (32.99%)`** `>=1` win (`>=2`: `24/97 = 24.74%`, `mean_stoch_WR=8.38%`), `65/97 (67.0%)` still `0/16`.
+- **Gate 1 — 193 Greedy-Lost Frontier Seeds (`tools/step3a_frontier_193_gate.json`):**
+  - `vine_vine_stage2_h0_v1/last.pt` + Step 3A (`macro_shop_seq=True`, `depth=3`, `early_blind_ante=2`, `arms=5`, `W=8->24`, `H=1`, `ent=0.60`, `min_margin=0.03`, `se_mult=1.0`, `max_per_game=14`, `compile=False`, coalesced `n_conc=128`):
+    - **Overall solved: `22/193 (11.40%)`** in `261.3s` (`1.35s/game`), `shop_searches=1287`, `overrides=153`, `seq_plan_uses=45`.
+    - `b_black`: **`7/97 (7.22%)`** (`mean_ante=3.32`); `non_black`: **`15/96 (15.63%)`** (`b_nebula 6/34 = 17.65%`, `b_anaglyph 6/33 = 18.18%`, `b_plasma 3/29 = 10.34%`).
+- **Gate 2 — Balanced 300g Paired Gold Stake (`tools/step3a_paired_300_gate.json`, `seed=100000`):**
+  - **Greedy:** **`61.67%`** (`mean_ante=7.10`, `b_black=30.00%`, `b_nebula=25.00%`, `b_anaglyph=60.00%`, `b_plasma=55.00%`).
+  - **Step 3A Search:** **`65.67%` `[60.13%..70.81%]`** (`mean_ante=7.37`, `blinds=20.78`, `shop=3393`, `overrides=240`, `leth_fix=57`, `skip=69/4243 (1.6%)`, `rerolls/g=25.3`, `741.0s` = `2.47s/game`).
+  - **Delta:** **`+4.00%`** overall; **`b_black 30% -> 40% (+10%)`**, **`b_nebula 25% -> 55% (+30%)`**, `b_ghost +15%`, `b_anaglyph/b_red/b_zodiac +10%`; offsets from `b_plasma (-15%)`, `b_checkered (-10%)`, `b_green (-10%)`.
+- **Takeaway & Next Gate Recommendation:**
+  - Step 3A hit the **`b_black >= 40%`** gate (`40.00%`) and matched single-step relaxed search speed (`~2.47s/game`, `+4.00%` paired lift) while unlocking `45` multi-step suffix plan executions on the frontier. However, it stopped just short of the `>= +5.0%` overall lift gate (`+4.00%` vs `>= +5.0%`), largely due to `se_mult=1.0` (`W=24`) regressions on `b_plasma`/`b_checkered` and still testing without surgical `--combat-solver`.
+  - Before running Step 3B Frontier ReST-EM, run a fast paired `300g` verification with **`--combat-solver` (`full_combat=False`, proven `+10.31%` on `b_black` greedy losses) + `--macro-search-se-mult 1.25 --macro-search-worlds 32`** (or `H=0` on Ante `<= 2`) to test if combining surgical combat + tighter SE search clears `>= +5.5–7.0%` (`67%+`) cleanly; if yes, launch Frontier ReST-EM (`T=1.18` `Pass@K` filtering + Step 3A Search overrides on frontier seeds).
+
+### 4.4 Step 3B Closure & Falsification Findings (Why Pass@K, BU-BC & Shared-Trunk ExIt Stalled — And Why State-Gated Dual Adapters + Dense Combat Are Next)
+Exhaustive falsification tests (`10,000g` fresh `seed=300000` and paired `300g–600g` ablations) cleanly closed 4 dead ends:
+1. **Paired Combat + Step 3A Gate (`step3a_combat_se125_300_gate.json`):** Adding `--combat-solver` (`full_combat=False`) + `se=1.25` to `vine_vine_stage2_h0_v1/last.pt` dropped Greedy `61.67% -> 58.67%` (`-3.00%`) and Search `65.67% -> 62.33%` (`-3.34%`). Global `--full-combat` (`full_combat_300_gate.json`) crashed `61.67% -> 44.67%` (`b_blue` `80%->50%`, `b_plasma` `50%->20%`), and even scoped purely to **Ante 1** (`bench_fc_ante_scoped.py`, `600g`), `fc_ante1_all` scored `61.00%` vs `61.83%` raw and **increased Ante 1 deaths `28 -> 42` (`+50%`)**. The NN's own `SelectingHand` policy already outperforms static Rust heuristics on random seeds.
+2. **Frontier ReST-EM on `Pass@K` (`frontier_rest_em_v1..v3`, KILLED):**
+   - `frontier_rest_em_v2` (c1): `61.20%` (`1,500g` fresh).
+   - `frontier_rest_em_v3` (6 cycles, `2h`, 3-stage paired CRN `6->16->32`, `se>=1.75`): yielded only `77` verified overrides total across 6 cycles (`1.72%` pass rate), so `94–98%` anchor self-distillation drifted to **`60.47%` best / `60.07%` last** (`10,000g` fresh `seed=300000`, `b_black 24.14% / 20.99%`).
+   - Root cause proven in [probe_prefix_black0.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/probe_prefix_black0.json): BOTH `Single-Click` (`2/96 = 2.08%`) AND `Visible-Cluster` (`2/96 = 2.08%`) CRN verification on `Pass@16` (`T=1.15`) sit at the null noise floor (`mean_q_pass=0.566 < mean_q_greedy=0.578`). Stochastic policy sampling rescues hard seeds via downstream RNG variance, not locally repeatable superior moves.
+   - Meanwhile, `Hot Pass@32` (`T=1.35`) rescued only `12/64 (18.8%)` of `0/16` `b_black` seeds, leaving `52/97` unsolved — `52.5%` (`21/40`) dying in Ante 1 (`3 Hands, 2 Discards`).
+3. **Offline BU Macro Modular & Proposer Tests (CLOSED):**
+   - `test_modular_and_a1_combat.py` (`300g`): Keeping `stage2` Combat untouched + swapping `bc_bu_macro_v1` for Macro scored **`2.00%`** (macro covariate shift); swapping `bc_bu_hybrid_v1` scored **`60.67%`**.
+   - `step3a_bu_prop_se125_300.json`: Adding `--proposer-weights bc_bu_hybrid_v1/best.pt` to Step 3A Search slowed search (`3.71s/g`) and scored weaker (`63.00%` vs `65.67%`).
+4. **Sole Verified Breakthrough Mechanism Still Untapped in ExIt:** **Raw Step 3A Search (`--macro-vine-search --macro-shop-seq --macro-seq-depth 3 --macro-early-blind-ante 2`)**, which scored **`65.67%` (`+4.00%`, `b_black 40%`, `b_nebula 55%`, `2.47s/g`)** on `300g` and yields `~400–450` verified multi-step overrides per `512` games (`25×` more than `Pass@16` ReST-EM).
+
+### 4.5 Next Architecture: State-Gated Dual Adapters (`MacroLoRA` + `Dense CombatLoRA`) -> `75%` -> `90%+`
+Every prior attempt to fine-tune the `43M` shared trunk on macro overrides suffered **shared-trunk combat interference** or **`95%` anchor dilution**. To break toward **`90%+` across all 15 decks (`b_black 80–90%+`)**:
+1. **Step 4A (In Progress) — State-Gated `MacroLoRA` (`macro_lora_rank=32`) + Step 3A ExIt (`exit_macro_lora_v1`):**
+   - `GatedLoRA` across all `12` encoder layers + `verb_head` + `glob_head`, scaled strictly by `is_macro` (`BlindSelect / Shop / Pack`), guarantees **`SelectingHand` combat and `v_dist` are `100.000%` bitwise invariant**.
+   - Distill Step 3A Search overrides (`override_frac=0.50`, `macro_only_actor=True`, `distill_anchor_kl=0.15`, `AdamW` on `~3.18M` LoRA params only).
+   - **Pass Gate (`3 cycles`, ~1h + `1,500g` fresh `seed=300000`):** Must beat `61.36%` baseline (`>= 63.0%+` greedy after 3 cycles, targeting `65–70%+` across compounding cycles).
+2. **Step 4B (Next — Fixing `b_black` & Activating `OBS=9487`) — Blind-Level Dense `CombatLoRA`:**
+   - Why `tier2b_9487_clean_v2` stalled at `60.40%`: `OBS=9487`'s `9` zero-initialized `DiscardEncoder` / `run_hist_proj` / `pick_step_emb` layers never trained under `15M` sparse `P(win)` PPO (`lr=3e-6`).
+   - Train a **`SelectingHand`-gated adapter + unfrozen `DiscardEncoder` (`is_combat`)** on short **`3–5` step Blind-Level CRN Rollouts** (`Ante 1–4`, `40% b_black`, `K=16`, `40×` faster & `4×` lower variance than 250-step `P(win)`), directly optimizing `P(clear_blind) + 0.04 * hands_left + 0.02 * seals + 0.015 * econ`.
+   - **Pass Gate (`1,500g` fresh):** Cut `b_black` Ante 1 deaths `>= 30%`, lift `b_black >= 40%->60%+` without degrading `b_blue`/`b_yellow`.
+3. **Step 4C (`75% -> 90%+`) — Joint `(CombatLoRA + MacroLoRA)` Compounding ExIt + Test-Time Lookahead (`H=2 / H=0` on Ante `1–4`, `OBS=9487 --multi-glob-tokens` student distillation if capacity-bound).**
+
+### 4.6 Verified Findings: `exit_macro_lora_v1/v2` `3,000g` Fresh Gate & Step 4B `CombatVine` Validation
+1. **Step 4A `MacroLoRA` (`3,000g` Fresh `seed=300000`) Failed Promotion Gate:**
+   - `exit_macro_lora_v1/best.pt`: **`60.93%`** `[59.17%..62.66%]` (`mean_ante=7.05`, `blinds=19.93`, `b_black=25.00%`; `tools/exit_macro_lora_v1_best_fresh_3000.json`) — did not clear the `61.36%` (`10,000g` fresh) [last.pt](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/weights/vine_vine_stage2_h0_v1/last.pt) baseline (`62.00%` on `1,500g` was sample variance).
+   - `exit_macro_lora_v2/best.pt` (with protected override retention `1,696` overrides, `anchor_kl=0.021–0.040`, `--macro-shop-seq`, `--macro-early-blind-ante 2`): **`58.93%`** `[57.16%..60.68%]` (`-2.43%`, `b_plasma 54.95% -> 44.50%`, `b_ghost 70.31% -> 62.00%`, `b_green 67.77% -> 59.50%`; `tools/exit_macro_lora_v2_best_fresh_3000.json`).
+   - **Verified Root Causes (`replay.pt` + `search.py`):**
+     - `ex_it` self-play (`search_win = 54.69%–58.59%`) underperformed greedy (`61.33%`).
+     - `--macro-early-blind-ante 2` with `H=1` Goodharted an OOD critic (`V` saw `<0.8%` skips on-policy, and `big_tag_delta`/`tag_hand_emb` are fresh zero-init weights): `BlindSelect` generated **`346 SKIP_BLIND` vs `25 SELECT_BLIND` overrides** (`+0.145` predicted `q_search - v_prior`), while `Shop(ov)` nearly doubled `REROLL` (`7.89% -> 14.67%`) and `END_SHOP` (`10.41% -> 16.25%`).
+     - `lethal_guard_fixes` set `overrode_greedy=True` on **`500` `SelectingHand` (`PLAY`) rows** (`~30%` of the `1,696` overrides), which `macro_only_actor=True` masked to zero gradient while `override_frac=0.35` still drew from them.
+2. **Step 4B Zero-Training `CombatVine` (`1-Blind CRN`, `Ante 1–4`, `K=16`, `se_mult=1.5`) Passed Falsification (`+3.00%`):**
+   - Implemented in [combat_vine.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/combat_vine.py) and CPU-tested in [test_combat_vine.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/testing/test_combat_vine.py) (`ALL COMBAT VINE CPU TESTS PASSED!`).
+   - Paired `300g` (`seed=100000`, `tools/step4b_combat_crn_300.json`) on `vine_vine_stage2_h0_v1/last.pt`: **`61.33%` vs `58.33%` Greedy (`+3.00%`)**, `mean_ante 6.87 -> 7.03`, `blinds 19.38 -> 19.87`, Ante 1 deaths `20 -> 16` (`-20%`), Ante 6 deaths `20 -> 12` (`-40%`), `b_black 20.0% -> 25.0%`, `b_plasma 60.0% -> 70.0%`, `b_anaglyph 25.0% -> 30.0%`, `b_red 45.0% -> 55.0%` (`394` overrides / `2,143` probes, `mean_override_margin=+0.0616`: `force_discard=162`, `force_play=84`, `solver_full=77`, `stoch=71`).
+3. **Next Priority Toward `90%+`:**
+   - **Step 4B (`CombatLoRA`):** Add orthogonal `SelectingHand`-gated `combat_lora_rank` (`is_combat = sc[:, 1] > 0.5`) + unfreeze `discard_enc`/`pick_step_emb`/`pick_pos_gate`/`sel_*`/`tactical` (activating the fresh `OBS=9487` layers); distill verified `CombatVine` `K=16` CRN overrides + exact `SelectingHand` anchor KL on non-override states (`0%` `Macro` drift), gated on `3,000g` fresh (`seed=300000`).
+   - **Step 4A Fix (after Step 4B):** Filter stratified `override_frac` strictly by `(overrode & actor_mask)`, remove `--macro-early-blind-ante` / `--macro-shop-seq` `H=1` critic Goodharting, and evaluate Macro counterfactuals without noisy `ex_it` non-override targets.

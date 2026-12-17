@@ -40,10 +40,25 @@ def symlog(x: torch.Tensor) -> torch.Tensor:
     return torch.sign(x) * torch.log1p(torch.abs(x))
 
 
+class GatedLoRA(nn.Module):
+    """Low-rank residual adapter initialized to exact zero, scaled per-batch-row by an optional gate."""
+
+    def __init__(self, n_in: int, n_out: int, rank: int, alpha: float | None = None) -> None:
+        super().__init__()
+        self.rank = int(rank)
+        self.scale = float(alpha if alpha is not None else rank) / float(max(1, self.rank))
+        self.lora_a = nn.Parameter(torch.empty(self.rank, int(n_in)))
+        self.lora_b = nn.Parameter(torch.zeros(int(n_out), self.rank))
+        nn.init.normal_(self.lora_a, std=0.02)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(F.linear(x, self.lora_a), self.lora_b) * self.scale
+
+
 class FastSelfAttention(nn.Module):
     """Multi-head self-attention backed by PyTorch `scaled_dot_product_attention`."""
 
-    def __init__(self, d: int, heads: int) -> None:
+    def __init__(self, d: int, heads: int, lora_rank: int = 0) -> None:
         super().__init__()
         self.h = heads
         self.dh = d // heads
@@ -53,32 +68,53 @@ class FastSelfAttention(nn.Module):
         nn.init.xavier_uniform_(self.in_proj_weight)
         nn.init.zeros_(self.in_proj_bias)
         nn.init.zeros_(self.out_proj.bias)
+        r = int(lora_rank)
+        self.in_proj_lora = GatedLoRA(d, 3 * d, r) if r > 0 else None
+        self.out_proj_lora = GatedLoRA(d, d, r) if r > 0 else None
 
-    def forward(self, x: torch.Tensor, pad: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, pad: torch.Tensor, macro_gate: torch.Tensor | None = None) -> torch.Tensor:
         batch_size, seq_len, d = x.shape
+        qkv_lin = F.linear(x, self.in_proj_weight, self.in_proj_bias)
+        if self.in_proj_lora is not None and macro_gate is not None:
+            qkv_lin = qkv_lin + macro_gate.to(qkv_lin.dtype)[:, None, None] * self.in_proj_lora(x)
         q, k, v = (
-            F.linear(x, self.in_proj_weight, self.in_proj_bias)
+            qkv_lin
             .view(batch_size, seq_len, 3, self.h, self.dh)
             .permute(2, 0, 3, 1, 4)
         )
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=~pad[:, None, None, :])
-        return self.out_proj(out.transpose(1, 2).reshape(batch_size, seq_len, d))
+        flat = out.transpose(1, 2).reshape(batch_size, seq_len, d)
+        res = self.out_proj(flat)
+        if self.out_proj_lora is not None and macro_gate is not None:
+            res = res + macro_gate.to(res.dtype)[:, None, None] * self.out_proj_lora(flat)
+        return res
 
 
 class FastEncoderLayer(nn.Module):
     """Pre-LN Transformer encoder layer (`norm1` -> attn -> `norm2` -> ReLU MLP)."""
 
-    def __init__(self, d: int, heads: int) -> None:
+    def __init__(self, d: int, heads: int, lora_rank: int = 0) -> None:
         super().__init__()
-        self.self_attn = FastSelfAttention(d, heads)
+        self.self_attn = FastSelfAttention(d, heads, lora_rank=lora_rank)
         self.linear1 = nn.Linear(d, 4 * d)
         self.linear2 = nn.Linear(4 * d, d)
         self.norm1 = nn.LayerNorm(d)
         self.norm2 = nn.LayerNorm(d)
+        r = int(lora_rank)
+        self.lin1_lora = GatedLoRA(d, 4 * d, r) if r > 0 else None
+        self.lin2_lora = GatedLoRA(4 * d, d, r) if r > 0 else None
 
-    def forward(self, x: torch.Tensor, pad: torch.Tensor) -> torch.Tensor:
-        x = x + self.self_attn(self.norm1(x), pad)
-        return x + self.linear2(F.relu(self.linear1(self.norm2(x))))
+    def forward(self, x: torch.Tensor, pad: torch.Tensor, macro_gate: torch.Tensor | None = None) -> torch.Tensor:
+        x = x + self.self_attn(self.norm1(x), pad, macro_gate=macro_gate)
+        h2 = self.norm2(x)
+        ff = self.linear1(h2)
+        if self.lin1_lora is not None and macro_gate is not None:
+            ff = ff + macro_gate.to(ff.dtype)[:, None, None] * self.lin1_lora(h2)
+        act = F.relu(ff)
+        out = self.linear2(act)
+        if self.lin2_lora is not None and macro_gate is not None:
+            out = out + macro_gate.to(out.dtype)[:, None, None] * self.lin2_lora(act)
+        return x + out
 
 
 class FastEncoder(nn.Module):
@@ -94,11 +130,13 @@ class FastEncoder(nn.Module):
         src_key_padding_mask: torch.Tensor,
         *,
         return_mid: bool = False,
+        macro_gate: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         mid_idx = max(0, len(self.layers) - 2)
         h_mid = x
+        active_gate = macro_gate if (macro_gate is not None and bool(macro_gate.any())) else None
         for i, layer in enumerate(self.layers):
-            x = layer(x, src_key_padding_mask)
+            x = layer(x, src_key_padding_mask, macro_gate=active_gate)
             if return_mid and i == mid_idx:
                 h_mid = x
         return (x, h_mid) if return_mid else x
