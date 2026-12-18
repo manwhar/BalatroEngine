@@ -283,6 +283,31 @@ class CrossFittedCriticEnsemble(nn.Module):
         oof_f = oof.float()
         return (fold_values * oof_f).sum(dim=1) / oof_f.sum(dim=1).clamp(min=1.0)
 
+    def aggregate_lcb(
+        self,
+        fold_values: torch.Tensor,
+        seed_folds: torch.Tensor | None = None,
+        *,
+        lcb_beta: float = 0.5,
+    ) -> torch.Tensor:
+        """Computes `(mean - lcb_beta * std)` in float32 across active OOF (or all) fold critics."""
+        vf = fold_values.float()
+        if seed_folds is not None and self.n_folds >= 3:
+            e_idx = torch.arange(self.n_folds, device=vf.device, dtype=seed_folds.dtype)
+            oof = (seed_folds[:, None] % self.n_folds) != e_idx[None, :]
+            oof = torch.where(seed_folds[:, None] < 0, torch.ones_like(oof), oof)
+            w = oof.float()
+            cnt = w.sum(dim=1, keepdim=True).clamp(min=1.0)
+            mu = (vf * w).sum(dim=1, keepdim=True) / cnt
+            var = (((vf - mu) ** 2) * w).sum(dim=1, keepdim=True) / cnt
+            std = var.clamp(min=0.0).sqrt().squeeze(1)
+            mu_s = mu.squeeze(1)
+        else:
+            mu_s = vf.mean(dim=1)
+            std = vf.std(dim=1, unbiased=False) if self.n_folds >= 2 else torch.zeros_like(mu_s)
+        beta = float(lcb_beta)
+        return (mu_s - beta * std) if beta != 0.0 else mu_s
+
     def loss(
         self,
         fold_logits: torch.Tensor,

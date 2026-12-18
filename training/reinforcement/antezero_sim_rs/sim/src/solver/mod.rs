@@ -1257,6 +1257,7 @@ mod tests {
 			disable_softlocks: true,
 			hide_face_down: true,
 			record: false,
+			auto_cashout: false,
 		}
 	}
 

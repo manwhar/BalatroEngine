@@ -64,5 +64,7 @@ fn antezero_sim(m: &Bound<'_, PyModule>) -> PyResult<()> {
 	m.add("PREVIEW_ITEM_HANDS", obs::PREVIEW_ITEM_HANDS)?;
 	m.add("TOK_PREVIEW", obs::TOK_PREVIEW)?;
 	m.add("PREVIEW_TOK", obs::PREVIEW_TOK)?;
+	m.add("MAX_COMBAT_ARMS", sim::balatro::MAX_COMBAT_ARMS)?;
+	m.add("COMBAT_ARM_F", sim::balatro::COMBAT_ARM_F)?;
 	Ok(())
 }

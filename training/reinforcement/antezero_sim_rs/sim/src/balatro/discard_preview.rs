@@ -94,6 +94,9 @@ pub(super) fn write_discard_preview(
 	let smeared = has_joker(Joker::Smeared);
 	let has_mail = has_joker(Joker::Mail);
 	let has_baron = has_joker(Joker::Baron);
+	let has_stm = has_joker(Joker::ShootTheMoon);
+	let has_parking = has_joker(Joker::ReservedParking);
+	let pareidolia = g.areas.pareidolia();
 	let mail_rank = g.round.mail_rank.rank;
 	let core = core_ctx(g, hide_face_down);
 	let need_flush = if core.ff { 4usize } else { 5usize };
@@ -335,7 +338,9 @@ pub(super) fn write_discard_preview(
 			&& (c.seal == Some(Seal::Blue)
 				|| c.enhancement == Enhancement::Gold
 				|| c.enhancement == Enhancement::Steel
-				|| (has_baron && !c.is_stone() && c.rank == Rank::King));
+				|| (has_baron && !c.is_stone() && c.rank == Rank::King)
+				|| (has_stm && !c.is_stone() && c.rank == Rank::Queen)
+				|| (has_parking && c.is_face(pareidolia)));
 		row[3] = match (want_discard, want_keep) {
 			(true, false) => 1.0,
 			(false, true) => -1.0,

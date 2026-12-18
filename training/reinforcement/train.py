@@ -21,7 +21,7 @@ from ..behavior_clone.dataset import DEFAULT_TRAJECTORIES_DIR
 from ..metrics.logger import MetricsLogger
 from ..metrics.plots import plot_rl_dashboard
 from ..models.io import PRESETS, build_policy, save_checkpoint, unblock_skip_blind
-from ..sim.env import ACTIONS, BalatroVecEnv, SEL_FEATURES, obs_layout
+from ..sim.env import ACTIONS, BalatroVecEnv, DECKS, SEL_FEATURES, obs_layout
 from ..sim.pool_builder import DEFAULT_POOL_CACHE_DIR
 from .anchor import AnchorPolicy
 from .collector import RolloutCollector
@@ -164,6 +164,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         stake_only=cfg.stake_only,
         stake_weights=cfg.stake_weights,
         emphasize_hard_decks=cfg.emphasize_hard_decks,
+        decks=cfg.decks,
         start_frac=cfg.start_frac_at(start_update),
         start_reseed=cfg.start_reseed,
         trajectories_dir=cfg.trajectories_dir if max(cfg.start_frac, cfg.start_frac_end) > 0 else None,
@@ -187,7 +188,11 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
     crn_collector: AsyncCRNCollector | None = None
     collector: RolloutCollector | None = None
     if cfg.crn_mode:
-        pool_b = build_rare_synergy_pool(stake=cfg.stake, seed=cfg.seed + 777) if cfg.pool_b_frac > 0.0 else None
+        pool_b = (
+            build_rare_synergy_pool(stake=cfg.stake, seed=cfg.seed + 777, decks=cfg.decks)
+            if cfg.pool_b_frac > 0.0
+            else None
+        )
         crn_collector = AsyncCRNCollector(
             env,
             net,
@@ -213,6 +218,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             combat_weights_estimator=w_est,
             mask_solver_actor=cfg.mask_solver_actor,
             macro_temp=cfg.macro_temp,
+            crn_dapo=cfg.crn_dapo,
         )
         crn_collector.reset()
         batch_steps = max(cfg.num_envs * cfg.num_steps, int(cfg.crn_batch_steps))
@@ -239,6 +245,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             combat_weights_estimator=w_est,
             mask_solver_actor=cfg.mask_solver_actor,
             macro_temp=cfg.macro_temp,
+            crn_dapo=cfg.crn_dapo,
         )
         collector.reset()
         batch_steps = cfg.num_envs * cfg.num_steps
@@ -328,11 +335,17 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             }
 
             if cfg.eval_episodes > 0 and cfg.eval_every > 0 and (update % cfg.eval_every == 0 or update == max_updates):
+                eval_decks = (
+                    tuple(d.strip() for d in str(cfg.decks).split(",") if d.strip())
+                    if str(cfg.decks).strip()
+                    else DECKS
+                )
                 ev_res = evaluate_policy(
                     net,
                     device,
                     episodes=cfg.eval_episodes,
                     stake=cfg.stake,
+                    decks=eval_decks,
                     threads=cfg.env_threads,
                     seed=cfg.eval_seed,
                     amp=amp,
@@ -494,6 +507,9 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--trajectories-dir", default=str(DEFAULT_TRAJECTORIES_DIR))
     p.add_argument("--pool-cache-dir", default=str(DEFAULT_POOL_CACHE_DIR))
     p.add_argument("--max-pool-runs", type=int, default=None)
+    p.add_argument("--start-min-ante", type=int, default=1)
+    p.add_argument("--start-max-ante", type=int, default=8)
+    p.add_argument("--max-points-per-run", type=int, default=16)
     p.add_argument("--start-frac", type=float, default=0.20, help="Fraction of starts from scraped trajectories (0.20).")
     p.add_argument("--start-frac-end", type=float, default=0.0)
     p.add_argument("--start-frac-anneal-updates", type=int, default=20000)
@@ -510,6 +526,8 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     )
     p.add_argument("--stake-only", type=int, default=0, help="0 = all stakes weighted; 1..8 = single stake only.")
     p.add_argument("--uniform-decks", action="store_true", help="Sample all 15 decks uniformly instead of 2x Black/Plasma.")
+    p.add_argument("--decks", default="", help="Optional comma-separated deck allowlist (e.g. b_black,b_nebula).")
+    p.add_argument("--clip-high", type=float, default=0.0, help="Optional DAPO upper PPO clip ratio (0 = symmetric clip).")
     p.add_argument("--total-steps", type=int, default=131_072_000)
     p.add_argument("--epochs", type=int, default=1)
     p.add_argument("--minibatch-size", type=int, default=4096)
@@ -552,6 +570,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--crn-rloo-weight", type=float, default=0.5, help="Blend weight on centered RLOO advantage vs Phase-TD.")
     p.add_argument("--crn-phase-lambda", type=float, default=0.95, help="Blind-boundary lambda for Phase-TD(lambda).")
     p.add_argument("--crn-max-ep-steps", type=int, default=750, help="Max steps per full episode before safety cap.")
+    p.add_argument("--crn-dapo", action="store_true", help="Mask zero-contrast CRN seed groups out of actor PG/entropy.")
     p.add_argument("--macro-temp", type=float, default=1.0, help="Boltzmann exploration temperature on Shop/BlindSelect/Pack steps in CRN mode.")
     p.add_argument("--no-dr-grpo", action="store_true", help="Disable constant-scale Dr. GRPO advantage scaling.")
     p.add_argument("--dr-grpo-adv-scale", type=float, default=0.35, help="Constant divisor for Dr. GRPO advantages.")
@@ -703,6 +722,9 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         trajectories_dir=ns.trajectories_dir,
         pool_cache_dir=ns.pool_cache_dir,
         max_pool_runs=ns.max_pool_runs,
+        start_min_ante=ns.start_min_ante,
+        start_max_ante=ns.start_max_ante,
+        max_points_per_run=ns.max_points_per_run,
         start_frac=ns.start_frac,
         start_frac_end=ns.start_frac_end,
         start_frac_anneal_updates=ns.start_frac_anneal_updates,
@@ -715,6 +737,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         stake_only=ns.stake_only,
         stake_weights=parse_stake_weights(ns.stake_weights),
         emphasize_hard_decks=not ns.uniform_decks,
+        decks=str(ns.decks),
         reward_blind=reward_blind,
         reward_blind_end=reward_blind_end,
         reward_blind_anneal_updates=reward_blind_anneal_updates,
@@ -735,6 +758,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         lr_warmup_updates=ns.lr_warmup_updates,
         shop_preview_lr_mult=ns.shop_preview_lr_mult,
         max_grad_norm=uniform_clip,
+        clip_high=float(ns.clip_high),
         muon_max_grad_norm=muon_clip,
         adam_max_grad_norm=adam_clip,
         gamma=gamma,
@@ -766,6 +790,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         crn_rloo_weight=ns.crn_rloo_weight,
         crn_phase_lambda=ns.crn_phase_lambda,
         crn_max_ep_steps=ns.crn_max_ep_steps,
+        crn_dapo=bool(ns.crn_dapo),
         macro_temp=float(ns.macro_temp),
         dr_grpo=not ns.no_dr_grpo,
         dr_grpo_adv_scale=ns.dr_grpo_adv_scale,

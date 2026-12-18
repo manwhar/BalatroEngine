@@ -33,6 +33,7 @@ pub struct FastEval {
 	pub glass_count: usize,
 	pub resets_bus: bool,
 	pub resets_obelisk: bool,
+	pub blind_triggered: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -370,7 +371,23 @@ impl ScoreEnv {
 		let ht = top.hand;
 		out.hand_type = Some(ht);
 
+		let mut n_matadors = 0usize;
+		for ji in 0..self.n_jokers {
+			if let Some(rj) = self.jokers[ji]
+				&& !rj.debuff
+				&& rj.kind == Joker::Matador
+			{
+				n_matadors += 1;
+			}
+		}
+
 		if debuffs_play(&g.blind, use_played.len(), ht) {
+			if !self.blind_disabled {
+				out.blind_triggered = true;
+				if n_matadors > 0 {
+					out.econ_delta += 8.0 * num::float(n_matadors);
+				}
+			}
 			out.debuffed_hand = true;
 			return out;
 		}
@@ -487,6 +504,7 @@ impl ScoreEnv {
 		}
 
 		// Played cards pass (with retriggers).
+		let mut any_scoring_debuff = false;
 		for i in 0..use_played.len() {
 			if ((score_mask >> i) & 1) == 0 {
 				continue;
@@ -494,6 +512,7 @@ impl ScoreEnv {
 			let c = use_played[i];
 			let cb = c.chip_bonus();
 			if c.core.debuff {
+				any_scoring_debuff = true;
 				chips += cb;
 				min_chips += cb;
 				continue;
@@ -775,6 +794,11 @@ impl ScoreEnv {
 						mult += 13.0 * tf;
 						min_mult += 13.0 * tf;
 					}
+					Joker::ReservedParking if c.is_face(self.has_pareidolia) => {
+						let p_park = (self.probabilities / 2.0).clamp(0.0, 1.0);
+						out.econ_delta += p_park * tf;
+						out.held_value += 0.25 * p_park * tf;
+					}
 					Joker::RaisedFist if lowest_rf.is_some_and(|(li, _)| li == hi) => {
 						mult += 2.0 * c.rank.nominal() * tf;
 						min_mult += 2.0 * c.rank.nominal() * tf;
@@ -783,6 +807,16 @@ impl ScoreEnv {
 				}
 			}
 		}
+
+		let blind_triggered = any_scoring_debuff
+			|| (!self.blind_disabled
+				&& (matches!(
+					self.blind_kind,
+					Some(BlindKind::Hook | BlindKind::Tooth | BlindKind::Flint)
+				) || (self.blind_kind == Some(BlindKind::FinalHeart) && self.joker_count > 0)
+					|| (self.blind_kind == Some(BlindKind::Arm) && self.hands[ht].level > 1.0)
+					|| (self.blind_kind == Some(BlindKind::Ox) && ht == self.most_played_hand)));
+		out.blind_triggered = blind_triggered;
 
 		// Main joker pass (in exact left-to-right joker order, including editions & Baseball Card).
 		for ji in 0..self.n_jokers {
@@ -804,6 +838,9 @@ impl ScoreEnv {
 			if !rj.debuff {
 				if rj.kind == Joker::TodoList && rj.to_do == Some(ht) {
 					out.econ_delta += 4.0;
+				}
+				if rj.kind == Joker::Matador && blind_triggered {
+					out.econ_delta += 8.0;
 				}
 				let (dc, dm, xm_opt, exp_m, min_m_delta) =
 					self.joker_main_contribution(&rj, ht, &ph, use_played, all_held_black, extra_green, bus_reset, bus_gain, extra_sq, extra_runner, extra_trousers, obelisk_reset, extra_obelisk);

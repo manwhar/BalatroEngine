@@ -75,6 +75,9 @@ fn card_held_values(g: &Game, nh: usize) -> [f64; MAX_HAND] {
 	let held_mult = if has_joker(Joker::Mime) { 2.0 } else { 1.0 };
 	let has_baron = has_joker(Joker::Baron);
 	let has_stm = has_joker(Joker::ShootTheMoon);
+	let has_parking = has_joker(Joker::ReservedParking);
+	let pareidolia = g.areas.pareidolia();
+	let p_park = (g.run.probabilities / 2.0).clamp(0.0, 1.0);
 	let mut vals = [0.0f64; MAX_HAND];
 	for (i, c) in g.areas.hand.cards.iter().enumerate().take(nh) {
 		if c.core.face_down || c.core.debuff {
@@ -94,9 +97,13 @@ fn card_held_values(g: &Game, nh: usize) -> [f64; MAX_HAND] {
 		if !c.is_stone() {
 			if has_baron && c.rank == Rank::King {
 				v += 0.75 * trig;
-			} else if has_stm && c.rank == Rank::Queen {
+			}
+			if has_stm && c.rank == Rank::Queen {
 				v += 0.35 * trig;
 			}
+		}
+		if has_parking && c.is_face(pareidolia) {
+			v += 0.25 * p_park * trig;
 		}
 		vals[i] = v;
 	}

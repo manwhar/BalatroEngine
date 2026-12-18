@@ -85,7 +85,7 @@ fn discard_card_opportunity_cost(
 
 /// Evaluates immediate econ/scaling reward & opportunity cost of discarding `mask`.
 #[expect(clippy::too_many_arguments, reason = "aggregates all active discard-joker rules cleanly")]
-fn eval_discard_side_effects(
+pub(crate) fn eval_discard_side_effects(
 	g: &Game, senv: &ScoreEnv, mask: CardMask, nh: usize, hide_face_down: bool, w: &CombatEconWeights,
 	has_mail: bool, has_burnt: bool, has_trading: bool, has_yorick: bool, has_castle: bool,
 	has_hit_road: bool, has_green: bool, has_ramen: bool, has_banner: bool, has_delayed_grat: bool,
@@ -200,7 +200,7 @@ fn eval_discard_side_effects(
 
 /// Estimates typical achievable score per `HandType` under active Jokers & blind
 /// by evaluating representative unenhanced cards of each hand type via [`ScoreEnv::eval_in_game`].
-fn estimate_typical_ht_scores(
+pub(crate) fn estimate_typical_ht_scores(
 	g: &Game, senv: &ScoreEnv, kd: &KnownDeck, nh: usize, hide_face_down: bool,
 ) -> [f64; 12] {
 	let mut out = [0.0f64; 12];

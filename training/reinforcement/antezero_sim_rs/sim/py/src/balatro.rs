@@ -13,8 +13,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
 use sim::balatro::{
-	self, BalConfig, BalEnv, BalStepInfo, HS_CTX, MAX_PICKS, N_ACTIONS, N_SEL_VERBS, OBS_GROUPS,
-	OBS_SIZE, SEL_F, StartPoint, load_starts,
+	self, BalConfig, BalEnv, BalStepInfo, COMBAT_ARM_F, HS_CTX, MAX_COMBAT_ARMS, MAX_PICKS,
+	N_ACTIONS, N_SEL_VERBS, OBS_GROUPS, OBS_SIZE, SEL_F, StartPoint, load_starts,
 };
 use sim::data::{Back, HandType};
 use sim::game::{Game, State};
@@ -40,7 +40,7 @@ fn make_config(
 	reward_win_log: bool, endless_ante: i32, reward_lose: f32, reward_lose_partial: bool,
 	reward_money: bool, money_per_reward: f32, reward_chips: f32, reward_blue_seal: f32,
 	reward_skip_deferred: bool, step_cost: f32, toggle_cost: f32, reorder_mask: bool,
-	disable_softlocks: bool, obs_hide_face_down: bool, record: bool,
+	disable_softlocks: bool, obs_hide_face_down: bool, record: bool, auto_cashout: bool,
 ) -> PyResult<BalConfig> {
 	let (back, stake) = parse_deck(deck, stake)?;
 	if max_steps <= 0 {
@@ -76,6 +76,7 @@ fn make_config(
 		disable_softlocks,
 		hide_face_down: obs_hide_face_down,
 		record,
+		auto_cashout,
 	})
 }
 
@@ -463,6 +464,7 @@ impl PyBalatroEnv {
 		disable_softlocks = false,
 		obs_hide_face_down = false,
 		record = false,
+		auto_cashout = false,
 	))]
 	#[expect(
 		clippy::too_many_arguments,
@@ -474,7 +476,7 @@ impl PyBalatroEnv {
 		reward_win_log: bool, endless_ante: i32, reward_lose: f32, reward_lose_partial: bool,
 		reward_money: bool, money_per_reward: f32, reward_chips: f32, reward_blue_seal: f32,
 		reward_skip_deferred: bool, step_cost: f32, toggle_cost: f32, reorder_mask: bool,
-		disable_softlocks: bool, obs_hide_face_down: bool, record: bool,
+		disable_softlocks: bool, obs_hide_face_down: bool, record: bool, auto_cashout: bool,
 	) -> PyResult<PyBalatroEnv> {
 		let cfg = make_config(
 			deck,
@@ -497,6 +499,7 @@ impl PyBalatroEnv {
 			disable_softlocks,
 			obs_hide_face_down,
 			record,
+			auto_cashout,
 		)?;
 		Ok(PyBalatroEnv {
 			env: BalEnv::new(cfg),
@@ -781,6 +784,7 @@ impl PyBalatroVecEnv {
 		disable_softlocks = false,
 		obs_hide_face_down = false,
 		record = false,
+		auto_cashout = false,
 	))]
 	#[expect(
 		clippy::too_many_arguments,
@@ -793,6 +797,7 @@ impl PyBalatroVecEnv {
 		reward_lose_partial: bool, reward_money: bool, money_per_reward: f32, reward_chips: f32,
 		reward_blue_seal: f32, reward_skip_deferred: bool, step_cost: f32, toggle_cost: f32,
 		reorder_mask: bool, disable_softlocks: bool, obs_hide_face_down: bool, record: bool,
+		auto_cashout: bool,
 	) -> PyResult<PyBalatroVecEnv> {
 		if num_envs == 0 {
 			return Err(PyValueError::new_err("num_envs must be > 0"));
@@ -818,6 +823,7 @@ impl PyBalatroVecEnv {
 			disable_softlocks,
 			obs_hide_face_down,
 			record,
+			auto_cashout,
 		)?;
 		if threads == 0 {
 			return Err(PyValueError::new_err("threads must be > 0"));
@@ -934,6 +940,87 @@ impl PyBalatroVecEnv {
 			.get_mut(i)
 			.ok_or_else(|| PyValueError::new_err("index out of range"))?
 			.set_deck(back, stake);
+		Ok(())
+	}
+
+	/// Enables or disables `BalConfig::auto_cashout` across every env slot.
+	fn set_auto_cashout(&mut self, on: bool) {
+		for env in &mut self.envs {
+			env.set_auto_cashout(on);
+		}
+	}
+
+	/// Writes combat Play/Discard candidate arms & features in parallel across
+	/// requested slots (or all slots when `slot_indices` is `None`).
+	#[expect(
+		clippy::too_many_arguments,
+		clippy::needless_pass_by_value,
+		reason = "PyO3 extracts numpy array views by value and writes preallocated output arrays"
+	)]
+	#[pyo3(signature = (arm_masks, arm_is_discard, arm_actions, arm_picks, arm_feats, arm_valid, arm_counts, slot_indices = None))]
+	fn write_combat_arms<'py>(
+		&self, py: Python<'py>, arm_masks: &Bound<'py, PyArrayDyn<i32>>,
+		arm_is_discard: &Bound<'py, PyArrayDyn<u8>>, arm_actions: &Bound<'py, PyArrayDyn<i32>>,
+		arm_picks: &Bound<'py, PyArrayDyn<i32>>, arm_feats: &Bound<'py, PyArrayDyn<f32>>,
+		arm_valid: &Bound<'py, PyArrayDyn<u8>>, arm_counts: &Bound<'py, PyArrayDyn<i32>>,
+		slot_indices: Option<PyReadonlyArray1<'py, i32>>,
+	) -> PyResult<()> {
+		let n = self.envs.len();
+		let slots: Vec<usize> = if let Some(si) = slot_indices {
+			let s = si
+				.as_slice()
+				.map_err(|e| PyValueError::new_err(format!("slot_indices not contiguous: {e}")))?;
+			let mut v = Vec::with_capacity(s.len());
+			for &idx in s {
+				if idx < 0 || (idx as usize) >= n {
+					return Err(PyValueError::new_err(format!(
+						"slot_indices entry {idx} out of range 0..{n}"
+					)));
+				}
+				v.push(idx as usize);
+			}
+			v
+		} else {
+			(0..n).collect()
+		};
+		let k = slots.len();
+		if k == 0 {
+			return Ok(());
+		}
+		let mut m_rw = borrow(arm_masks.as_unbound(), py, &[k, MAX_COMBAT_ARMS])?;
+		let mut d_rw = borrow(arm_is_discard.as_unbound(), py, &[k, MAX_COMBAT_ARMS])?;
+		let mut a_rw = borrow(arm_actions.as_unbound(), py, &[k, MAX_COMBAT_ARMS])?;
+		let mut p_rw = borrow(arm_picks.as_unbound(), py, &[k, MAX_COMBAT_ARMS, MAX_PICKS])?;
+		let mut f_rw = borrow(arm_feats.as_unbound(), py, &[k, MAX_COMBAT_ARMS, COMBAT_ARM_F])?;
+		let mut v_rw = borrow(arm_valid.as_unbound(), py, &[k, MAX_COMBAT_ARMS])?;
+		let mut c_rw = borrow(arm_counts.as_unbound(), py, &[k])?;
+
+		let m_out = slice(&mut m_rw)?;
+		let d_out = slice(&mut d_rw)?;
+		let a_out = slice(&mut a_rw)?;
+		let p_out = slice(&mut p_rw)?;
+		let f_out = slice(&mut f_rw)?;
+		let v_out = slice(&mut v_rw)?;
+		let c_out = slice(&mut c_rw)?;
+
+		let (pool, envs) = (&self.pool, &self.envs);
+		py.detach(|| {
+			pool.install(|| {
+				m_out
+					.par_chunks_mut(MAX_COMBAT_ARMS)
+					.zip(d_out.par_chunks_mut(MAX_COMBAT_ARMS))
+					.zip(a_out.par_chunks_mut(MAX_COMBAT_ARMS))
+					.zip(p_out.par_chunks_mut(MAX_COMBAT_ARMS * MAX_PICKS))
+					.zip(f_out.par_chunks_mut(MAX_COMBAT_ARMS * COMBAT_ARM_F))
+					.zip(v_out.par_chunks_mut(MAX_COMBAT_ARMS))
+					.zip(c_out.par_iter_mut())
+					.zip(slots.par_iter())
+					.for_each(|(((((((mr, dr), ar), pr), fr), vr), cr), &sl)| {
+						let cnt = envs[sl].write_combat_arms(mr, dr, ar, pr, fr, vr);
+						*cr = i32::try_from(cnt).unwrap_or(0);
+					});
+			});
+		});
 		Ok(())
 	}
 

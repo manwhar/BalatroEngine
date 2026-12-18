@@ -50,7 +50,7 @@ pub struct PlayCand {
 	pub held_keep: f64,
 }
 
-fn eval_held_keep(
+pub(crate) fn eval_held_keep(
 	g: &Game, senv: &ScoreEnv, held: &[&PlayingCard], n_played: usize, hide_face_down: bool,
 ) -> f64 {
 	if g.round.hands_left < 1.5 {
@@ -612,7 +612,7 @@ pub fn apply_joker_picks_in_scratch(copy: &mut Game, picks: &[i32; MAX_PICKS]) {
 /// Returns candidate play orderings for `mask` (always putting forced cards first
 /// to respect `BalEnv::step_select` invariants, then optimizing leftmost card for
 /// Hanging Chad / Photograph and +Mult-before-xMult order among scoring cards).
-fn candidate_card_orders(
+pub(crate) fn candidate_card_orders(
 	g: &Game, senv: &ScoreEnv, mask: CardMask, hide_face_down: bool,
 ) -> Vec<Vec<usize>> {
 	let base: Vec<usize> = mask.indices().collect();

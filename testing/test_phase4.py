@@ -2624,6 +2624,266 @@ def test_state_gated_macro_lora_and_step3a_exit() -> None:
     print("PASS: test_state_gated_macro_lora_and_step3a_exit")
 
 
+def test_phase1a_float32_replay_lcb_critic_and_sted() -> None:
+    """Verifies float32 odd center_id fidelity, 5-head LCB critic, StED hinge, and Playout Cap flags."""
+    groups, obs_size = obs_layout()
+    obs_dim = obs_size + len(SEL_FEATURES)
+    n_act = len(ACTIONS)
+    ds = SearchReplayDataset(capacity=32, obs_dim=obs_dim, n_actions=n_act)
+    obs = np.zeros((4, obs_dim), dtype=np.float32)
+    obs[:, 10] = np.array([257.0, 259.0, 333.0, 511.0], dtype=np.float32)
+    mask = np.zeros((4, n_act), dtype=bool)
+    mask[:, :4] = True
+    pi_s = np.zeros((4, n_act), dtype=np.float32)
+    pi_s[:, 0] = 0.7
+    pi_s[:, 1] = 0.3
+    ca = np.full((4, 8), -1, dtype=np.int32)
+    ca[:, :3] = np.array([0, 1, 2], dtype=np.int32)
+    cq = np.zeros((4, 8), dtype=np.float32)
+    cq[:, :3] = np.array([0.85, 0.45, 0.40], dtype=np.float32)
+    cv = np.zeros((4, 8), dtype=bool)
+    cv[:, :3] = True
+    ds.add_batch(
+        obs=obs,
+        mask=mask,
+        pi_search=pi_s,
+        action=np.zeros(4, dtype=np.int32),
+        sel_spec=np.zeros((4, 4), dtype=np.int32),
+        picks=np.full((4, 5), -1, dtype=np.int8),
+        pick_masks=np.zeros((4, 5), dtype=np.int32),
+        z_win=np.array([1.0, 0.0, 1.0, 0.0], dtype=np.float32),
+        z_ante=np.ones(4, dtype=np.float32),
+        z_dlr=np.ones(4, dtype=np.float32),
+        dlr_mask=np.ones(4, dtype=np.float32),
+        z_surv=np.ones((4, 7), dtype=np.float32),
+        q_search=np.full(4, 0.85, dtype=np.float32),
+        v_prior=np.full(4, 0.50, dtype=np.float32),
+        overrode=np.array([True, False, False, False], dtype=bool),
+        is_full_search=np.array([True, True, False, True], dtype=bool),
+        cand_actions=ca,
+        cand_qs=cq,
+        cand_priors=np.full((4, 8), 0.25, dtype=np.float32),
+        cand_valid=cv,
+    )
+    mb = ds.sample(4, np.random.default_rng(0), torch.device("cpu"))
+    assert ds.obs.dtype == torch.float32
+    seen_ids = sorted(int(round(v)) for v in mb["obs"][:, 10].tolist())
+    assert set(seen_ids).issubset({257, 259, 333, 511})
+    assert "cand_valid" in mb and bool(mb["cand_valid"].any())
+
+    dev = torch.device("cpu")
+    net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, critic_folds=5, len_buckets=1)
+    assert net.model.critic_folds is not None and net.model.critic_folds.n_folds == 5
+    xb = mb["obs"]
+    with torch.no_grad():
+        _, _, fold_logits = net.model(xb, extra=False, return_folds=True)
+        vf = net.model.critic_folds.values_from_logits(fold_logits).float()
+        expected_lcb = vf.mean(dim=1) - 0.5 * vf.std(dim=1, unbiased=False)
+        got_lcb = net.model.predict_value_lcb(xb, lcb_beta=0.5, amp=False)
+        assert torch.allclose(expected_lcb, got_lcb, atol=1e-5)
+        from training.reinforcement.combat_weights import predict_pwin_tensor
+        sf_t = torch.arange(xb.shape[0], dtype=torch.long)
+        p_direct = predict_pwin_tensor(net.model, xb, seed_folds=sf_t, lcb_beta=0.5)
+        p_fold1 = predict_pwin_tensor(net.model, xb, seed_folds=sf_t, critic_fold_models=[net.model], lcb_beta=0.5)
+        assert torch.allclose(p_direct, p_fold1, atol=1e-6)
+
+    loss_sted, m_sted = distill_batch_loss(
+        net.model, mb, sted_coef=0.5, sted_margin=0.05, macro_only_actor=True, critic_only=False
+    )
+    assert torch.isfinite(loss_sted) and m_sted["sted_loss"] > 0.0 and "aux_surv_bce" in m_sted
+    loss_cr, m_cr = distill_batch_loss(
+        net.model, mb, critic_only=True
+    )
+    assert torch.isfinite(loss_cr) and m_cr["val_loss"] > 0.0
+
+    # Verify collapsed-prior override smoothing in _build_completed_q_policy + zero losing-action leakage
+    mask_cq = np.zeros(n_act, dtype=bool)
+    a_sel, a_skip = ACTION_INDEX["SELECT_BLIND"], ACTION_INDEX["SKIP_BLIND"]
+    mask_cq[a_sel] = True
+    mask_cq[a_skip] = True
+    probs_cq = np.zeros(n_act, dtype=np.float32)
+    probs_cq[a_sel] = 1.0
+    lp_cq = np.full(n_act, -30.0, dtype=np.float32)
+    lp_cq[a_sel] = 0.0
+    c_sel = search_mod.MacroCandidate(action=a_sel, picks=(), sel_spec=(-1, 0, -1, 0), pick_masks=(0, 0, 0, 0, 0))
+    c_skip = search_mod.MacroCandidate(action=a_skip, picks=(), sel_spec=(-1, 0, -1, 0), pick_masks=(0, 0, 0, 0, 0))
+    pi_win_skip, *_ = search_mod._build_completed_q_policy(
+        [c_sel, c_skip], [0.50, 0.65], mask_cq, probs_cq, lp_cq, 0.50,
+        c_scale=3.0, chosen_action=a_skip, greedy_action=a_sel, prior_mix=0.04,
+    )
+    assert float(pi_win_skip[a_skip]) >= 0.50, f"Collapsed override mass too low: {pi_win_skip[a_skip]}"
+    pi_lose_skip, *_ = search_mod._build_completed_q_policy(
+        [c_sel, c_skip], [0.50, 0.35], mask_cq, probs_cq, lp_cq, 0.50,
+        c_scale=3.0, chosen_action=a_sel, greedy_action=a_sel, prior_mix=0.04,
+    )
+    assert float(pi_lose_skip[a_skip]) < 1e-6, f"Losing action leaked probability mass: {pi_lose_skip[a_skip]}"
+
+    anc = AnchorPolicy.from_model(net.model)
+    loss_anc, m_anc = distill_batch_loss(
+        net.model, mb, anchor=anc, anchor_kl_coef=0.4, macro_only_actor=True, critic_only=False
+    )
+    assert torch.isfinite(loss_anc) and "anchor_kl" in m_anc
+    print("PASS: test_phase1a_float32_replay_lcb_critic_and_sted")
+
+
+def test_crn_dapo_clip_high_and_deck_filter() -> None:
+    """Verifies `--decks` filtering in TaskCurriculum/PoolB, `--crn-dapo` zero-contrast masking, and `--clip-high` wiring."""
+    from training.reinforcement.crn_collector import AsyncCRNCollector, CRNTicket, _SlotTrajectory, build_rare_synergy_pool
+    from training.reinforcement.curriculum import TaskCurriculum
+    from training.reinforcement.train import parse_args
+
+    ns = parse_args(["--crn-mode", "--crn-dapo", "--clip-high", "0.28", "--decks", "b_black,b_nebula"])
+    assert ns.crn_dapo is True and abs(ns.clip_high - 0.28) < 1e-6 and ns.decks == "b_black,b_nebula"
+    _, pb_pts = build_rare_synergy_pool(stake=8, seed=42, decks=("b_black",))
+    assert pb_pts and all(p["deck"] == "b_black" for p in pb_pts), f"Pool B deck filter failed: {pb_pts}"
+
+    groups, obs_size = obs_layout()
+    obs_dim = obs_size + len(SEL_FEATURES)
+    n_act = len(ACTIONS)
+    dev = torch.device("cpu")
+    net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, len_buckets=1)
+    vec = BalatroVecEnv(2, stake=8, threads=1, seed_start=11)
+    try:
+        cur = TaskCurriculum(vec, seed=0, stake_only=8, decks="b_black,b_nebula", start_frac=0.0)
+        assert {dk for dk, _ in cur.combos} == {"b_black", "b_nebula"}
+        coll = AsyncCRNCollector(vec, net, dev, cur, crn_k=2, crn_dapo=True)
+
+        def _mk_ep(gid: int, rw: float):
+            tr = _SlotTrajectory(obs_dim, n_act, init_cap=8)
+            tk = CRNTicket(group_id=gid, seed=100 + gid, deck="b_black", stake=8, is_pool=False, is_pool_b=False, pool_sid=-1, start_ante=1)
+            obs_row = np.zeros(obs_size, dtype=np.float32)
+            sel_row = np.zeros(len(SEL_FEATURES), dtype=np.float32)
+            mask_row = np.zeros(n_act, dtype=bool)
+            mask_row[0] = True
+            for step_i in range(3):
+                tr.append_split(
+                    obs_row, sel_row, obs_size, mask_row,
+                    0, -0.1, -0.1, 0.5,
+                    np.full(5, -1, dtype=np.int64), np.zeros(4, dtype=np.int64), np.zeros(5, dtype=np.int32),
+                    1, 1 + step_i, actor_mask=True,
+                )
+            return tr.finalize(
+                tk,
+                r_win=rw,
+                max_ante_cleared=8 if rw > 0.5 else 1,
+                blinds=24 if rw > 0.5 else 3,
+                ep_return=rw,
+                truncated_len=False,
+            )
+
+        g0 = [_mk_ep(0, 0.0), _mk_ep(0, 0.0)]  # zero contrast (both lose)
+        g1 = [_mk_ep(1, 1.0), _mk_ep(1, 0.0)]  # contrast (win vs lose)
+        batch, metrics = coll._assemble_batch(
+            [g0, g1],
+            total_env_steps=12,
+            illegal=0,
+            dead_ends=0,
+            softlocks=0,
+            reorder_unneeded=0,
+            act_play=4,
+            act_disc=0,
+            act_shop=8,
+            act_jmove=0,
+            skip_blinds=0,
+            skip_opps=0,
+            solver_overrides=0,
+            actor_active_steps=12,
+        )
+        assert batch.actor_mask is not None
+        assert not bool(batch.actor_mask[:6].any().item()), "Zero-contrast CRN group must be masked out by crn_dapo"
+        assert bool(batch.actor_mask[6:].all().item()), "Contrast CRN group must remain active"
+        assert torch.allclose(batch.adv[:6], torch.zeros(6)), "Zero-contrast CRN group must have zero advantage"
+        assert metrics["crn_nonzero_std_frac"] == 0.5
+    finally:
+        vec.close()
+    print("PASS: test_crn_dapo_clip_high_and_deck_filter")
+
+
+def test_online_distill_teacher_map_and_kl_modes() -> None:
+    """Verifies `--teacher-map` parsing, `--decks`, `--combat-solver`, and forward/reverse/js KL loss modes."""
+    from training.reinforcement.online_distill import online_distill_loss, parse_args
+
+    cfg = parse_args([
+        "--name", "mopd_test",
+        "--teacher-weights", "t0.pt",
+        "--teacher-map", "b_black:t1.pt,b_nebula:t2.pt",
+        "--kl-mode", "js",
+        "--combat-solver",
+        "--decks", "b_black,b_blue",
+        "--critic-type", "hl_gauss_pwin",
+        "--aux-version", "2",
+    ])
+    assert cfg.teacher_map == "b_black:t1.pt,b_nebula:t2.pt"
+    assert cfg.kl_mode == "js" and cfg.combat_solver is True and cfg.decks == "b_black,b_blue"
+    assert cfg.critic_type == "hl_gauss_pwin" and cfg.aux_version == 2
+
+    groups, obs_sz = obs_layout()
+    dev = torch.device("cpu")
+    t_net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, len_buckets=1)
+    s_net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, len_buckets=1)
+    B = 4
+    xb = torch.zeros((B, obs_sz + len(SEL_FEATURES)), dtype=torch.float32)
+    mask = torch.zeros((B, len(ACTIONS)), dtype=torch.bool)
+    mask[:, :4] = True
+    sp = torch.full((B, 4), -1, dtype=torch.long)
+    pk = torch.full((B, 5), -1, dtype=torch.long)
+    pm = torch.zeros((B, 5), dtype=torch.int32)
+    for mode in ("forward", "reverse", "js"):
+        loss, metrics = online_distill_loss(
+            s_net.model, t_net.model, xb, mask, sp, pk, pm, kl_mode=mode, amp=False
+        )
+        assert torch.isfinite(loss) and metrics["policy_kl"] >= 0.0
+    print("PASS: test_online_distill_teacher_map_and_kl_modes")
+
+
+def test_direct_combat_scorer_all_play_actions_and_verb_embs() -> None:
+    """Verifies `DirectCombatSetScorer` includes all 11 typed `PLAY_*` actions and distinct PLAY/DISCARD verb embeddings."""
+    from training.models.combat_scorer import COMBAT_ARM_F, MAX_COMBAT_ARMS
+    from training.sim.env import PLAY_HAND_ACTIONS
+    from training.reinforcement.train_combat_scorer import _match_exec_to_target
+
+    groups, obs_sz = obs_layout()
+    dev = torch.device("cpu")
+    net = build_policy(groups, dev, preset="d256", combat_arm_dim=64, len_buckets=1)
+    model = net.model
+    assert model.combat_scorer is not None
+    assert len(model.play_action_ids) == 1 + len(PLAY_HAND_ACTIONS)
+    assert not torch.allclose(model.combat_scorer.play_verb_emb, model.combat_scorer.disc_verb_emb)
+
+    # Verify exact partition of unity when typed PLAY_* carries most mass & PLAY (0) is masked.
+    B = 2
+    xb = torch.zeros((B, obs_sz + len(SEL_FEATURES)), dtype=torch.float32)
+    mask = torch.zeros((B, len(ACTIONS)), dtype=torch.bool)
+    pair_id = ACTIONS.index("PLAY_PAIR")
+    flush_id = ACTIONS.index("PLAY_FLUSH")
+    disc_id = ACTIONS.index("DISCARD")
+    cons_id = ACTIONS.index("USE_CONS_0")
+    mask[:, [pair_id, flush_id, disc_id, cons_id]] = True
+    am = torch.zeros((B, MAX_COMBAT_ARMS), dtype=torch.int32)
+    am[:, 0] = 0b0011
+    am[:, 1] = 0b0100
+    ad = torch.zeros((B, MAX_COMBAT_ARMS), dtype=torch.bool)
+    ad[:, 1] = True
+    af = torch.zeros((B, MAX_COMBAT_ARMS, COMBAT_ARM_F), dtype=torch.float32)
+    av = torch.zeros((B, MAX_COMBAT_ARMS), dtype=torch.bool)
+    av[:, :2] = True
+
+    scored = model.score_combat_arms(xb, mask, am, ad, af, av, amp=False)
+    tot_prob = scored["lp_arms"].exp().sum(dim=-1) + scored["lp_other"].exp().sum(dim=-1)
+    assert torch.allclose(tot_prob, torch.ones(B), atol=1e-4), f"Expected mass 1.0, got {tot_prob}"
+    assert (scored["lp_other"][:, model.play_action_ids] <= -1e8).all(), "PLAY/PLAY_* must be masked in lp_other"
+    assert (scored["lp_other"][:, disc_id] <= -1e8).all(), "DISCARD must be masked in lp_other"
+    assert (scored["lp_other"][:, cons_id] > -1e4).all(), "USE_CONS_0 must stay active in lp_other"
+
+    # Verify _match_exec_to_target maps typed PLAY_* to arm index, not 512 + action!
+    t_idx = _match_exec_to_target(
+        pair_id, np.array([0, 1, -1, -1, -1], dtype=np.int32),
+        am[0].numpy(), ad[0].numpy(), av[0].numpy(),
+    )
+    assert t_idx == 0, f"Expected typed PLAY_PAIR to match arm 0, got {t_idx}"
+    print("PASS: test_direct_combat_scorer_all_play_actions_and_verb_embs")
+
+
 if __name__ == "__main__":
     test_gumbel_mcts_operators()
     test_symbolic_macro_candidates_and_utility_reorders()
@@ -2649,4 +2909,8 @@ if __name__ == "__main__":
     test_state_gated_macro_lora_and_step3a_exit()
     test_ex_it_end_to_end_cycle()
     test_ex_it_preserves_pwin_critic_and_split_clip()
+    test_phase1a_float32_replay_lcb_critic_and_sted()
+    test_crn_dapo_clip_high_and_deck_filter()
+    test_online_distill_teacher_map_and_kl_modes()
+    test_direct_combat_scorer_all_play_actions_and_verb_embs()
     print("ALL PHASE 4 TESTS PASSED!")

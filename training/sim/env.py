@@ -45,6 +45,8 @@ COUNT_NAMES: list[str] = [
 ]
 N_HAND: int = 24
 HS_CTX: int = 32
+MAX_COMBAT_ARMS: int = int(getattr(antezero_sim, "MAX_COMBAT_ARMS", 512))
+COMBAT_ARM_F: int = int(getattr(antezero_sim, "COMBAT_ARM_F", 24))
 
 
 def obs_layout():
@@ -185,6 +187,7 @@ class BalatroEnv:
         toggle_cost: float = 0.0,
         reorder_mask: bool = False,
         reward_deckfix: float = 0.0,
+        auto_cashout: bool = False,
     ) -> None:
         assert deck in DECKS, f"unknown deck {deck!r}"
         self.deck, self.stake, self.max_steps = deck, int(stake), int(max_steps)
@@ -460,6 +463,7 @@ class BalatroVecEnv:
         toggle_cost: float = 0.0,
         reorder_mask: bool = False,
         reward_deckfix: float = 0.0,
+        auto_cashout: bool = False,
     ) -> None:
         self.n = int(n)
         self.num_envs = self.n
@@ -495,6 +499,8 @@ class BalatroVecEnv:
             vec_kw["reorder_mask"] = True
         elif _supports_kw(antezero_sim.BalatroCoreVecEnv, "reorder_mask"):
             vec_kw["reorder_mask"] = False
+        if bool(auto_cashout) and _supports_kw(antezero_sim.BalatroCoreVecEnv, "auto_cashout"):
+            vec_kw["auto_cashout"] = True
         self._core = antezero_sim.BalatroCoreVecEnv(**vec_kw)
         self._core.set_reward_best_score(bool(reward_best_score))
         self._core.set_reward_deckfix(float(reward_deckfix))
@@ -518,6 +524,28 @@ class BalatroVecEnv:
 
     def set_deck(self, i: int, deck: str, stake: int) -> None:
         self._core.set_deck(int(i), deck, int(stake))
+
+    def set_auto_cashout(self, on: bool) -> None:
+        if hasattr(self._core, "set_auto_cashout"):
+            self._core.set_auto_cashout(bool(on))
+
+    def write_combat_arms(
+        self,
+        slot_indices: np.ndarray | Sequence[int] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Enumerates up to `MAX_COMBAT_ARMS` legal Play/Discard arms and features in Rust/Rayon."""
+        sl = None if slot_indices is None else np.ascontiguousarray(slot_indices, dtype=np.int32)
+        k = self.n if sl is None else int(sl.shape[0])
+        masks = np.empty((k, MAX_COMBAT_ARMS), dtype=np.int32)
+        is_disc = np.empty((k, MAX_COMBAT_ARMS), dtype=np.uint8)
+        actions = np.empty((k, MAX_COMBAT_ARMS), dtype=np.int32)
+        picks = np.empty((k, MAX_COMBAT_ARMS, 5), dtype=np.int32)
+        feats = np.empty((k, MAX_COMBAT_ARMS, COMBAT_ARM_F), dtype=np.float32)
+        valid = np.empty((k, MAX_COMBAT_ARMS), dtype=np.uint8)
+        counts = np.empty(k, dtype=np.int32)
+        if k > 0:
+            self._core.write_combat_arms(masks, is_disc, actions, picks, feats, valid, counts, sl)
+        return masks, is_disc.view(bool), actions, picks, feats, valid.view(bool), counts
 
     def set_start(self, i: int, pool: StartPool | None = None, k: int = -1, reseed: bool = True) -> None:
         self._core.set_start(int(i), pool._p if pool is not None else None, int(k) if pool is not None else -1, bool(reseed))

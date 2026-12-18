@@ -25,7 +25,7 @@ use crate::{card, joker, num, rng, shop};
 pub const PREVIEW_CACHE: usize = 4;
 /// Hands (of `PREVIEW_HANDS`) an item is previewed on (the first ones; the
 /// next blind is previewed on as many).
-pub const PREVIEW_ITEM_HANDS: usize = 1;
+pub const PREVIEW_ITEM_HANDS: usize = 3;
 
 fn next_blind(blind_select: &BlindSelect) -> BlindKind {
 	BlindSlot::ALL

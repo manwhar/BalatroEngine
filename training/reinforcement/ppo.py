@@ -149,6 +149,14 @@ class PPOTrainer:
 
     def update_from_batch(self, b, update: int) -> dict[str, float]:
         critic_only = bool(getattr(self.cfg, "critic_warmup_updates", 0) > 0 and update <= self.cfg.critic_warmup_updates)
+        saved_req: list[tuple[torch.nn.Parameter, bool]] | None = None
+        if critic_only and getattr(self.model, "critic_folds", None) is not None:
+            saved_req = []
+            for pname, param in self.model.named_parameters():
+                is_cr = pname.startswith(("v_dist.", "v.", "critic_folds.", "aux."))
+                saved_req.append((param, bool(param.requires_grad)))
+                if not is_cr:
+                    param.requires_grad_(False)
         anchor_coef = float(self.cfg.anchor_kl_at(update - 1)) if self.anchor is not None else 0.0
         if self.anchor is not None and self.anchor.should_release(self.cfg, update - 1):
             self.anchor = None
@@ -171,9 +179,14 @@ class PPOTrainer:
             use_ent_target = (not self.cfg.share_ent_ctl) and (ent_target_now > 0.0)
             if use_ent_target:
                 self.state["share_ctl"]["ent"] = float(self.state["ent_ctl"]["coef"])
-            pg, vl, ent, kl, ev, gnorm, gnorm_m, gnorm_a, vf_used, ent_used, aux_m = self._optimize_batch(
-                b, None, share=do_share, critic_only=critic_only, anchor_coef=anchor_coef, bu_kl_coef=bu_kl_coef
-            )
+            try:
+                pg, vl, ent, kl, ev, gnorm, gnorm_m, gnorm_a, vf_used, ent_used, aux_m = self._optimize_batch(
+                    b, None, share=do_share, critic_only=critic_only, anchor_coef=anchor_coef, bu_kl_coef=bu_kl_coef
+                )
+            finally:
+                if saved_req is not None:
+                    for param, req in saved_req:
+                        param.requires_grad_(req)
             if not critic_only:
                 update_kl_controller(self.cfg, update, kl, self.state["kl_ctl"])
                 if use_ent_target:
@@ -199,9 +212,14 @@ class PPOTrainer:
                 **aux_m,
             }
         ent_coef = float(self.state["ent_ctl"]["coef"])
-        pg, vl, ent, kl, ev, gnorm, gnorm_m, gnorm_a, vf_used, _, aux_m = self._optimize_batch(
-            b, ent_coef, share=False, critic_only=critic_only, anchor_coef=anchor_coef, bu_kl_coef=bu_kl_coef
-        )
+        try:
+            pg, vl, ent, kl, ev, gnorm, gnorm_m, gnorm_a, vf_used, _, aux_m = self._optimize_batch(
+                b, ent_coef, share=False, critic_only=critic_only, anchor_coef=anchor_coef, bu_kl_coef=bu_kl_coef
+            )
+        finally:
+            if saved_req is not None:
+                for param, req in saved_req:
+                    param.requires_grad_(req)
         if not critic_only:
             update_kl_controller(self.cfg, update, kl, self.state["kl_ctl"])
             update_ent_controller(self.cfg, update, ent, self.state["ent_ctl"])
@@ -418,24 +436,47 @@ class PPOTrainer:
         n_act = max(1.0, float(nb_actor if nb_actor is not None else nb))
 
         if critic_only:
-            # Freeze trunk/actor during critic_warmup_updates by running trunk under no_grad and detaching readout `ro`
-            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
-                out = self.model(xb, extra=True)
-            ro = out[3][:, 0].detach()
-            with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
-                if self.model.v_dist is not None:
-                    v_logits = self.model.v_dist.forward_logits(ro)
-                    v = self.model.v_dist.expected_value(v_logits)
-                else:
-                    assert self.model.v is not None
-                    v_logits = None
-                    v = self.model.v(ro).squeeze(-1).float()
-                aux_preds = self.model.aux.forward_all(ro) if self.model.aux is not None else None
+            has_folds = getattr(self.model, "critic_folds", None) is not None
+            if has_folds:
+                with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+                    out = self.model(xb, extra=True, return_folds=True)
+                ro = out[3][:, 0].detach()
+                fold_logits = out[6]
+                with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+                    if self.model.v_dist is not None:
+                        v_logits = self.model.v_dist.forward_logits(ro)
+                        v = self.model.v_dist.expected_value(v_logits)
+                    else:
+                        assert self.model.v is not None
+                        v_logits = None
+                        v = self.model.v(ro).squeeze(-1).float()
+                    aux_preds = self.model.aux.forward_all(ro) if self.model.aux is not None else None
+            else:
+                # Freeze trunk/actor during critic_warmup_updates by running trunk under no_grad and detaching readout `ro`
+                with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+                    out = self.model(xb, extra=True)
+                ro = out[3][:, 0].detach()
+                fold_logits = None
+                with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+                    if self.model.v_dist is not None:
+                        v_logits = self.model.v_dist.forward_logits(ro)
+                        v = self.model.v_dist.expected_value(v_logits)
+                    else:
+                        assert self.model.v is not None
+                        v_logits = None
+                        v = self.model.v(ro).squeeze(-1).float()
+                    aux_preds = self.model.aux.forward_all(ro) if self.model.aux is not None else None
             vl = self._value_loss_chunk(v, v_logits, b, j, nb)
             aux_loss = None
             aux_m: dict[str, float] = {}
+            if fold_logits is not None and b.ret_win is not None:
+                sf_b = getattr(b, "seed_folds", None)
+                sf_j = sf_b[j] if sf_b is not None else torch.full((len(j),), -1, device=self.dev, dtype=torch.long)
+                vl_f, oof_brier = self.model.critic_folds.loss(fold_logits, b.ret_win[j].clamp(0.0, 1.0), sf_j)
+                vl = 0.5 * (vl + vl_f * (len(j) / float(nb)))
+                aux_m["oof_brier"] = oof_brier
             if self.model.aux is not None and aux_preds is not None and b.ret_win is not None:
-                al, aux_m = self.model.aux.loss(
+                al, aux_m_sub = self.model.aux.loss(
                     aux_preds,
                     b.ret_win[j],
                     b.ret_ante[j],
@@ -444,6 +485,7 @@ class PPOTrainer:
                     ret_surv=ret_surv_j,
                     cur_ante=b.ante[j],
                 )
+                aux_m.update(aux_m_sub)
                 aux_loss = al * (len(j) / float(nb))
             z = torch.zeros((), device=self.dev)
             ones = torch.ones_like(b.ret[j])
@@ -487,7 +529,8 @@ class PPOTrainer:
         raw_d = (lp - b.logp[j]).clamp(-8.0, 8.0)
         d = torch.where(am_j, raw_d, torch.zeros_like(raw_d)) if am_j is not None else raw_d
         ratio = d.exp()
-        pg_std = torch.max(-a_ * ratio, -a_ * ratio.clamp(1.0 - self.cfg.clip, 1.0 + self.cfg.clip))
+        clip_hi = float(getattr(self.cfg, "clip_high", 0.0) or 0.0) or float(self.cfg.clip)
+        pg_std = torch.max(-a_ * ratio, -a_ * ratio.clamp(1.0 - self.cfg.clip, 1.0 + clip_hi))
         # Dual-clip PPO (Ye et al., 2020) prevents unclipped ratio explosions on negative advantages
         pg_vec = torch.where(a_ < 0.0, torch.minimum(pg_std, -a_ * 3.0), pg_std)
         if getattr(b, "behav_logp", None) is not None:

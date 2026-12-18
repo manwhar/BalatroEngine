@@ -13,9 +13,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..sim.env import ACTIONS, IDS, SEL_FEATURES, SEL_VERBS
+from ..sim.env import ACTIONS, IDS, PLAY_HAND_ACTIONS, SEL_FEATURES, SEL_VERBS
 from . import hand_select as HS
 from . import speed as SP
+from .combat_scorer import COMBAT_ARM_F, DirectCombatSetScorer, joint_combat_log_probs
 from .critic import AuxiliaryHeads, CrossFittedCriticEnsemble, HLGaussValueHead, make_hl_gauss_head
 from .layers import FastEncoder, FastEncoderLayer, GatedLoRA, ZeroLinear, pad_inputs, symlog
 from .tactical import (
@@ -146,6 +147,7 @@ class Policy(nn.Module):
         critic_folds: int = 0,
         multi_glob_tokens: bool = False,
         macro_lora_rank: int = 0,
+        combat_arm_dim: int = 0,
     ):
         super().__init__()
         self.d = d
@@ -156,8 +158,13 @@ class Policy(nn.Module):
         self.n_critic_folds = int(critic_folds) if int(critic_folds) >= 2 else 0
         self.multi_glob_tokens = bool(multi_glob_tokens)
         self.macro_lora_rank = max(0, int(macro_lora_rank))
+        self.combat_arm_dim = max(0, int(combat_arm_dim))
         self.prefix_tokens = 7 if self.multi_glob_tokens else 4
         self.actions, self.sel_verbs = ACTIONS, SEL_VERBS
+        self.play_action_id = self.actions.index("PLAY")
+        self.disc_action_id = self.actions.index("DISCARD")
+        play_all_ids = [self.play_action_id] + [self.actions.index(n) for n in PLAY_HAND_ACTIONS]
+        self.register_buffer("play_action_ids", torch.tensor(play_all_ids, dtype=torch.long), persistent=False)
         self.deck_emb = nn.Embedding(20, d) if deck_emb else None
         self.stake_emb = nn.Embedding(10, d) if deck_emb else None
         self.g = {name: (off, r, c) for name, off, r, c in groups}
@@ -351,6 +358,11 @@ class Policy(nn.Module):
         )
         self.fool_proj: ZeroLinear | None = (
             ZeroLinear(d, d) if "run_history_ctx" in self.g else None
+        )
+        self.combat_scorer: DirectCombatSetScorer | None = (
+            DirectCombatSetScorer(d, COMBAT_ARM_F, self.combat_arm_dim, n_hand=MAX_HAND)
+            if self.combat_arm_dim > 0
+            else None
         )
 
     def _value_scalar(self, ro: torch.Tensor) -> torch.Tensor:
@@ -1115,6 +1127,25 @@ class Policy(nn.Module):
             _, val_t = self(x, extra=False)
             return val_t.float()
 
+    @torch.no_grad()
+    def predict_value_lcb(
+        self,
+        x: torch.Tensor,
+        seed_folds: torch.Tensor | None = None,
+        *,
+        lcb_beta: float = 0.5,
+        amp: bool = False,
+    ) -> torch.Tensor:
+        """Evaluates LCB `(mean - lcb_beta * std)` across cross-fitted critic heads."""
+        use_amp = bool(amp and x.device.type == "cuda")
+        with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+            if self.critic_folds is not None:
+                _, _, fold_logits = self(x, extra=False, return_folds=True)
+                v_folds = self.critic_folds.values_from_logits(fold_logits)
+                return self.critic_folds.aggregate_lcb(v_folds, seed_folds, lcb_beta=lcb_beta)
+            _, val_t = self(x, extra=False)
+            return val_t.float()
+
     def evaluate_actions(
         self,
         xb,
@@ -1320,3 +1351,159 @@ class Policy(nn.Module):
             "target_prob": target_prob,
             "pred_v": v.detach(),
         }
+
+    def score_combat_arms(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor,
+        arm_masks: torch.Tensor,
+        arm_is_disc: torch.Tensor,
+        arm_feats: torch.Tensor,
+        arm_valid: torch.Tensor,
+        *,
+        amp: bool = False,
+        out6: tuple[Any, ...] | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Scores `(K_arms <= 512)` Play/Discard subsets jointly with non-arm legal actions."""
+        if self.combat_scorer is None:
+            raise RuntimeError("Policy.combat_scorer is None (initialize with combat_arm_dim > 0)")
+        use_amp = bool(amp and x.device.type == "cuda")
+        if out6 is None:
+            with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+                out6 = self(x, extra=True)
+        logits, v, hand_h, sel_h, _, joker_h = out6[:6]
+        with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+            lp_a, _ = self.action_dist(logits, sel_h, mask)
+        hand_present = self.part(x, "hand")[..., 0] > 0
+        joker_present = self.part(x, "jokers")[..., 0] > 0
+        p_ids = self.play_action_ids
+        p_masked = lp_a.index_select(1, p_ids).masked_fill(~mask.index_select(1, p_ids), -1e9)
+        base_play_lp = torch.logsumexp(p_masked, dim=-1)
+        base_disc_lp = torch.where(
+            mask[:, self.disc_action_id],
+            lp_a[:, self.disc_action_id],
+            torch.full_like(lp_a[:, self.disc_action_id], -1e9),
+        )
+        arm_logits = self.combat_scorer(
+            hand_h,
+            sel_h,
+            joker_h,
+            hand_present,
+            joker_present,
+            arm_masks,
+            arm_is_disc,
+            arm_feats,
+            arm_valid,
+            base_play_lp=base_play_lp,
+            base_disc_lp=base_disc_lp,
+        )
+        lp_arms, lp_other, has_arms = joint_combat_log_probs(
+            arm_logits,
+            arm_valid,
+            lp_a,
+            mask,
+            p_ids,
+            self.disc_action_id,
+        )
+        return {
+            "arm_logits": arm_logits,
+            "lp_arms": lp_arms,
+            "lp_other": lp_other,
+            "lp_a": lp_a,
+            "has_arms": has_arms,
+            "v": v.float(),
+            "hand_h": hand_h,
+            "sel_h": sel_h,
+            "hand_info": out6[4],
+            "joker_h": joker_h,
+        }
+
+    @torch.no_grad()
+    def act_combat_arms(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor,
+        spec_t: torch.Tensor,
+        hctx_t: torch.Tensor,
+        hctx_np: np.ndarray | None,
+        arm_masks: torch.Tensor,
+        arm_is_disc: torch.Tensor,
+        arm_actions: torch.Tensor,
+        arm_picks: torch.Tensor,
+        arm_feats: torch.Tensor,
+        arm_valid: torch.Tensor,
+        *,
+        amp: bool = False,
+        greedy: bool = True,
+        temp: float = 1.0,
+        pick_fn=None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Selects unified `(action, picks)` across enumerated Play/Discard arms + consumables/reorder."""
+        scored = self.score_combat_arms(
+            x,
+            mask,
+            arm_masks,
+            arm_is_disc,
+            arm_feats,
+            arm_valid,
+            amp=amp,
+        )
+        lp_arms = scored["lp_arms"]
+        lp_other = scored["lp_other"]
+        has_arms = scored["has_arms"]
+        k_arms = lp_arms.shape[1]
+        unified_lp = torch.cat([lp_arms, lp_other], dim=1)
+        bsz = x.shape[0]
+        dev = x.device
+
+        if greedy:
+            choice = unified_lp.argmax(dim=1)
+        else:
+            t = max(1e-3, float(temp))
+            logits_u = (unified_lp / t).masked_fill(unified_lp <= -1e8, -1e9)
+            choice = torch.multinomial(F.softmax(logits_u, dim=-1), 1, True).squeeze(1)
+
+        is_arm_choice = has_arms & (choice < k_arms)
+        arm_idx = choice.clamp(max=max(0, k_arms - 1))
+        chosen_lp = unified_lp.gather(1, choice[:, None]).squeeze(1)
+
+        a_arm = arm_actions.long().gather(1, arm_idx[:, None]).squeeze(1)
+        pk_arm = arm_picks.long().gather(1, arm_idx[:, None, None].expand(-1, 1, 5)).squeeze(1)
+
+        a_out = a_arm.clone()
+        pk_out = pk_arm.clone()
+        lp_out = chosen_lp.clone()
+
+        fallback_mask = ~is_arm_choice
+        if bool(fallback_mask.any().item()):
+            fb_idx = torch.nonzero(fallback_mask, as_tuple=False).squeeze(1)
+            lp_fb = scored["lp_a"].index_select(0, fb_idx)
+            fb_has_arms = has_arms.index_select(0, fb_idx)
+            # For rows that had arms but chose a non-arm action (`USE_CONS_*` / `REORDER_JOKERS`), use choice - k_arms.
+            fb_act = torch.where(
+                fb_has_arms,
+                (choice.index_select(0, fb_idx) - k_arms).clamp(min=0),
+                lp_fb.argmax(dim=1) if greedy else torch.multinomial(lp_fb.exp(), 1, True).squeeze(1),
+            )
+            fb_hctx_np = hctx_np[fb_idx.cpu().numpy()] if hctx_np is not None else None
+            pk_fb, lp_pk_fb, _, _ = self.decode_action_picks(
+                x.index_select(0, fb_idx),
+                fb_act,
+                spec_t.index_select(0, fb_idx),
+                hctx_t.index_select(0, fb_idx),
+                fb_hctx_np,
+                scored["hand_h"].index_select(0, fb_idx),
+                scored["sel_h"].index_select(0, fb_idx),
+                (scored["hand_info"][0].index_select(0, fb_idx), scored["hand_info"][1].index_select(0, fb_idx)),
+                scored["joker_h"].index_select(0, fb_idx),
+                amp=amp,
+                pick_fn=pick_fn,
+                greedy=greedy,
+                record=False,
+            )
+            a_out.index_copy_(0, fb_idx, fb_act)
+            pk_out.index_copy_(0, fb_idx, pk_fb)
+            fb_lp_tot = lp_fb.gather(1, fb_act[:, None]).squeeze(1) + lp_pk_fb
+            lp_out.index_copy_(0, fb_idx, fb_lp_tot)
+
+        return a_out, pk_out, lp_out, torch.where(is_arm_choice, arm_idx, torch.full_like(arm_idx, -1))

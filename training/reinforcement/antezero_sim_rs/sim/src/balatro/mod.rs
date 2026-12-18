@@ -4,6 +4,7 @@
 //! environment itself, episodes that start from recorded games, and its
 //! observation of 8282 floats.
 
+mod combat_arms;
 mod deckfix;
 mod discard_preview;
 mod hand_eval;
@@ -18,6 +19,7 @@ mod tactical_preview;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+pub use self::combat_arms::{COMBAT_ARM_F, MAX_COMBAT_ARMS};
 pub use self::deckfix::{DeckMetrics, deck_metrics};
 pub(crate) use self::hand_eval::{CoreCtx, HS_ANY, MAX_HAND, N_HANDS, core_ctx, core_rule};
 use self::hand_eval::{sel_ctx, sel_eval};
@@ -286,6 +288,9 @@ pub struct BalConfig {
 	pub hide_face_down: bool,
 	/// Keep the script of the episode, see [`BalEnv::script`].
 	pub record: bool,
+	/// Auto-press `ACT_CASH_OUT` inside [`BalEnv::auto_advance`] whenever
+	/// `RoundEval` is reached (non-terminal), skipping inter-round cashout steps.
+	pub auto_cashout: bool,
 }
 
 impl Default for BalConfig {
@@ -313,6 +318,7 @@ impl Default for BalConfig {
 			disable_softlocks: false,
 			hide_face_down: false,
 			record: false,
+			auto_cashout: false,
 		}
 	}
 }
@@ -679,6 +685,11 @@ impl BalEnv {
 	pub fn set_deck(&mut self, back: Back, stake: Stake) {
 		self.cfg.back = back;
 		self.cfg.stake = stake;
+	}
+
+	/// Toggles [`BalConfig::auto_cashout`] for subsequent steps.
+	pub fn set_auto_cashout(&mut self, on: bool) {
+		self.cfg.auto_cashout = on;
 	}
 
 	/// Sets [`BalConfig::reward_deckfix`] for later steps.
@@ -1053,6 +1064,29 @@ impl BalEnv {
 	/// # Panics
 	///
 	/// Panics if a slice is shorter than that.
+	/// Writes up to [`MAX_COMBAT_ARMS`] enumerated Play/Discard arms and their
+	/// [`COMBAT_ARM_F`] physics/risk features into the caller slices when
+	/// `State::SelectingHand` is active, returning the valid arm count (`0` otherwise).
+	#[expect(clippy::too_many_arguments, reason = "writes 6 parallel combat-arm arrays")]
+	pub fn write_combat_arms(
+		&self, arm_masks: &mut [i32], arm_is_discard: &mut [u8], arm_actions: &mut [i32],
+		arm_picks: &mut [i32], arm_feats: &mut [f32], arm_valid: &mut [u8],
+	) -> usize {
+		let mut m = [0u8; N_ACTIONS];
+		self.mask(&mut m);
+		combat_arms::write_combat_arms_for_game(
+			&self.g,
+			&m,
+			self.cfg.hide_face_down,
+			arm_masks,
+			arm_is_discard,
+			arm_actions,
+			arm_picks,
+			arm_feats,
+			arm_valid,
+		)
+	}
+
 	pub fn write_all_obs(
 		&mut self, obs_out: &mut [f32], sel_out: &mut [f32], mask_out: &mut [u8],
 		specs_out: &mut [i32], hctx_out: &mut [i32],
@@ -1175,7 +1209,13 @@ impl BalEnv {
 					n += 1;
 				}
 			}
-			let next_act = if n == 1
+			let next_act = if self.cfg.auto_cashout
+				&& self.g.flow.state == State::RoundEval
+				&& !self.g.run_won()
+				&& m[ACT_CASH_OUT] != 0
+			{
+				Some(Action::CashOut)
+			} else if n == 1
 				&& let Some(a) = only
 				&& sel_verb_index(a).is_none()
 			{

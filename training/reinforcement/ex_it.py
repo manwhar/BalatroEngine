@@ -72,8 +72,11 @@ def distill_batch_loss(
     amp: bool = False,
     pick_fn=None,
     macro_only_actor: bool = False,
+    sted_coef: float = 0.0,
+    sted_margin: float = 0.04,
+    critic_only: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Computes `KL(pi_search || pi_theta) + pick_CE + HL-Gauss(V, z_win) + aux + anchor_KL`."""
+    """Computes `KL(pi_search || pi_theta) + pick_CE + StED + HL-Gauss(V, z_win) + aux + anchor_KL`."""
     pick_fn = pick_fn or model.pick_cards
     xb = batch["obs"]
     mb_mask = batch["mask"]
@@ -88,11 +91,15 @@ def distill_batch_loss(
     mb_ep_seed = batch.get("ep_seed")
     w = batch["weights"].float()
     am = batch["actor_mask"].float() if "actor_mask" in batch else torch.ones_like(w)
+    if "is_full_search" in batch:
+        am = am * batch["is_full_search"].float()
     if macro_only_actor:
         sc_off = model.g["scalars"][0]
         sc_x = xb[:, sc_off : sc_off + 10]
-        is_mac_x = (sc_x[:, 0] > 0.5) | (sc_x[:, 3] > 0.5) | (sc_x[:, 4:9].max(dim=1).values > 0.5)
+        is_mac_x = (sc_x[:, 1] < 0.5) & (sc_x[:, 9] < 0.5)
         am = am * is_mac_x.float()
+    if critic_only:
+        am = torch.zeros_like(w)
     w_act = w * am
     w_sum = w.sum().clamp(min=1e-6)
     w_act_sum = w_act.sum().clamp(min=1e-6)
@@ -106,7 +113,7 @@ def distill_batch_loss(
         ro = glob_h[:, 0]
         lp_all, ent_a = model.action_dist(logits, ro, mb_mask)
         v_logits = model.v_dist.forward_logits(ro) if model.v_dist is not None else None
-        aux_preds = model.aux(ro) if model.aux is not None else None
+        aux_preds = model.aux.forward_all(ro) if model.aux is not None else None
 
     # 1. Exact forward KL(pi_search || pi_theta), safely masking zero-probability actions
     pi_s = mb_pi.float().clamp(min=0.0) * mb_mask.float()
@@ -178,11 +185,24 @@ def distill_batch_loss(
         loss_val = 0.5 * (loss_val + loss_folds)
         extra_val_m["oof_brier"] = oof_brier
 
-    # 4. Auxiliary heads (P(win), P(beat_ante), future dollars)
+    # 4. Auxiliary heads (P(win), P(beat_ante), future dollars, Ante 2..8 survival)
     aux_m: dict[str, float] = {}
     if model.aux is not None and aux_preds is not None and aux_coef > 0.0:
+        ret_surv = None
+        cur_ante = None
+        if "z_surv" in batch and "has_z_surv" in batch and bool(batch["has_z_surv"].all().item()):
+            ret_surv = batch["z_surv"]
+            sc_off_a = model.g["scalars"][0]
+            cur_ante = torch.clamp(torch.round(xb[:, sc_off_a + 10]), 1.0, 16.0)
         loss_aux, aux_m = model.aux.loss(
-            aux_preds, mb_z_win, mb_z_ante, mb_z_dlr, mb_dlr_mask, weights=w
+            aux_preds,
+            mb_z_win,
+            mb_z_ante,
+            mb_z_dlr,
+            mb_dlr_mask,
+            weights=w,
+            ret_surv=ret_surv,
+            cur_ante=cur_ante,
         )
     else:
         loss_aux = torch.zeros((), device=xb.device, dtype=torch.float32)
@@ -197,7 +217,7 @@ def distill_batch_loss(
     mean_ent_gate = (ent_gate * w_act).sum() / w_act_sum
 
     # 5. Anchor-policy KL regularizer preventing policy collapse / entropy blowup during off-policy distill
-    if anchor is not None and float(anchor_kl_coef) > 0.0 and bool((am > 0.5).any().item()):
+    if anchor is not None and float(anchor_kl_coef) > 0.0 and (not critic_only) and bool((w > 0.0).any().item()):
         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
             ref_out = anchor.model(xb, extra=True)
             ref_logits, _, ref_hand_h, ref_glob_h, ref_hand_info, ref_joker_h = ref_out
@@ -213,7 +233,8 @@ def distill_batch_loss(
             ref_p_a * (ref_lp_all.float().clamp(min=-30.0) - lp_all.float().clamp(min=-30.0)),
             torch.zeros_like(ref_p_a),
         )
-        loss_anch = (act_kl_terms.sum(dim=1) * w_act).sum() / w_act_sum
+        anch_row_w = torch.where(is_mac_x, 0.15 * w, w) if macro_only_actor else w
+        loss_anch = (act_kl_terms.sum(dim=1) * anch_row_w).sum() / w_sum
 
         if getattr(anchor.model, "rust_mask", None) is not None and bool(mask_avail.any().item()):
             with torch.no_grad():
@@ -224,7 +245,7 @@ def distill_batch_loss(
             kl_gate_vec = ref_p * (F.logsigmoid(ref_gz) - F.logsigmoid(gate_z)) + (1.0 - ref_p) * (
                 F.logsigmoid(-ref_gz) - F.logsigmoid(-gate_z)
             )
-            gate_w_anch = w_act * mask_avail.float()
+            gate_w_anch = w * mask_avail.float()
             loss_anch = loss_anch + 0.5 * ((kl_gate_vec * gate_w_anch).sum() / gate_w_anch.sum().clamp(min=1e-6))
 
         if bool(active_ptr.any().item()):
@@ -244,23 +265,51 @@ def distill_batch_loss(
                     joker_h=ref_joker_h.float(),
                     set_invariant=True,
                 )
-            delta_pk = (ref_lp_pk.float() - lp_pk.float()).clamp(-10.0, 10.0)
+            delta_pk = (ref_lp_pk.float() - lp_pk.float()).clamp(-3.0, 3.0)
             kl_pk_vec = delta_pk.exp() - 1.0 - delta_pk
-            pk_w_anch = w_act * active_ptr.float()
-            loss_anch = loss_anch + 0.5 * ((kl_pk_vec * pk_w_anch).sum() / pk_w_anch.sum().clamp(min=1e-6))
+            pk_w_raw = (torch.where(is_mac_x, 0.15 * w, w) if macro_only_actor else w) * active_ptr.float()
+            loss_anch = loss_anch + 0.5 * ((kl_pk_vec * pk_w_raw).sum() / (w * active_ptr.float()).sum().clamp(min=1e-6))
         anchor_kl_val = float(loss_anch.detach().item())
     else:
         loss_anch = torch.zeros((), device=xb.device, dtype=torch.float32)
         anchor_kl_val = 0.0
 
-    total = (
-        loss_kl
-        + float(pick_weight) * loss_pick
-        + float(value_weight) * loss_val
-        + float(aux_coef) * loss_aux
-        + float(anchor_kl_coef) * loss_anch
-        - float(ent_reg) * (mean_ent + 0.5 * mean_ent_gate)
-    )
+    # 6. StED pairwise preference hinge loss on decisive searched candidate Qs
+    loss_sted = torch.zeros((), device=xb.device, dtype=torch.float32)
+    if float(sted_coef) > 0.0 and "cand_valid" in batch and bool((am > 0.5).any().item()):
+        c_act = batch["cand_actions"]
+        c_q = batch["cand_qs"].float()
+        c_val = batch["cand_valid"].bool()
+        n_val = c_val.sum(dim=1)
+        has_pair = (n_val >= 2) & (am > 0.5)
+        if bool(has_pair.any().item()):
+            cq_m = torch.where(c_val, c_q, -1e9)
+            best_idx = cq_m.argmax(dim=1, keepdim=True)
+            best_q = cq_m.gather(1, best_idx)
+            best_act = c_act.gather(1, best_idx).clamp(min=0)
+            lp_f = lp_all.float().clamp(min=-30.0)
+            lp_best = lp_f.gather(1, best_act)
+            lp_arms = lp_f.gather(1, c_act.clamp(min=0))
+            q_gap = (best_q - c_q).clamp(min=0.0)
+            decisive = c_val & (q_gap >= float(sted_margin)) & has_pair[:, None]
+            if bool(decisive.any().item()):
+                margin_tgt = (0.15 + 2.5 * q_gap).clamp(max=1.5)
+                hinge = F.softplus(margin_tgt - (lp_best - lp_arms))
+                pw = torch.where(decisive, q_gap * w_act[:, None], torch.zeros_like(q_gap))
+                loss_sted = (hinge * pw).sum() / pw.sum().clamp(min=1e-6)
+
+    if critic_only:
+        total = float(value_weight) * loss_val + float(aux_coef) * loss_aux
+    else:
+        total = (
+            loss_kl
+            + float(pick_weight) * loss_pick
+            + float(sted_coef) * loss_sted
+            + float(value_weight) * loss_val
+            + float(aux_coef) * loss_aux
+            + float(anchor_kl_coef) * loss_anch
+            - float(ent_reg) * (mean_ent + 0.5 * mean_ent_gate)
+        )
 
     with torch.no_grad():
         pred_a = lp_all.argmax(dim=1)
@@ -277,6 +326,7 @@ def distill_batch_loss(
         "loss": float(total.detach().item()),
         "policy_kl": float(loss_kl.detach().item()),
         "pick_ce": float(loss_pick.detach().item()),
+        "sted_loss": float(loss_sted.detach().item()),
         "val_loss": float(loss_val.detach().item()),
         "anchor_kl": anchor_kl_val,
         "top1_agree": top1_agree,
@@ -419,8 +469,30 @@ def _collect_search_games(
                     "kl": sres.kl_prior,
                     "ov": sres.overrode_greedy,
                     "actor_mask": True if (not cfg.mask_solver_actor) else (not bool(sres.solver_controlled)),
+                    "is_full_search": bool(getattr(sres, "is_full_search", True)),
+                    "cand_actions": (
+                        np.asarray(sres.cand_actions, dtype=np.int32)
+                        if getattr(sres, "cand_actions", None) is not None
+                        else np.full(8, -1, dtype=np.int32)
+                    ),
+                    "cand_qs": (
+                        np.asarray(sres.cand_qs, dtype=np.float32)
+                        if getattr(sres, "cand_qs", None) is not None
+                        else np.zeros(8, dtype=np.float32)
+                    ),
+                    "cand_priors": (
+                        np.asarray(sres.cand_priors, dtype=np.float32)
+                        if getattr(sres, "cand_priors", None) is not None
+                        else np.zeros(8, dtype=np.float32)
+                    ),
+                    "cand_valid": (
+                        np.asarray(sres.cand_valid, dtype=bool)
+                        if getattr(sres, "cand_valid", None) is not None
+                        else np.zeros(8, dtype=bool)
+                    ),
                     "ep_seed": int(game_ids[s]),
                     "ante_up": ante_up,
+                    "ante_cleared": int(ante_before[s]) if ante_up else 0,
                 }
             )
             ante_before[s] = next_ante
@@ -451,6 +523,15 @@ def _collect_search_games(
                             cur_a = 0.0
                         z_ante_arr[t] = cur_a
 
+                    max_ante_cl = max([0] + [int(x.get("ante_cleared", 0)) for x in tr])
+                    if won_flag:
+                        max_ante_cl = max(max_ante_cl, 8)
+                    z_surv_row = np.array(
+                        [1.0 if (won_flag or max_ante_cl >= (k_s + 1)) else 0.0 for k_s in range(7)],
+                        dtype=np.float32,
+                    )
+                    z_surv_arr = np.broadcast_to(z_surv_row, (ep_len, 7)).copy()
+
                     # 8-step ahead dollar target matching RolloutBuffer
                     dh = dlr_hist[s]
                     z_dlr_arr = np.array(
@@ -471,6 +552,11 @@ def _collect_search_games(
                     kl_b = np.array([x["kl"] for x in tr], dtype=np.float32)
                     ov_b = np.array([x["ov"] for x in tr], dtype=bool)
                     am_b = np.array([x["actor_mask"] for x in tr], dtype=bool)
+                    ifs_b = np.array([x["is_full_search"] for x in tr], dtype=bool)
+                    ca_b = np.stack([x["cand_actions"] for x in tr], axis=0)
+                    cq_b = np.stack([x["cand_qs"] for x in tr], axis=0)
+                    cp_b = np.stack([x["cand_priors"] for x in tr], axis=0)
+                    cv_b = np.stack([x["cand_valid"] for x in tr], axis=0)
                     seed_b = np.array([x["ep_seed"] for x in tr], dtype=np.int64)
                     prio = replay.compute_priorities(q_b, v_b, kl_b + 0.25 * np.abs(z_win_arr - v_b), ov_b)
 
@@ -486,12 +572,18 @@ def _collect_search_games(
                         z_ante=z_ante_arr,
                         z_dlr=z_dlr_arr,
                         dlr_mask=dlr_mask_arr,
+                        z_surv=z_surv_arr,
                         q_search=q_b,
                         v_prior=v_b,
                         overrode=ov_b,
                         priorities=prio,
                         actor_mask=am_b,
                         ep_seed=seed_b,
+                        is_full_search=ifs_b,
+                        cand_actions=ca_b,
+                        cand_qs=cq_b,
+                        cand_priors=cp_b,
+                        cand_valid=cv_b,
                     )
 
                 trajs[s].clear()
@@ -826,6 +918,20 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             len_buckets=cfg.len_buckets,
             compile_model=bool(cfg.compile_model),
         )
+    combat_net = (
+        build_policy(
+            groups,
+            device,
+            weights=cfg.combat_weights,
+            len_buckets=cfg.len_buckets,
+            compile_model=False,
+        )
+        if getattr(cfg, "combat_weights", "")
+        else None
+    )
+    if combat_net is not None:
+        combat_net.model.eval()
+        combat_net.model.requires_grad_(False)
     critic_fold_models: list[Any] | None = None
     if cfg.critic_fold_weights:
         fold_paths = [p.strip() for p in cfg.critic_fold_weights.split(",") if p.strip()]
@@ -850,7 +956,19 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
     resolved_critic_type = str(net.config.get("critic_type", getattr(net.model, "critic_type", "hl_gauss")))
     resolved_aux_ver = int(net.config.get("aux_version", 1))
     macro_lora_active = int(getattr(net.model, "macro_lora_rank", 0)) > 0
-    if macro_lora_active:
+    if bool(getattr(cfg, "critic_only", False)):
+        n_cr_p = 0
+        for pname, param in net.model.named_parameters():
+            keep_grad = pname.startswith(("v_dist.", "v.", "critic_folds.", "aux."))
+            param.requires_grad_(keep_grad)
+            if keep_grad:
+                n_cr_p += int(param.numel())
+        print(
+            f"[ExIt:{cfg.name}] Critic-Only calibration mode active "
+            f"(trainable={n_cr_p:,} critic+aux params; actor & trunk 100% frozen).",
+            flush=True,
+        )
+    elif macro_lora_active:
         n_lora_p = 0
         for pname, param in net.model.named_parameters():
             keep_grad = ("_lora." in pname) or ("lora_" in pname)
@@ -864,15 +982,25 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
         )
     opt, emb_ids = build_optimizer(
         net.model,
-        optimizer=("adamw" if macro_lora_active else cfg.optimizer),
+        optimizer=("adamw" if (macro_lora_active or bool(getattr(cfg, "critic_only", False))) else cfg.optimizer),
         lr=cfg.lr,
-        weight_decay=(0.01 if macro_lora_active else cfg.weight_decay),
+        weight_decay=(0.01 if (macro_lora_active or bool(getattr(cfg, "critic_only", False))) else cfg.weight_decay),
         muon_wd=cfg.muon_wd,
         embed_adam=cfg.embed_adam,
         fast_opt=True,
         dev=device,
         emb_params=net.emb_params,
         shop_preview_lr_mult=float(getattr(cfg, "shop_preview_lr_mult", 1.0)),
+    )
+    ema_decay = float(getattr(cfg, "ema_decay", 0.0))
+    ema_state: dict[str, torch.Tensor] | None = (
+        {
+            k: v.detach().float().clone()
+            for k, v in net.model.state_dict().items()
+            if torch.is_floating_point(v)
+        }
+        if 0.0 < ema_decay < 1.0
+        else None
     )
     pick_fn = net.pick_train or net.model.pick_cards
 
@@ -942,6 +1070,7 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             combat_solver=bool(cfg.combat_solver or cfg.full_combat),
             full_combat=bool(cfg.full_combat),
             combat_weights=bool(cfg.dynamic_combat_weights),
+            combat_net=combat_net,
             include_sampled=False,
         )
         best_eval_win = float(ev0["greedy_win"])
@@ -1007,11 +1136,16 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 value_source=cfg.value_source,
                 critic_is_pwin=critic_is_pwin,
                 critic_fold_models=critic_fold_models,
+                critic_lcb_beta=float(getattr(cfg, "critic_lcb_beta", 0.0)),
                 lp_prior_mix=cfg.lp_prior_mix,
                 q_span_floor=cfg.q_span_floor,
                 combat_solver=bool(cfg.combat_solver or cfg.full_combat),
+                rollout_combat_solver=bool(getattr(cfg, "rollout_combat_solver", False)),
                 full_combat=bool(cfg.full_combat),
                 combat_weights=bool(cfg.dynamic_combat_weights),
+                combat_model=(combat_net.model if combat_net is not None else None),
+                playout_cap_p=float(getattr(cfg, "playout_cap_p", 1.0)),
+                macro_explore_prob=float(getattr(cfg, "macro_explore_prob", 0.0)),
                 macro_vine_search=bool(cfg.macro_vine_search),
                 macro_search_max_ante=int(cfg.macro_search_max_ante),
                 macro_search_arms=int(cfg.macro_search_arms),
@@ -1070,7 +1204,20 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
             last_dp_t = time.perf_counter()
             try:
                 for _step_i in dist_pbar:
-                    batch_full = replay.sample(cfg.batch_size, rng, device, override_frac=cfg.override_frac)
+                    strat_active = (not cfg.critic_only) and (float(cfg.override_frac) > 0.0 or float(cfg.full_search_frac) > 0.0)
+                    split_critic_batch = strat_active and (not macro_lora_active) and (float(cfg.value_weight) > 0.0 or float(cfg.aux_coef) > 0.0)
+                    batch_full = replay.sample(
+                        cfg.batch_size,
+                        rng,
+                        device,
+                        override_frac=cfg.override_frac,
+                        full_search_frac=cfg.full_search_frac,
+                    )
+                    critic_full = (
+                        replay.sample(cfg.batch_size, rng, device, override_frac=0.0, full_search_frac=0.0)
+                        if split_critic_batch
+                        else None
+                    )
                     opt.zero_grad(set_to_none=True)
                     bs_tot = int(batch_full["obs"].shape[0])
                     step_m: dict[str, float] = {}
@@ -1081,19 +1228,49 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                             net.model,
                             sub,
                             pick_weight=cfg.pick_weight,
-                            value_weight=(0.0 if macro_lora_active else cfg.value_weight),
-                            aux_coef=(0.0 if macro_lora_active else cfg.aux_coef),
+                            value_weight=(0.0 if (macro_lora_active or split_critic_batch) else cfg.value_weight),
+                            aux_coef=(0.0 if (macro_lora_active or split_critic_batch) else cfg.aux_coef),
                             ent_reg=cfg.ent_reg,
                             anchor=distill_anchor,
                             anchor_kl_coef=cfg.distill_anchor_kl,
                             amp=amp,
                             pick_fn=pick_fn,
-                            macro_only_actor=macro_lora_active,
+                            macro_only_actor=bool(macro_lora_active or getattr(cfg, "macro_only_actor", False)),
+                            sted_coef=float(getattr(cfg, "sted_coef", 0.0)),
+                            sted_margin=float(getattr(cfg, "sted_margin", 0.04)),
+                            critic_only=bool(getattr(cfg, "critic_only", False)),
                         )
                         if loss_sub.requires_grad:
                             (loss_sub * scale).backward()
                         for mk, mv in m_sub.items():
+                            if split_critic_batch and mk in ("val_loss", "oof_brier", "brier", "aux_win_bce", "aux_ante_bce", "aux_dlr_l1", "aux_surv_bce", "p_win_mean"):
+                                continue
                             step_m[mk] = step_m.get(mk, 0.0) + mv * scale
+                    if critic_full is not None:
+                        cs_tot = int(critic_full["obs"].shape[0])
+                        for s0 in range(0, cs_tot, mb_size):
+                            csub = {k: v[s0 : s0 + mb_size] for k, v in critic_full.items()}
+                            cscale = float(csub["obs"].shape[0]) / float(cs_tot)
+                            closs, cm = distill_batch_loss(
+                                net.model,
+                                csub,
+                                pick_weight=0.0,
+                                value_weight=cfg.value_weight,
+                                aux_coef=cfg.aux_coef,
+                                ent_reg=0.0,
+                                anchor=None,
+                                anchor_kl_coef=0.0,
+                                amp=amp,
+                                pick_fn=pick_fn,
+                                macro_only_actor=False,
+                                sted_coef=0.0,
+                                critic_only=True,
+                            )
+                            if closs.requires_grad:
+                                (closs * cscale).backward()
+                            for mk in ("val_loss", "oof_brier", "brier", "aux_win_bce", "aux_ante_bce", "aux_dlr_l1", "aux_surv_bce", "p_win_mean"):
+                                if mk in cm:
+                                    step_m[mk] = step_m.get(mk, 0.0) + cm[mk] * cscale
                     opts = getattr(opt, "opts", None)
                     if opts is not None and len(opts) >= 2:
                         muon_clip = float(getattr(cfg, "muon_max_grad_norm", 0.0) or cfg.max_grad_norm)
@@ -1107,6 +1284,15 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                     else:
                         nn.utils.clip_grad_norm_(net.model.parameters(), float(getattr(cfg, "adam_max_grad_norm", 0.0) or cfg.max_grad_norm))
                     opt.step()
+                    if ema_state is not None:
+                        with torch.no_grad():
+                            d_ema = ema_decay
+                            for ek, p_cur in net.model.named_parameters():
+                                if ek in ema_state:
+                                    ema_state[ek].mul_(d_ema).add_(p_cur.detach().float(), alpha=(1.0 - d_ema))
+                            for ek, b_cur in net.model.named_buffers():
+                                if ek in ema_state:
+                                    ema_state[ek].copy_(b_cur.detach().float())
                     for mk, mv in step_m.items():
                         distill_accum.setdefault(mk, []).append(mv)
                     now_dp = time.perf_counter()
@@ -1129,6 +1315,10 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
         eval_s = 0.0
         post_ev: dict[str, Any] | None = None
         rolled_back = False
+        live_backup: dict[str, torch.Tensor] | None = None
+        if ema_state is not None:
+            live_backup = {k: v.detach().clone() for k, v in net.model.state_dict().items()}
+            net.model.load_state_dict({k: v.to(dtype=net.model.state_dict()[k].dtype) for k, v in ema_state.items()}, strict=False)
         if cfg.eval_episodes > 0 and distill_mean and cfg.eval_every_cycles > 0 and (cycle % cfg.eval_every_cycles == 0 or cycle == cfg.cycles):
             t_ev0 = time.perf_counter()
             post_ev = evaluate_policy(
@@ -1143,6 +1333,7 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 combat_solver=bool(cfg.combat_solver or cfg.full_combat),
                 full_combat=bool(cfg.full_combat),
                 combat_weights=bool(cfg.dynamic_combat_weights),
+                combat_net=combat_net,
                 include_sampled=False,
             )
             eval_s += time.perf_counter() - t_ev0
@@ -1158,8 +1349,18 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 net.model.load_state_dict(best_blob["model"])
                 if "opt" in best_blob:
                     opt.load_state_dict(best_blob["opt"])
+                if ema_state is not None:
+                    ema_state = {
+                        k: v.detach().float().clone()
+                        for k, v in net.model.state_dict().items()
+                        if torch.is_floating_point(v)
+                    }
+                live_backup = None
 
         # 3. Interleaved On-Policy P(win) PPO Fine-Tuning
+        if live_backup is not None and not rolled_back and cfg.ppo_updates_per_cycle > 0:
+            net.model.load_state_dict(live_backup, strict=False)
+            live_backup = None
         t_phase = time.perf_counter()
         if rolled_back:
             ppo_stats: dict[str, float] = {"rolled_back": 1.0}
@@ -1208,6 +1409,7 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                     combat_solver=bool(cfg.combat_solver or cfg.full_combat),
                     full_combat=bool(cfg.full_combat),
                     combat_weights=bool(cfg.dynamic_combat_weights),
+                    combat_net=combat_net,
                     include_sampled=False,
                 )
                 eval_s += time.perf_counter() - t_ev1
@@ -1246,6 +1448,9 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
         row["eval_s"] = round(eval_s, 2)
         row["elapsed_sec"] = time.perf_counter() - t0
 
+        if live_backup is not None:
+            net.model.load_state_dict(live_backup, strict=False)
+            live_backup = None
         save_checkpoint(
             ckpt_path,
             net.model,
@@ -1319,12 +1524,17 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
     p.add_argument("--no-search-rounds", action="store_true")
     p.add_argument("--no-search-shops", action="store_true")
     p.add_argument("--combat-solver", action="store_true", help="Enable Phase E1.5/E2 Rust combat solver inside self-play, PPO, and eval.")
+    p.add_argument("--rollout-combat-solver", action="store_true", help="Also run Rust combat solver inside Macro-Vine rollout worlds (teacher parity).")
     p.add_argument("--full-combat", action="store_true", help="Enable full Regime A+B Rust combat oracle (skips round Gumbel search & masks actor distill).")
     p.add_argument("--dynamic-combat-weights", action="store_true", help="Feed batched GPU critic finite-difference CombatEconWeights into Rust solver.")
     p.add_argument("--v-mc-blend", type=float, default=0.0, help="Direct MC target blend for interleaved PPO critic.")
     p.add_argument("--no-mask-solver-actor", action="store_true", help="Do not mask actor KL/PG on solver-assisted steps.")
     p.add_argument("--critic-folds", type=int, default=None, help="Number of seed-fold cross-fitted critic heads (E=2..4).")
     p.add_argument("--critic-fold-weights", default="", help="Optional comma-separated external fold checkpoint paths.")
+    p.add_argument("--critic-lcb-beta", type=float, default=dflt.critic_lcb_beta, help="LCB beta (mu - beta * std) for fold/ensemble leaf evaluation.")
+    p.add_argument("--combat-weights", default=dflt.combat_weights, help="Optional frozen combat model `.pt` for decoupled SelectingHand execution.")
+    p.add_argument("--playout-cap-p", type=float, default=dflt.playout_cap_p, help="Playout Cap fraction p in (0, 1] performing full search; remaining 1-p run fast playouts for critic only.")
+    p.add_argument("--macro-explore-prob", type=float, default=dflt.macro_explore_prob, help="Forced exploratory macro action rate on non-full-search macro states.")
     p.add_argument("--shop-kl-tau", type=float, default=dflt.shop_kl_tau, help="Temperature tau for KL-regularized interior shop rollouts.")
     p.add_argument("--shop-kl-top-k", type=int, default=dflt.shop_kl_top_k, help="Top-K actions evaluated via probe_children per KL shop step.")
     p.add_argument("--shop-kl-depth", type=int, default=dflt.shop_kl_depth, help="Interior shop steps using KL lookahead probes.")
@@ -1354,9 +1564,11 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
     p.add_argument("--replay-capacity", type=int, default=dflt.replay_capacity)
     p.add_argument("--replay-alpha", type=float, default=dflt.replay_alpha)
     p.add_argument("--override-frac", type=float, default=dflt.override_frac, help="Fraction of each distillation batch stratified from overrode==True rows.")
+    p.add_argument("--full-search-frac", type=float, default=dflt.full_search_frac, help="Fraction of each distillation batch stratified from is_full_search==True macro rows.")
     p.add_argument("--distill-steps", type=int, default=dflt.distill_steps_per_cycle)
     p.add_argument("--distill-anchor-kl", type=float, default=dflt.distill_anchor_kl)
     p.add_argument("--distill-rollback-drop", type=float, default=dflt.distill_rollback_drop, help="Post-distill eval winrate drop threshold vs best.pt before rolling back.")
+    p.add_argument("--ent-reg", type=float, default=dflt.ent_reg, help="Entropy bonus weight during ExIt distillation (0.0 avoids macro entropy inflation).")
     p.add_argument("--batch-size", type=int, default=dflt.batch_size)
     p.add_argument("--microbatch-size", type=int, default=dflt.microbatch_size)
     p.add_argument("--lr", type=float, default=dflt.lr)
@@ -1389,6 +1601,12 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
     p.add_argument("--macro-early-blind-ante", type=int, default=dflt.macro_early_blind_ante)
     p.add_argument("--macro-lora-rank", type=int, default=dflt.macro_lora_rank)
     p.add_argument("--proposer-weights", default=dflt.proposer_weights)
+    p.add_argument("--macro-only-actor", action="store_true", help="Zero out SelectingHand actor gradients (keeps critic/aux training on all states).")
+    p.add_argument("--sted-coef", type=float, default=dflt.sted_coef, help="Pairwise StED hinge loss weight on decisive candidate Qs.")
+    p.add_argument("--sted-margin", type=float, default=dflt.sted_margin)
+    p.add_argument("--ema-decay", type=float, default=dflt.ema_decay, help="Optional EMA decay (e.g. 0.999) evaluated/saved at best.pt.")
+    p.add_argument("--critic-only", action="store_true", help="Freeze actor/trunk and calibrate only E=5 critic + v_dist + aux heads.")
+    p.add_argument("--no-replay-save", action="store_true", help="Skip writing multi-GB replay.pt to disk each cycle.")
     p.add_argument("--no-reorder-mask", action="store_true")
     p.add_argument("--critic-type", choices=("scalar", "hl_gauss", "hl_gauss_pwin"), default=dflt.critic_type)
     p.add_argument("--aux-version", type=int, default=dflt.aux_version)
@@ -1415,12 +1633,17 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         search_rounds=not ns.no_search_rounds,
         search_shops=not ns.no_search_shops,
         combat_solver=bool(ns.combat_solver or ns.full_combat),
+        rollout_combat_solver=bool(ns.rollout_combat_solver),
         full_combat=bool(ns.full_combat),
         dynamic_combat_weights=bool(ns.dynamic_combat_weights),
         v_mc_blend=float(ns.v_mc_blend),
         mask_solver_actor=not ns.no_mask_solver_actor,
         critic_folds=ns.critic_folds,
         critic_fold_weights=ns.critic_fold_weights,
+        critic_lcb_beta=float(ns.critic_lcb_beta),
+        combat_weights=str(ns.combat_weights),
+        playout_cap_p=float(ns.playout_cap_p),
+        macro_explore_prob=float(ns.macro_explore_prob),
         shop_kl_tau=float(ns.shop_kl_tau),
         shop_kl_top_k=int(ns.shop_kl_top_k),
         shop_kl_depth=int(ns.shop_kl_depth),
@@ -1449,9 +1672,17 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         replay_capacity=ns.replay_capacity,
         replay_alpha=ns.replay_alpha,
         override_frac=float(ns.override_frac),
+        full_search_frac=float(ns.full_search_frac),
+        replay_save=not ns.no_replay_save,
         distill_steps_per_cycle=ns.distill_steps,
         distill_anchor_kl=ns.distill_anchor_kl,
         distill_rollback_drop=float(ns.distill_rollback_drop),
+        ent_reg=float(ns.ent_reg),
+        macro_only_actor=bool(ns.macro_only_actor),
+        sted_coef=float(ns.sted_coef),
+        sted_margin=float(ns.sted_margin),
+        ema_decay=float(ns.ema_decay),
+        critic_only=bool(ns.critic_only),
         batch_size=ns.batch_size,
         microbatch_size=ns.microbatch_size,
         lr=ns.lr,

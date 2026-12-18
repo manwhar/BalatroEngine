@@ -107,6 +107,7 @@ class CriticWarmupConfig:
     stake_only: int = 0              # 0 = sample all 8 stakes using `stake_weights`; 1..8 = single stake
     stake_weights: tuple[float, ...] = DEFAULT_STAKE_WEIGHTS
     emphasize_hard_decks: bool = True
+    decks: str = ""                  # Optional comma-separated deck allowlist (e.g. "b_black,b_nebula")
     start_frac: float = 0.20
     start_reseed: bool = True
     start_min_ante: int = 1
@@ -165,6 +166,7 @@ class RLConfig:
     stake_only: int = 0              # 0 = all 8 stakes via `stake_weights`; 1..8 = single stake
     stake_weights: tuple[float, ...] = DEFAULT_STAKE_WEIGHTS
     emphasize_hard_decks: bool = True
+    decks: str = ""                  # Optional comma-separated deck allowlist (e.g. "b_black,b_nebula")
     reward_mode: str = "blinds"
     reward_blind: float = 1.0
     reward_blind_end: float = -1.0   # < 0 disables annealing; >= 0 linearly anneals reward_blind -> reward_blind_end
@@ -204,6 +206,7 @@ class RLConfig:
     gamma: float = 1.0
     gae_lambda: float = 0.95
     clip: float = 0.2
+    clip_high: float = 0.0           # Optional DAPO Clip-Higher upper epsilon (0 = use `clip`)
     epochs: int = 1
     minibatch_size: int = 4096
     microbatch_size: int = 4096
@@ -230,6 +233,7 @@ class RLConfig:
     crn_rloo_weight: float = 0.5
     crn_phase_lambda: float = 0.95
     crn_max_ep_steps: int = 750
+    crn_dapo: bool = False           # Zero actor gradient & mask PG on zero-contrast CRN groups
     macro_temp: float = 1.0          # Boltzmann temperature on Shop/BlindSelect/Pack steps during CRN rollouts
     dr_grpo: bool = True
     dr_grpo_adv_scale: float = 0.35
@@ -237,6 +241,7 @@ class RLConfig:
 
     # Phase E2 / Revamp: Solver-Coupled Co-Training, Fast Guard & On-Policy BU Macro KL
     combat_solver: bool = False
+    rollout_combat_solver: bool = False
     full_combat: bool = False
     fast_guard: bool = True
     dynamic_combat_weights: bool = False
@@ -373,6 +378,7 @@ class ExItConfig:
     stake_only: int = 8
     stake_weights: tuple[float, ...] = DEFAULT_STAKE_WEIGHTS
     emphasize_hard_decks: bool = True
+    decks: str = ""                  # Optional comma-separated deck allowlist (e.g. "b_black,b_nebula")
 
     # Outer loop cycles
     cycles: int = 10
@@ -385,6 +391,7 @@ class ExItConfig:
     search_rounds: bool = True
     search_shops: bool = True
     combat_solver: bool = False
+    rollout_combat_solver: bool = False
     full_combat: bool = False
     dynamic_combat_weights: bool = False
     v_mc_blend: float = 0.0
@@ -409,6 +416,10 @@ class ExItConfig:
     shop_conf_thresh: float = 0.80
     mask_solver_actor: bool = True
     critic_fold_weights: str = ""
+    critic_lcb_beta: float = 0.0
+    combat_weights: str = ""
+    playout_cap_p: float = 1.0
+    macro_explore_prob: float = 0.0
     round_samples: int = 4
     min_worlds: int = 4
     max_final_worlds: int = 8
@@ -422,10 +433,11 @@ class ExItConfig:
     q_span_floor: float = 0.0
 
     # Replay dataset & prioritized distillation
-    replay_capacity: int = 500_000
+    replay_capacity: int = 250_000
     replay_alpha: float = 0.3
     replay_beta: float = 0.4
     override_frac: float = 0.0
+    full_search_frac: float = 0.0
     replay_save: bool = True
     min_replay_to_train: int = 4096
 
@@ -448,6 +460,11 @@ class ExItConfig:
     ent_reg: float = 0.002
     distill_anchor_kl: float = 1.5
     distill_rollback_drop: float = 0.03
+    macro_only_actor: bool = False
+    sted_coef: float = 0.0
+    sted_margin: float = 0.04
+    ema_decay: float = 0.0
+    critic_only: bool = False
 
     # Interleaved short on-policy P(win) PPO fine-tuning between distillation cycles
     ppo_updates_per_cycle: int = 12

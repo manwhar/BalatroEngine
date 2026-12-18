@@ -66,7 +66,12 @@ def _make_item_json(key: str, sort_id: int, *, set_name: str = "Joker", cost: in
     }
 
 
-def build_rare_synergy_pool(*, stake: int = 8, seed: int = 42) -> tuple[StartPool, list[dict[str, Any]]]:
+def build_rare_synergy_pool(
+    *,
+    stake: int = 8,
+    seed: int = 42,
+    decks: list[str] | tuple[str, ...] | None = None,
+) -> tuple[StartPool, list[dict[str, Any]]]:
     """Builds a verified Ante-1 BlindSelect Pool B of rare jokers & hard-deck pivots using natural forward RNG."""
     templates: list[tuple[str, list[str], list[str], int | None, list[dict[str, str]]]] = [
         ("b_red", ["j_dna"], [], None, [{"rank": 13, "suit": "Spades", "seal": "Red", "center": "m_steel"}]),
@@ -94,6 +99,10 @@ def build_rare_synergy_pool(*, stake: int = 8, seed: int = 42) -> tuple[StartPoo
         ("b_plasma", ["j_stuntman"], [], None, []),
         ("b_anaglyph", ["j_throwback", "j_joker"], [], None, []),
     ]
+
+    deck_filter = {str(d).strip() for d in decks if str(d).strip()} if decks else None
+    if deck_filter:
+        templates = [tpl for tpl in templates if tpl[0] in deck_filter]
 
     pool = StartPool()
     points: list[dict[str, Any]] = []
@@ -396,6 +405,7 @@ class AsyncCRNCollector:
         combat_weights_estimator=None,
         mask_solver_actor: bool = False,
         macro_temp: float = 1.0,
+        crn_dapo: bool = False,
     ) -> None:
         self.env = env
         self.net = net
@@ -421,6 +431,7 @@ class AsyncCRNCollector:
         self.combat_weights_estimator = combat_weights_estimator
         self.mask_solver_actor = bool(mask_solver_actor)
         self.macro_temp = max(1.0, float(macro_temp))
+        self.crn_dapo = bool(crn_dapo)
         self._gmap: dict[str, tuple[int, int, int]] = dict(getattr(net.model, "g", {}))
 
         self.obs_len = int(env.obs_size)
@@ -940,7 +951,8 @@ class AsyncCRNCollector:
             r_sum = sum(rs)
             mean_r = r_sum / max(1, k_n)
             group_means.append(mean_r)
-            if any(abs(rw - mean_r) > 1e-6 for rw in rs):
+            has_contrast = any(abs(rw - mean_r) > 1e-6 for rw in rs)
+            if has_contrast:
                 nonzero_std_groups += 1
 
             for ep in grp:
@@ -964,7 +976,8 @@ class AsyncCRNCollector:
                 ante_all[cursor:end] = ep.ante
                 eplen_all[cursor:end] = L
                 gid_all[cursor:end] = g_idx
-                amask_all[cursor:end] = ep.actor_mask
+                drop_zero_pg = bool(self.crn_dapo and k_n > 1 and not has_contrast)
+                amask_all[cursor:end] = False if drop_zero_pg else ep.actor_mask
                 sfold_all[cursor:end] = int(ep.ticket.seed)
 
                 # Phase-indexed TD(lambda) anchored at true terminal R_T in {0, 1}
@@ -976,16 +989,19 @@ class AsyncCRNCollector:
                 ret_all[cursor:end] = g_ret
 
                 # RLOO blended with Phase-TD advantage, normalized per trajectory so L_win >> L_lose & reorders cannot inflate advantage mass
-                if k_n > 1:
-                    b_minus = (r_sum - ep.r_win) / float(k_n - 1)
-                    a_rloo = ep.r_win - b_minus
-                    adv_ep = w_rloo * a_rloo + (1.0 - w_rloo) * (g_ret - ep.v)
+                if self.crn_dapo and k_n > 1 and not has_contrast:
+                    adv_ep = np.zeros(L, dtype=np.float32)
                 else:
-                    adv_ep = g_ret - ep.v
-                adv_ep = adv_ep * np.float32(mean_ep_len / max(1.0, float(L)))
-                ro_pen = max(self.toggle_cost, self.unneeded_reorder_penalty)
-                if ro_pen > 0.0:
-                    adv_ep = adv_ep - np.float32(ro_pen) * ep.ro_unneeded
+                    if k_n > 1:
+                        b_minus = (r_sum - ep.r_win) / float(k_n - 1)
+                        a_rloo = ep.r_win - b_minus
+                        adv_ep = w_rloo * a_rloo + (1.0 - w_rloo) * (g_ret - ep.v)
+                    else:
+                        adv_ep = g_ret - ep.v
+                    adv_ep = adv_ep * np.float32(mean_ep_len / max(1.0, float(L)))
+                    ro_pen = max(self.toggle_cost, self.unneeded_reorder_penalty)
+                    if ro_pen > 0.0:
+                        adv_ep = adv_ep - np.float32(ro_pen) * ep.ro_unneeded
                 adv_all[cursor:end] = adv_ep
 
                 # Full-episode unbiased auxiliary targets

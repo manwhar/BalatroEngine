@@ -32,7 +32,7 @@ from ..models.io import build_policy
 from ..sim.env import ACTIONS, BalatroEnv, DECKS, SEL_FEATURES, obs_layout
 from ..sim.state_bridge import BLIND_NAME_TO_KEY, DECK_TO_KEY, EncodedTransition, encode_step
 
-CACHE_SCHEMA_VERSION = 8
+CACHE_SCHEMA_VERSION = 9
 DEFAULT_TRAJECTORIES_DIR = Path("output/prod/trajectories")
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent / "cache"
 
@@ -179,6 +179,7 @@ def _compile_single_vod(args: tuple[str, str, bool]) -> CompiledVOD:
                     int(z["schema_version"][0]) == CACHE_SCHEMA_VERSION
                     and int(z["file_size"][0]) == file_size
                     and int(z["mtime_ns"][0]) == mtime_ns
+                    and int(z["x"].shape[1]) == _full_obs_dim()
                 ):
                     meta = json.loads(str(z["meta_json"][0]))
                     return CompiledVOD(
@@ -532,7 +533,11 @@ def build_bc_datasets(
     if not force_rebuild and manifest_path.exists():
         try:
             man = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if man.get("fingerprint") == fp and man.get("schema_version") == CACHE_SCHEMA_VERSION:
+            if (
+                man.get("fingerprint") == fp
+                and man.get("schema_version") == CACHE_SCHEMA_VERSION
+                and man.get("obs_dim") == _full_obs_dim()
+            ):
                 s = man["summary"]
                 summary = BCDatasetSummary(
                     total_vods=int(s["total_vods"]),
@@ -609,6 +614,7 @@ def build_bc_datasets(
             json.dumps(
                 {
                     "schema_version": CACHE_SCHEMA_VERSION,
+                    "obs_dim": _full_obs_dim(),
                     "fingerprint": fp,
                     "summary": asdict(summary),
                 },

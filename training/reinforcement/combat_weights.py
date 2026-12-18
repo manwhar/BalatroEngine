@@ -78,10 +78,24 @@ def predict_pwin_tensor(
     critic_is_pwin: bool = False,
     seed_folds: torch.Tensor | None = None,
     critic_fold_models: Sequence[Any] | None = None,
+    lcb_beta: float = 0.0,
 ) -> torch.Tensor:
-    """Evaluates `[0, 1]` `P(win)` cleanly across scalar, HL-Gauss, and P(win)-critic / OOF models."""
+    """Evaluates `[0, 1]` `P(win)` cleanly across scalar, HL-Gauss, and P(win)-critic / OOF / LCB models."""
     use_amp = bool(amp and obs_t.device.type == "cuda")
+    beta = float(lcb_beta)
     if critic_fold_models:
+        if len(critic_fold_models) == 1:
+            fm0 = critic_fold_models[0]
+            return predict_pwin_tensor(
+                fm0,
+                obs_t,
+                amp=use_amp,
+                value_source=value_source,
+                critic_is_pwin=bool(critic_is_pwin or getattr(fm0, "critic_type", "") == "hl_gauss_pwin"),
+                seed_folds=seed_folds,
+                critic_fold_models=None,
+                lcb_beta=beta,
+            )
         vals = torch.stack(
             [
                 predict_pwin_tensor(
@@ -92,24 +106,40 @@ def predict_pwin_tensor(
                     critic_is_pwin=bool(critic_is_pwin or getattr(fm, "critic_type", "") == "hl_gauss_pwin"),
                     seed_folds=None,
                     critic_fold_models=None,
+                    lcb_beta=0.0,
                 )
                 for fm in critic_fold_models
             ],
             dim=1,
-        )
+        ).float()
         m_cnt = len(critic_fold_models)
-        if seed_folds is None or m_cnt < 2:
-            return vals.mean(dim=1)
-        m_idx = torch.arange(m_cnt, device=vals.device, dtype=seed_folds.dtype)
-        oof = (seed_folds[:, None] % m_cnt) != m_idx[None, :]
-        oof = torch.where(seed_folds[:, None] < 0, torch.ones_like(oof), oof)
-        oof_f = oof.float()
-        return (vals * oof_f).sum(dim=1) / oof_f.sum(dim=1).clamp(min=1.0)
+        if seed_folds is not None and m_cnt >= 3:
+            m_idx = torch.arange(m_cnt, device=vals.device, dtype=seed_folds.dtype)
+            oof = (seed_folds[:, None] % m_cnt) != m_idx[None, :]
+            oof = torch.where(seed_folds[:, None] < 0, torch.ones_like(oof), oof)
+            oof_f = oof.float()
+            cnt = oof_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+            mu = (vals * oof_f).sum(dim=1, keepdim=True) / cnt
+            var = (((vals - mu) ** 2) * oof_f).sum(dim=1, keepdim=True) / cnt
+            mu_s = mu.squeeze(1)
+            std = var.clamp(min=0.0).sqrt().squeeze(1)
+            return (mu_s - beta * std).clamp(0.0, 1.0) if beta != 0.0 else mu_s.clamp(0.0, 1.0)
+        if seed_folds is not None and m_cnt == 2:
+            m_idx = torch.arange(m_cnt, device=vals.device, dtype=seed_folds.dtype)
+            oof = (seed_folds[:, None] % m_cnt) != m_idx[None, :]
+            oof = torch.where(seed_folds[:, None] < 0, torch.ones_like(oof), oof)
+            oof_f = oof.float()
+            return ((vals * oof_f).sum(dim=1) / oof_f.sum(dim=1).clamp(min=1.0)).clamp(0.0, 1.0)
+        mu_s = vals.mean(dim=1)
+        if beta != 0.0 and m_cnt >= 2:
+            std = vals.std(dim=1, unbiased=False)
+            return (mu_s - beta * std).clamp(0.0, 1.0)
+        return mu_s.clamp(0.0, 1.0)
 
     is_pwin_head = bool(critic_is_pwin or getattr(model, "critic_type", "") == "hl_gauss_pwin")
     if value_source == "value" or (is_pwin_head and value_source == "auto"):
         if getattr(model, "critic_folds", None) is not None:
-            return model.predict_value_oof(obs_t, seed_folds=seed_folds, amp=use_amp).clamp(0.0, 1.0)
+            return model.predict_value_lcb(obs_t, seed_folds=seed_folds, lcb_beta=beta, amp=use_amp).clamp(0.0, 1.0)
         with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
             _, val_t = model(obs_t, extra=False)
         return val_t.float().clamp(0.0, 1.0)

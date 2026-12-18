@@ -34,7 +34,7 @@ from ..metrics.logger import MetricsLogger
 from ..models import hand_select as HS
 from ..models.io import PRESETS, build_policy, save_checkpoint
 from ..models.optim import build_optimizer
-from ..sim.env import ACTIONS, BalatroVecEnv, SEL_FEATURES, obs_layout
+from ..sim.env import ACTIONS, BalatroVecEnv, DECKS, SEL_FEATURES, obs_layout
 from .config import DEFAULT_STAKE_WEIGHTS, TRAINING_DIR, parse_stake_weights
 from .curriculum import TaskCurriculum
 from .eval import evaluate_policy
@@ -46,6 +46,7 @@ class OnlineDistillConfig:
 
     name: str = "d512_dagger_v1"
     teacher_weights: str = ""
+    teacher_map: str = ""            # Optional deck:ckpt comma-separated overrides for MOPD consolidation
     teacher_preset: str = "run95"
     student_preset: str = "d512"
     student_weights: str = ""        # Optional warm-start (empty = train student from scratch)
@@ -95,6 +96,10 @@ class OnlineDistillConfig:
 
     critic_type: str = "hl_gauss"
     aux_heads: bool = True
+    aux_version: int = 1
+    kl_mode: str = "forward"
+    combat_solver: bool = False
+    decks: str = ""
     bf16: bool = True
     len_buckets: int = 4
     compile_model: bool = False
@@ -139,10 +144,11 @@ def online_distill_loss(
     gate_weight: float = 0.5,
     value_weight: float = 0.5,
     aux_coef: float = 0.25,
+    kl_mode: str = "forward",
     amp: bool = True,
     pick_fn=None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Computes dense online teacher-student KL + RustMaskGate KL + pick NLL + HL-Gauss CE + aux loss."""
+    """Computes dense online teacher-student KL (`forward`/`reverse`/`js`) + RustMaskGate KL + pick NLL + HL-Gauss CE + aux loss."""
     s_raw = getattr(student_model, "_orig_mod", student_model)
     t_raw = getattr(teacher_model, "_orig_mod", teacher_model)
     pick_fn = pick_fn or s_raw.pick_cards
@@ -163,14 +169,21 @@ def online_distill_loss(
         s_v_logits = s_raw.v_dist.forward_logits(s_ro) if s_raw.v_dist is not None else None
         s_aux = s_raw.aux(s_ro) if s_raw.aux is not None else None
 
-    # 1. Exact forward KL(pi_teacher || pi_student) over legal actions
+    # 1. Exact forward / reverse / JS KL between teacher and student over legal actions
     t_p = torch.where(mb_mask, t_lp_all.float().exp(), torch.zeros_like(t_lp_all, dtype=torch.float32))
-    pos = (t_p > 1e-12) & mb_mask
-    kl_terms = torch.where(
-        pos,
-        t_p * (t_lp_all.float().clamp(min=-30.0) - s_lp_all.float().clamp(min=-30.0)),
-        torch.zeros_like(t_p),
-    )
+    t_lp_c = t_lp_all.float().clamp(min=-30.0)
+    s_lp_c = s_lp_all.float().clamp(min=-30.0)
+    if kl_mode == "forward":
+        pos = (t_p > 1e-12) & mb_mask
+        kl_terms = torch.where(pos, t_p * (t_lp_c - s_lp_c), torch.zeros_like(t_p))
+    else:
+        s_p = torch.where(mb_mask, s_lp_all.float().exp(), torch.zeros_like(s_lp_all, dtype=torch.float32))
+        rev_terms = torch.where((s_p > 1e-12) & mb_mask, s_p * (s_lp_c - t_lp_c), torch.zeros_like(s_p))
+        if kl_mode == "reverse":
+            kl_terms = rev_terms
+        else:
+            fwd_terms = torch.where((t_p > 1e-12) & mb_mask, t_p * (t_lp_c - s_lp_c), torch.zeros_like(t_p))
+            kl_terms = 0.5 * (fwd_terms + rev_terms)
     loss_kl = kl_terms.sum(dim=1).mean()
 
     # 2. RustMaskGate soft binary KL + card-pick pointer supervision on teacher's chosen action
@@ -340,19 +353,48 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
     obs_dim = obs_size + len(SEL_FEATURES)
     n_actions = len(ACTIONS)
 
-    # Frozen teacher (`d384 x 8`)
+    # Frozen teacher(s): index 0 is default `--teacher-weights`, optional `--teacher-map` per-deck overrides
     teacher_net = build_policy(
         groups,
         device,
         preset=cfg.teacher_preset,
         critic_type=cfg.critic_type,
         aux_heads=cfg.aux_heads,
+        aux_version=cfg.aux_version,
         weights=cfg.teacher_weights,
         len_buckets=cfg.len_buckets,
         compile_model=cfg.compile_model,
     )
     teacher_net.model.eval()
     teacher_net.model.requires_grad_(False)
+    teachers: list[Any] = [teacher_net]
+    path_to_tid: dict[str, int] = {str(Path(cfg.teacher_weights).resolve()): 0}
+    deck_to_tid: dict[str, int] = {}
+    if cfg.teacher_map:
+        for entry in str(cfg.teacher_map).split(","):
+            entry = entry.strip()
+            if not entry or ":" not in entry:
+                continue
+            dk_s, p_s = entry.split(":", 1)
+            dk_s, p_s = dk_s.strip(), p_s.strip()
+            r_p = str(Path(p_s).resolve())
+            if r_p not in path_to_tid:
+                tn = build_policy(
+                    groups,
+                    device,
+                    preset=cfg.teacher_preset,
+                    critic_type=cfg.critic_type,
+                    aux_heads=cfg.aux_heads,
+                    aux_version=cfg.aux_version,
+                    weights=p_s,
+                    len_buckets=cfg.len_buckets,
+                    compile_model=cfg.compile_model,
+                )
+                tn.model.eval()
+                tn.model.requires_grad_(False)
+                path_to_tid[r_p] = len(teachers)
+                teachers.append(tn)
+            deck_to_tid[dk_s] = path_to_tid[r_p]
 
     # Trainable student (`d512 x 12`)
     student_net = build_policy(
@@ -361,6 +403,7 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
         preset=cfg.student_preset,
         critic_type=cfg.critic_type,
         aux_heads=cfg.aux_heads,
+        aux_version=cfg.aux_version,
         weights=student_init,
         len_buckets=cfg.len_buckets,
         compile_model=cfg.compile_model,
@@ -412,6 +455,11 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
         threads=cfg.env_threads,
         seed_start=cfg.seed + start_update * cfg.num_envs,
     )
+    eval_decks = (
+        tuple(d.strip() for d in str(cfg.decks).split(",") if d.strip())
+        if str(cfg.decks).strip()
+        else DECKS
+    )
     curriculum = TaskCurriculum(
         env,
         seed=cfg.seed + start_update,
@@ -419,6 +467,7 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
         stake_only=cfg.stake_only,
         stake_weights=cfg.stake_weights,
         emphasize_hard_decks=cfg.emphasize_hard_decks,
+        decks=cfg.decks,
         start_frac=0.0,
     )
 
@@ -461,6 +510,7 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
     buf_sp = torch.empty((T, N, 4), dtype=torch.long, device=device)
     buf_pk = torch.empty((T, N, 5), dtype=torch.long, device=device)
     buf_pm = torch.empty((T, N, 5), dtype=torch.int32, device=device)
+    buf_tid = torch.zeros((T, N), dtype=torch.long, device=device)
 
     logger = MetricsLogger(
         metrics_dir,
@@ -504,17 +554,46 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
                 buf_x[t].copy_(x)
                 buf_mask[t].copy_(mask)
 
-                # Always query frozen teacher for pick labels (and actions for teacher-controlled envs)
-                t_a, _, _, t_pk, t_sp, t_pm = teacher_net.model.act(
-                    x,
-                    mask,
-                    spec_t,
-                    hctx_t,
-                    hctx_np,
-                    amp=amp,
-                    pick_fn=teacher_net.pick_roll,
-                    greedy=cfg.teacher_greedy_rollout,
-                )
+                # Always query routed frozen teacher(s) for pick labels (and actions for teacher-controlled envs)
+                if len(teachers) == 1:
+                    buf_tid[t].zero_()
+                    t_a, _, _, t_pk, t_sp, t_pm = teachers[0].model.act(
+                        x,
+                        mask,
+                        spec_t,
+                        hctx_t,
+                        hctx_np,
+                        amp=amp,
+                        pick_fn=teachers[0].pick_roll,
+                        greedy=cfg.teacher_greedy_rollout,
+                    )
+                else:
+                    tids_cur = np.array([deck_to_tid.get(curriculum.cur[i].deck, 0) for i in range(N)], dtype=np.int64)
+                    tids_t = torch.from_numpy(tids_cur).to(device)
+                    buf_tid[t].copy_(tids_t)
+                    t_a = torch.empty(N, dtype=torch.long, device=device)
+                    t_pk = torch.empty((N, 5), dtype=torch.long, device=device)
+                    t_sp = torch.empty((N, 4), dtype=torch.long, device=device)
+                    t_pm = torch.empty((N, 5), dtype=torch.int32, device=device)
+                    for tid_u in np.unique(tids_cur):
+                        tid_i = int(tid_u)
+                        tn_u = teachers[tid_i]
+                        sub_np = np.flatnonzero(tids_cur == tid_i)
+                        sub_idx = torch.from_numpy(sub_np).to(device)
+                        ta_s, _, _, tpk_s, tsp_s, tpm_s = tn_u.model.act(
+                            x.index_select(0, sub_idx),
+                            mask.index_select(0, sub_idx),
+                            spec_t.index_select(0, sub_idx),
+                            hctx_t.index_select(0, sub_idx),
+                            hctx_np[sub_np],
+                            amp=amp,
+                            pick_fn=tn_u.pick_roll,
+                            greedy=cfg.teacher_greedy_rollout,
+                        )
+                        t_a.index_copy_(0, sub_idx, ta_s)
+                        t_pk.index_copy_(0, sub_idx, tpk_s)
+                        t_sp.index_copy_(0, sub_idx, tsp_s)
+                        t_pm.index_copy_(0, sub_idx, tpm_s)
                 buf_sp[t].copy_(t_sp)
                 buf_pk[t].copy_(t_pk)
                 buf_pm[t].copy_(t_pm)
@@ -549,8 +628,10 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
                     exec_pk = torch.where(use_t_dev[:, None], t_pk, s_pk)
 
                 apk = torch.cat([exec_a[:, None], exec_pk], dim=1).cpu().numpy()
-                a_np = apk[:, 0]
+                a_np = np.ascontiguousarray(apk[:, 0], dtype=np.int32)
                 pk_np = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
+                if cfg.combat_solver:
+                    env.apply_combat_solver(a_np, pk_np, None, full_combat=False)
 
                 rseeds = curriculum.random_seeds(seed_rng)
                 o, _, term, trunc, info = env.step(a_np, pk_np, reset_seeds=rseeds)
@@ -571,6 +652,7 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
             flat_sp = buf_sp.reshape(batch_steps, 4)
             flat_pk = buf_pk.reshape(batch_steps, 5)
             flat_pm = buf_pm.reshape(batch_steps, 5)
+            flat_tid = buf_tid.reshape(batch_steps)
 
             mb_size = max(1, min(int(cfg.minibatch_size), batch_steps))
             ub_size = max(1, min(int(cfg.microbatch_size), mb_size))
@@ -586,25 +668,54 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
                     step_m: dict[str, float] = {}
                     for u0 in range(0, mb_n, ub_size):
                         u_idx = mb_idx[u0 : u0 + ub_size]
-                        scale = float(u_idx.numel()) / float(mb_n)
-                        loss_u, m_u = online_distill_loss(
-                            student_net.model,
-                            teacher_net.model,
-                            flat_x.index_select(0, u_idx),
-                            flat_mask.index_select(0, u_idx),
-                            flat_sp.index_select(0, u_idx),
-                            flat_pk.index_select(0, u_idx),
-                            flat_pm.index_select(0, u_idx),
-                            pick_weight=cfg.pick_weight,
-                            gate_weight=cfg.gate_weight,
-                            value_weight=cfg.value_weight,
-                            aux_coef=cfg.aux_coef,
-                            amp=amp,
-                            pick_fn=pick_fn,
-                        )
-                        (loss_u * scale).backward()
-                        for mk, mv in m_u.items():
-                            step_m[mk] = step_m.get(mk, 0.0) + mv * scale
+                        if len(teachers) == 1:
+                            scale = float(u_idx.numel()) / float(mb_n)
+                            loss_u, m_u = online_distill_loss(
+                                student_net.model,
+                                teachers[0].model,
+                                flat_x.index_select(0, u_idx),
+                                flat_mask.index_select(0, u_idx),
+                                flat_sp.index_select(0, u_idx),
+                                flat_pk.index_select(0, u_idx),
+                                flat_pm.index_select(0, u_idx),
+                                pick_weight=cfg.pick_weight,
+                                gate_weight=cfg.gate_weight,
+                                value_weight=cfg.value_weight,
+                                aux_coef=cfg.aux_coef,
+                                kl_mode=cfg.kl_mode,
+                                amp=amp,
+                                pick_fn=pick_fn,
+                            )
+                            (loss_u * scale).backward()
+                            for mk, mv in m_u.items():
+                                step_m[mk] = step_m.get(mk, 0.0) + mv * scale
+                        else:
+                            u_tids = flat_tid.index_select(0, u_idx)
+                            for tid_t in torch.unique(u_tids):
+                                tid_i = int(tid_t.item())
+                                sub_idx = u_idx[u_tids == tid_i]
+                                if sub_idx.numel() == 0:
+                                    continue
+                                scale = float(sub_idx.numel()) / float(mb_n)
+                                loss_u, m_u = online_distill_loss(
+                                    student_net.model,
+                                    teachers[tid_i].model,
+                                    flat_x.index_select(0, sub_idx),
+                                    flat_mask.index_select(0, sub_idx),
+                                    flat_sp.index_select(0, sub_idx),
+                                    flat_pk.index_select(0, sub_idx),
+                                    flat_pm.index_select(0, sub_idx),
+                                    pick_weight=cfg.pick_weight,
+                                    gate_weight=cfg.gate_weight,
+                                    value_weight=cfg.value_weight,
+                                    aux_coef=cfg.aux_coef,
+                                    kl_mode=cfg.kl_mode,
+                                    amp=amp,
+                                    pick_fn=pick_fn,
+                                )
+                                (loss_u * scale).backward()
+                                for mk, mv in m_u.items():
+                                    step_m[mk] = step_m.get(mk, 0.0) + mv * scale
                     nn.utils.clip_grad_norm_(student_net.model.parameters(), cfg.max_grad_norm)
                     opt.step()
                     for mk, mv in step_m.items():
@@ -633,10 +744,12 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
                     device,
                     episodes=cfg.eval_episodes,
                     stake=cfg.stake,
+                    decks=eval_decks,
                     threads=cfg.env_threads,
                     seed=cfg.eval_seed,
                     amp=amp,
                     reorder_mask=cfg.reorder_mask,
+                    combat_solver=cfg.combat_solver,
                     include_sampled=False,
                 )
                 row["eval_greedy_win"] = float(ev_res["greedy_win"])
@@ -728,7 +841,8 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
 def parse_args(argv: list[str] | None = None) -> OnlineDistillConfig:
     p = argparse.ArgumentParser(description="Online DAgger teacher-student distillation.")
     p.add_argument("--name", required=True)
-    p.add_argument("--teacher-weights", required=True, help="Frozen teacher checkpoint `.pt`.")
+    p.add_argument("--teacher-weights", required=True, help="Default frozen teacher checkpoint `.pt`.")
+    p.add_argument("--teacher-map", default="", help="Optional comma-separated deck:ckpt overrides (e.g. b_black:path/best.pt).")
     p.add_argument("--teacher-preset", choices=tuple(PRESETS.keys()), default="run95")
     p.add_argument("--student-preset", choices=tuple(PRESETS.keys()), default="d512")
     p.add_argument("--student-weights", default="", help="Optional student warm-start `.pt`.")
@@ -743,7 +857,9 @@ def parse_args(argv: list[str] | None = None) -> OnlineDistillConfig:
     p.add_argument("--stake-only", type=int, default=8)
     p.add_argument("--stake-weights", default="")
     p.add_argument("--uniform-decks", action="store_true")
+    p.add_argument("--decks", default="")
     p.add_argument("--no-reorder-mask", action="store_true")
+    p.add_argument("--combat-solver", action="store_true")
 
     p.add_argument("--teacher-rollout-prob-start", type=float, default=1.0)
     p.add_argument("--teacher-rollout-prob-end", type=float, default=0.25)
@@ -773,6 +889,9 @@ def parse_args(argv: list[str] | None = None) -> OnlineDistillConfig:
     p.add_argument("--eval-episodes", type=int, default=600)
     p.add_argument("--eval-seed", type=int, default=200_000)
     p.add_argument("--no-bf16", action="store_true")
+    p.add_argument("--critic-type", choices=("scalar", "hl_gauss", "hl_gauss_pwin"), default="hl_gauss")
+    p.add_argument("--aux-version", type=int, default=1)
+    p.add_argument("--kl-mode", choices=("forward", "reverse", "js"), default="forward")
     p.add_argument("--len-buckets", type=int, default=4)
     p.add_argument("--compile", action="store_true")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -781,6 +900,7 @@ def parse_args(argv: list[str] | None = None) -> OnlineDistillConfig:
     return OnlineDistillConfig(
         name=ns.name,
         teacher_weights=ns.teacher_weights,
+        teacher_map=ns.teacher_map,
         teacher_preset=ns.teacher_preset,
         student_preset=ns.student_preset,
         student_weights=ns.student_weights,
@@ -819,6 +939,11 @@ def parse_args(argv: list[str] | None = None) -> OnlineDistillConfig:
         eval_every=ns.eval_every,
         eval_episodes=ns.eval_episodes,
         eval_seed=ns.eval_seed,
+        critic_type=ns.critic_type,
+        aux_version=ns.aux_version,
+        kl_mode=ns.kl_mode,
+        combat_solver=ns.combat_solver,
+        decks=ns.decks,
         bf16=not ns.no_bf16,
         len_buckets=ns.len_buckets,
         compile_model=ns.compile,

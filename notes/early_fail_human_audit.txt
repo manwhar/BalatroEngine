@@ -1,0 +1,39 @@
+Used training/weights/vine_vine_stage2_h0_v1/last.pt.
+
+Run 1 (id 9) - Black Deck	NFKWUWYN
+(9-2) Safe thing to do here is probably go for the low diamond flush and concede a 2-hand win, though this move is theoretically defensible.
+(9-3) Hedging for both straights and keeping a pair at the expense of less cards discarded feels very risky to me
+Loss: Maximally punished for these slight judgment mistakes by getting terrible draw ordering.
+
+Run 2 (id 10) - Black Deck	LGCBHNTP
+(10-2) and (10-3) Discarding for hearts here is risky since you start with just two; then it hard commits to it. Admittedly, it's extremely unlucky not to draw the flush for the whole round, but that's why round 1 losses are rare.
+
+Run 3 (id 11) - Black Deck	NW7JSC7H
+Round 1: Could likely have won in 2 hands with more optimal play, but fine as-is.
+Lost to boss blind because it thought it had enough scoring with half joker but didn't notice that the boss requires 5 cards to be played, and thus half joker can't be used.
+My assumption is that it would have taken the flush or two pair level in the shop if it had realized it couldn't use half joker against the Psychic.
+
+Run 4 (id 12) - Black Deck	SK1ZYL78
+(12-4) Taking acrobat instead of buffoon pack is possibly defensible since it guarantees early score, but it's expensive which has compounding interest effects down the line and perishable so it's not permanent, so I like the agent's decision here.
+(12-7) Agent should have kept the rental straight joker until the end of round 2 in case of an extreme emergency situation (better to tank $3 loss than lose the run), but taking -$3 is so drastic on black deck that it prob would have lost anyway so this is a very minor optimization; not one that's really necessary
+(12-12) One pair of tens with a queen in hand wins. There's no reason not to play five cards to dig as hard as you can for queens; if you miss the queens, you might lose. That being said, it was able to find a winning line without drawing queens, so maybe it actually played better than I would have here.
+Boss blind: I would be digging much more aggressively. It's trying to greed reserved parking money but it needs to find one of three non-debuffed queens in the deck so that's not worth it here. Valid to take the parking for later but not valid to greed it so hard. Also it's holding debuffed face cards in hand which parking cannot activate.
+Very clearly didn't try to score very hard against the boss; likely because it didn't realize the debuffed queen would stop it from triggering shoot the moon/parking? or it just has no sense of when to go for money vs score, but that seems unlikely given that it does win most runs.
+
+Run 5 (id 13) - Black Deck	XQWJP6F1	
+(13-10) Got relatively lucky here drawing the full house with a club. I wouldn't assume that's always viable.
+(13-11) Gotta take matador here. It triggers $8 every time you trigger the boss debuff effect, and with the next boss being hearts, that's easy money which is incredibly important on black deck.
+(13-14) This arcana pack is probably not defensible on such low money. Also it skips odd todd, which is more consistent scoring. That easily clears next small blind, where model loses. Also it plays the small blind kind of poorly, playing a two pair for almost no points when it could have greeded for a full house which might have won. It's very tough to score 1k with just seeing double anyhow, so it shouldn't have been in that situation to begin with. That's a major oversight: it had a scoring option right there in the shop, and didn't take it, and lost because of it.
+Even if there was no scoring option in the shop, if it had taken matador it could have had an extra $4-12 and rerolled to find something. The arcana pack was a waste of money too, which could have been a reroll (though the model did have the extra money to reroll or take odd todd and chose to skip them)
+
+Run 6 - Anaglyph Deck	JS61LXH8 (id 17 [note: i used backspace a few times to go back some actions, so parts of this run might be under run 16; if you see missing actions check that])
+(17-2) I would not try to greed for both potential full house and straight, at the expense of discarding very few cards. Frankly, I would go for the clubs flush here. Going for the straight requires specifically a jack (1/4 chance), and a single pair of tens isn't close to a full house.
+Model wins in 3 hands, only taking a $1 cashout. The flush draw would have won in 1 or 2 hands, and the model would have gone into the first shop with more money.
+(17-9) Don't sell 8-ball here. One thing I've noticed is that the model loves to buy and sell rental jokers, which is actually completely harmless, but it's better (especially for something like 8-ball) to hold it in the blind in case you end up playing a non-winning hand containing eights, then you end up with a chance to get some value for free. This is an instance wher eit's a less marginal benefit compared to the straight joker in a previous run I audited.
+(17-12) Again we're discarding two cards with no clear plan to win except getting super lucky drawing specifically an ace or king. That's risky in of itself, but trying to also hedge a straight doesn't agree with the math. You're discarding 2 at a time and need specifically an ace, king, or ten (even if you get them, it doesn't win on its own and you need to follow up with 1-2 high pairs). There are 2 aces, 2 kings, and 4 tens, so that's 8 possible cards you could draw. You only have 4 hands/discards remaining, so discarding 2 each time only lets you see 8/49 cards. Chances you get one of the specific ones you want are not high enough for that to be the winning line.
+Model does pivot out of that strategy but not before burning a valuable discard and ultimately losing the run to bad draws because it banked too much on that extreme hedge. It's a tough situation to win big blind on gold stake without any scoring jokers, and the first shop was played fine (aside from the 8-ball sell which was unlikely to gain any scoring advantage), so the model just got unlucky to end up without jokers, but I think that blind was winnable if it played more optimally.
+
+Run 7 (id 18) - Anaglyph Deck	Q8HHQXT8
+Early small blind; played 3 queens and should have committed harder to hearts. Resulted in a 3-hand win that could have been a 2-hand win if it used a hand to dig for flushes.
+(18-7) Droll joker could be the safer option here; buffoon pack doesn't guarantee scoring. It gets bailed out because it finds a stickerless half joker, which is way better than the droll. I think buffoon pack is defensible but not what I would have done, and definitely not the right play knowing how poorly it does at jokerless big blind.
+(18-14) Take odd todd. Very strong chips + mult is an early game recipe for success that lets you win blinds easily and gives flexibility to scale jokers later on and save money to find a long-term plan. Also, next blind is psychic so again you just lose. Exact situation as before actually: lost to psychic with half joker because it didn't realize half joker fails here.

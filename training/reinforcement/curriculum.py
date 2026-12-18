@@ -40,6 +40,7 @@ class TaskCurriculum:
         stake_only: int = 0,
         stake_weights: Sequence[float] = DEFAULT_STAKE_WEIGHTS,
         emphasize_hard_decks: bool = True,
+        decks: Sequence[str] | str | None = None,
         start_frac: float = 0.20,
         start_reseed: bool = True,
         trajectories_dir: str | None = None,
@@ -61,6 +62,14 @@ class TaskCurriculum:
 
         cw = default_combo_weights(stake_weights=self.stake_weights, emphasize_hard_decks=emphasize_hard_decks)
         table = combo_weight_table(cw, stake_only=self.stake_only)
+        allow_d: set[str] = set()
+        if decks:
+            raw_d = [x.strip() for x in decks.split(",")] if isinstance(decks, str) else [str(x).strip() for x in decks]
+            allow_d = {x for x in raw_d if x}
+            if allow_d:
+                filtered = [row for row in table if row[0][0] in allow_d]
+                if filtered:
+                    table = filtered
         self.combos = [c for c, _ in table]
         w = np.array([wt for _, wt in table], dtype=np.float64)
         self.combo_probs = w / w.sum()
@@ -79,6 +88,14 @@ class TaskCurriculum:
                     max_points_per_run=max_points_per_run,
                     max_runs=max_pool_runs,
                 )
+            if self.points and allow_d:
+                f_pts = [pt for pt in self.points if str(pt.get("deck", "")) in allow_d]
+                if f_pts:
+                    self.points = f_pts
+            if self.points and self.stake_only > 0:
+                s_pts = [pt for pt in self.points if int(pt.get("stake", self.stake)) == self.stake_only]
+                if s_pts:
+                    self.points = s_pts
             if not self.points:
                 print("[Curriculum] Warning: empty StartPool; falling back to 100% fresh starts.", flush=True)
                 self.start_frac = 0.0

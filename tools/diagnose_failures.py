@@ -232,16 +232,63 @@ def diagnose_checkpoint(
                 [torch.from_numpy(buf).to(dev), torch.from_numpy(o["selection"]).to(dev)],
                 dim=1,
             )
-            a_t, _, _, pk_t, _, pm_t = net.model.act(
-                obs_t,
-                torch.from_numpy(info["action_mask"]).to(dev),
-                torch.from_numpy(info["sel_spec"]).to(dev).long(),
-                torch.from_numpy(info["hand_ctx"]).to(dev),
-                info["hand_ctx"],
-                amp=amp,
-                pick_fn=net.pick_roll,
-                greedy=not stochastic,
-            )
+            mask_t = torch.from_numpy(info["action_mask"]).to(dev)
+            spec_t = torch.from_numpy(info["sel_spec"]).to(dev).long()
+            hctx_t = torch.from_numpy(info["hand_ctx"]).to(dev)
+            if getattr(net.model, "combat_scorer", None) is not None:
+                is_sh_d = np.argmax(buf[:, sc_off : sc_off + 10], axis=1) == 1
+                sh_i = np.flatnonzero(is_sh_d)
+                ma_i = np.flatnonzero(~is_sh_d)
+                a_t = torch.zeros(n_envs, dtype=torch.long, device=dev)
+                pk_t = torch.full((n_envs, 5), -1, dtype=torch.long, device=dev)
+                pm_t = torch.zeros((n_envs, 5), dtype=torch.int32, device=dev)
+                if len(ma_i) > 0:
+                    ma_t = torch.from_numpy(ma_i.astype(np.int64)).to(dev)
+                    ma_a, _, _, ma_pk, _, ma_pm = net.model.act(
+                        obs_t.index_select(0, ma_t),
+                        mask_t.index_select(0, ma_t),
+                        spec_t.index_select(0, ma_t),
+                        hctx_t.index_select(0, ma_t),
+                        info["hand_ctx"][ma_i],
+                        amp=amp,
+                        pick_fn=net.pick_roll,
+                        greedy=not stochastic,
+                    )
+                    a_t[ma_t] = ma_a
+                    pk_t[ma_t] = ma_pk
+                    pm_t[ma_t] = ma_pm
+                if len(sh_i) > 0:
+                    sh_t = torch.from_numpy(sh_i.astype(np.int64)).to(dev)
+                    am_d, ad_d, aa_d, ap_d, af_d, av_d, _ = vec.write_combat_arms(sh_i)
+                    ca, cpk, _, _ = net.model.act_combat_arms(
+                        obs_t.index_select(0, sh_t),
+                        mask_t.index_select(0, sh_t),
+                        spec_t.index_select(0, sh_t),
+                        hctx_t.index_select(0, sh_t),
+                        info["hand_ctx"][sh_i],
+                        torch.from_numpy(am_d).to(dev),
+                        torch.from_numpy(ad_d).to(dev),
+                        torch.from_numpy(aa_d).to(dev),
+                        torch.from_numpy(ap_d).to(dev),
+                        torch.from_numpy(af_d).to(dev),
+                        torch.from_numpy(av_d).to(dev),
+                        amp=amp,
+                        pick_fn=net.pick_roll,
+                        greedy=not stochastic,
+                    )
+                    a_t[sh_t] = ca
+                    pk_t[sh_t] = cpk
+            else:
+                a_t, _, _, pk_t, _, pm_t = net.model.act(
+                    obs_t,
+                    mask_t,
+                    spec_t,
+                    hctx_t,
+                    info["hand_ctx"],
+                    amp=amp,
+                    pick_fn=net.pick_roll,
+                    greedy=not stochastic,
+                )
             a_np = np.ascontiguousarray(a_t.cpu().numpy(), dtype=np.int32)
             pk_np = np.ascontiguousarray(pk_t.cpu().numpy(), dtype=np.int32)
             pm_np = pm_t.cpu().numpy()

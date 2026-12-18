@@ -198,16 +198,9 @@ def predict_pwin_from_obs(
     critic_is_pwin: bool = False,
     seed_folds: torch.Tensor | None = None,
     critic_fold_models: Sequence[Any] | None = None,
+    lcb_beta: float = 0.0,
 ) -> torch.Tensor:
     """Batched GPU evaluation of `P(win)` on non-terminal leaf states."""
-    if seed_folds is None and not critic_fold_models:
-        return predict_pwin_tensor(
-            model,
-            obs_t,
-            amp=amp,
-            value_source=value_source,
-            critic_is_pwin=critic_is_pwin,
-        )
     return predict_pwin_tensor(
         model,
         obs_t,
@@ -216,6 +209,7 @@ def predict_pwin_from_obs(
         critic_is_pwin=critic_is_pwin,
         seed_folds=seed_folds,
         critic_fold_models=critic_fold_models,
+        lcb_beta=lcb_beta,
     )
 
 
@@ -260,6 +254,11 @@ class SearchResult:
     distill_sel_spec: np.ndarray | None = None
     distill_pick_masks: np.ndarray | None = None
     solver_controlled: bool = False
+    is_full_search: bool = True
+    cand_actions: np.ndarray | None = None
+    cand_qs: np.ndarray | None = None
+    cand_priors: np.ndarray | None = None
+    cand_valid: np.ndarray | None = None
 
 
 @dataclass(slots=True)
@@ -354,11 +353,16 @@ class BatchedSearchEngine:
         value_source: str = "auto",
         critic_is_pwin: bool = False,
         critic_fold_models: Sequence[Any] | None = None,
+        critic_lcb_beta: float = 0.0,
         lp_prior_mix: float = 0.005,
         q_span_floor: float = 0.0,
         combat_solver: bool = False,
+        rollout_combat_solver: bool = False,
         full_combat: bool = False,
         combat_weights: bool = False,
+        combat_model: Any | None = None,
+        playout_cap_p: float = 1.0,
+        macro_explore_prob: float = 0.0,
         macro_vine_search: bool = False,
         macro_search_max_ante: int = 5,
         macro_search_arms: int = 4,
@@ -416,11 +420,16 @@ class BatchedSearchEngine:
         self.value_source = str(value_source)
         self.critic_is_pwin = bool(critic_is_pwin)
         self.critic_fold_models = list(critic_fold_models) if critic_fold_models else None
+        self.critic_lcb_beta = float(critic_lcb_beta)
         self.lp_prior_mix = float(lp_prior_mix)
         self.q_span_floor = float(q_span_floor)
         self.combat_solver = bool(combat_solver or full_combat)
+        self.rollout_combat_solver = bool(rollout_combat_solver)
         self.full_combat = bool(full_combat)
         self.combat_weights = bool(combat_weights)
+        self.combat_model = combat_model
+        self.playout_cap_p = float(np.clip(playout_cap_p, 0.0, 1.0))
+        self.macro_explore_prob = float(np.clip(macro_explore_prob, 0.0, 0.5))
         self.macro_vine_search = bool(macro_vine_search)
         self.macro_search_max_ante = max(1, int(macro_search_max_ante))
         self.macro_search_arms = max(2, int(macro_search_arms))
@@ -1156,6 +1165,7 @@ class BatchedSearchEngine:
                 critic_is_pwin=self.critic_is_pwin,
                 seed_folds=sf_c,
                 critic_fold_models=self.critic_fold_models,
+                lcb_beta=self.critic_lcb_beta,
             )
             v_child[alive] = v_alive.float().cpu().numpy()
 
@@ -1180,6 +1190,83 @@ class BatchedSearchEngine:
                     pick_idx = 0
             a_np[s_i] = int(acts_arr[s0 + pick_idx])
             pk_np[s_i] = pk_probe_np[s0 + pick_idx]
+
+    @torch.no_grad()
+    def _act_split_combat(
+        self,
+        obs_t: torch.Tensor,
+        mask_t: torch.Tensor,
+        spec_t: torch.Tensor,
+        hctx_t: torch.Tensor,
+        hctx_np: np.ndarray,
+        obs_np_sub: np.ndarray,
+        *,
+        use_amp: bool,
+        greedy: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Acts cleanly with frozen `self.combat_model` on `SelectingHand` and `self.model` on Macro."""
+        if self.combat_model is None or self._sc_off is None:
+            a_sub, _, _, pk_sub, _, _ = self.model.act(
+                obs_t,
+                mask_t,
+                spec_t,
+                hctx_t,
+                hctx_np,
+                amp=use_amp,
+                pick_fn=self.net.pick_roll,
+                greedy=greedy,
+            )
+            apk = torch.cat([a_sub[:, None], pk_sub], dim=1).cpu().numpy()
+            return np.ascontiguousarray(apk[:, 0], dtype=np.int32), np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
+
+        n_c = int(obs_t.shape[0])
+        is_sh = np.argmax(obs_np_sub[:, self._sc_off : self._sc_off + 10], axis=1) == 1
+        a_out = np.zeros(n_c, dtype=np.int32)
+        pk_out = np.full((n_c, 5), -1, dtype=np.int32)
+        mac_idx = np.flatnonzero(~is_sh)
+        if len(mac_idx) > 0:
+            m_t = torch.from_numpy(mac_idx.astype(np.int64)).to(self.device)
+            a_m, _, _, pk_m, _, _ = self.model.act(
+                obs_t.index_select(0, m_t),
+                mask_t.index_select(0, m_t),
+                spec_t.index_select(0, m_t),
+                hctx_t.index_select(0, m_t),
+                hctx_np[mac_idx],
+                amp=use_amp,
+                pick_fn=self.net.pick_roll,
+                greedy=greedy,
+            )
+            apk_m = torch.cat([a_m[:, None], pk_m], dim=1).cpu().numpy()
+            a_out[mac_idx] = apk_m[:, 0]
+            pk_out[mac_idx] = apk_m[:, 1:]
+
+        sh_idx = np.flatnonzero(is_sh)
+        if len(sh_idx) > 0:
+            s_t = torch.from_numpy(sh_idx.astype(np.int64)).to(self.device)
+            cm_was_tr = self.combat_model.training
+            cm_prev_b = getattr(self.combat_model, "len_buckets", 1)
+            self.combat_model.eval()
+            try:
+                if hasattr(self.combat_model, "len_buckets"):
+                    self.combat_model.len_buckets = 1 if len(sh_idx) <= 64 else cm_prev_b
+                a_s, _, _, pk_s, _, _ = self.combat_model.act(
+                    obs_t.index_select(0, s_t),
+                    mask_t.index_select(0, s_t),
+                    spec_t.index_select(0, s_t),
+                    hctx_t.index_select(0, s_t),
+                    hctx_np[sh_idx],
+                    amp=use_amp,
+                    greedy=greedy,
+                )
+            finally:
+                if hasattr(self.combat_model, "len_buckets"):
+                    self.combat_model.len_buckets = cm_prev_b
+                if cm_was_tr:
+                    self.combat_model.train()
+            apk_s = torch.cat([a_s[:, None], pk_s], dim=1).cpu().numpy()
+            a_out[sh_idx] = apk_s[:, 0]
+            pk_out[sh_idx] = apk_s[:, 1:]
+        return a_out, pk_out
 
     @torch.no_grad()
     def _run_rollout_tasks(
@@ -1234,6 +1321,7 @@ class BatchedSearchEngine:
                 critic_is_pwin=self.critic_is_pwin,
                 seed_folds=sf_leaf,
                 critic_fold_models=self.critic_fold_models,
+                lcb_beta=self.critic_lcb_beta,
             )
             for (t_l, _, _, cl_l, fr_l), pv in zip(pending_leaves, pwin_t.tolist()):
                 if t_l.mode == "round":
@@ -1399,6 +1487,7 @@ class BatchedSearchEngine:
                                 critic_is_pwin=self.critic_is_pwin,
                                 seed_folds=sf_kl,
                                 critic_fold_models=self.critic_fold_models,
+                                lcb_beta=self.critic_lcb_beta,
                             )
                         elif has_folds and fold_lg_c is not None and (
                             self.value_source == "value" or self.critic_is_pwin or getattr(self.model, "critic_type", "") == "hl_gauss_pwin"
@@ -1409,7 +1498,9 @@ class BatchedSearchEngine:
                                 dtype=torch.long,
                             )
                             v_f_c = self.model.critic_folds.values_from_logits(fold_lg_c.index_select(0, kl_idx_t))
-                            v_curr_t = self.model.critic_folds.aggregate_oof(v_f_c, sf_kl).clamp(0.0, 1.0)
+                            v_curr_t = self.model.critic_folds.aggregate_lcb(
+                                v_f_c, sf_kl, lcb_beta=self.critic_lcb_beta
+                            ).clamp(0.0, 1.0)
                         else:
                             v_curr_t = extract_pwin(
                                 self.model,
@@ -1439,19 +1530,18 @@ class BatchedSearchEngine:
                             use_amp=use_amp,
                         )
                     else:
-                        a_sub, _, _, pk_sub, _, _ = self.model.act(
+                        acts_r, pks_r = self._act_split_combat(
                             obs_t,
                             mask_t,
                             spec_t,
                             hctx_t,
                             hctx_np,
-                            amp=use_amp,
-                            pick_fn=self.net.pick_roll,
+                            obs_buf[c_arr],
+                            use_amp=use_amp,
                             greedy=True,
                         )
-                        apk = torch.cat([a_sub[:, None], pk_sub], dim=1).cpu().numpy()
-                        a_np[c_arr] = apk[:, 0]
-                        pk_np[c_arr] = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
+                        a_np[c_arr] = acts_r
+                        pk_np[c_arr] = pks_r
 
                     if self.combat_solver and combat_mask_arr.any():
                         w_np = (
@@ -1631,12 +1721,15 @@ class BatchedSearchEngine:
                     critic_is_pwin=self.critic_is_pwin,
                     seed_folds=sf_root,
                     critic_fold_models=self.critic_fold_models,
+                    lcb_beta=self.critic_lcb_beta,
                 )
             elif has_folds and fold_lg_r is not None and (
                 self.value_source == "value" or self.critic_is_pwin or getattr(self.model, "critic_type", "") == "hl_gauss_pwin"
             ):
                 v_f_r = self.model.critic_folds.values_from_logits(fold_lg_r)
-                pwin_t = self.model.critic_folds.aggregate_oof(v_f_r, sf_root).clamp(0.0, 1.0)
+                pwin_t = self.model.critic_folds.aggregate_lcb(
+                    v_f_r, sf_root, lcb_beta=self.critic_lcb_beta
+                ).clamp(0.0, 1.0)
             else:
                 pwin_t = extract_pwin(
                     self.model,
@@ -1672,6 +1765,37 @@ class BatchedSearchEngine:
 
         # Classify games: bypass vs round search vs E3 POST_BLIND shop/skip search vs legacy beam
         st_list = [envs[i].status() for i in range(bsz)]
+        sh_decoupled_set: set[int] = set()
+        if self.combat_model is not None:
+            cm_idx = [i for i, st in enumerate(st_list) if st[0] == "SelectingHand" and not st[6] and not st[5]]
+            if cm_idx:
+                sh_decoupled_set.update(cm_idx)
+                cm_arr = np.asarray(cm_idx, dtype=np.int64)
+                cm_t = torch.from_numpy(cm_arr).to(self.device)
+                cm_was_tr = self.combat_model.training
+                self.combat_model.eval()
+                cm_prev_b = getattr(self.combat_model, "len_buckets", 1)
+                try:
+                    if hasattr(self.combat_model, "len_buckets"):
+                        self.combat_model.len_buckets = 1 if len(cm_idx) <= 64 else cm_prev_b
+                    cm_a, cm_lp, _, cm_pk, cm_sp, cm_pm = self.combat_model.act(
+                        x_t.index_select(0, cm_t),
+                        mask_t.index_select(0, cm_t),
+                        spec_t.index_select(0, cm_t),
+                        hctx_t.index_select(0, cm_t),
+                        hctx_np=hctx_np[cm_arr],
+                        amp=use_amp,
+                        greedy=True,
+                    )
+                finally:
+                    if hasattr(self.combat_model, "len_buckets"):
+                        self.combat_model.len_buckets = cm_prev_b
+                    if cm_was_tr:
+                        self.combat_model.train()
+                greedy_a_np[cm_arr] = cm_a.cpu().numpy()
+                g_pk_np[cm_arr] = cm_pk.cpu().numpy()
+                g_sp_np[cm_arr] = cm_sp.cpu().numpy()
+                g_pm_np[cm_arr] = cm_pm.cpu().numpy()
         w_map: dict[int, np.ndarray] = {}
         if self.combat_solver and self.combat_weights:
             sh_idx = [i for i, st in enumerate(st_list) if st[0] == "SelectingHand" and not st[6] and not st[5]]
@@ -1726,10 +1850,17 @@ class BatchedSearchEngine:
                     with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
                         p_logits, _, _, p_glob_h, _, _ = self.proposer_model(xp, extra=True)
                         p_lp, _ = self.proposer_model.action_dist(p_logits, p_glob_h, mp)
-                    p_top1 = p_lp.argmax(dim=-1).cpu().numpy()
+                    p_probs = p_lp.float().exp().cpu().numpy()
+                    p_top1 = p_probs.argmax(axis=-1)
                     for k_p, orig_i in enumerate(prop_check_gi):
                         pa = int(p_top1[k_p])
-                        proposer_disagrees_map[orig_i] = (pa != int(greedy_a_np[orig_i])) and (pa != _REORDER_ID)
+                        pa_p = float(p_probs[k_p, pa])
+                        st_p = str(st_list[orig_i][0])
+                        proposer_disagrees_map[orig_i] = (
+                            (pa != int(greedy_a_np[orig_i]))
+                            and (pa != _REORDER_ID)
+                            and (st_p == "BlindSelect" or pa_p >= 0.55)
+                        )
                 finally:
                     if hasattr(self.proposer_model, "len_buckets"):
                         self.proposer_model.len_buckets = prev_p_buckets
@@ -1948,6 +2079,26 @@ class BatchedSearchEngine:
                     self._last_macro_search_round[gid_i] = rnd_key
                     self._macro_searches_per_game[gid_i] = self._macro_searches_per_game.get(gid_i, 0) + 1
 
+            if mode == "macro_vine" and self.playout_cap_p < 1.0:
+                if float(self.rng.random()) >= self.playout_cap_p:
+                    mode = None
+                    if self.macro_explore_prob > 0.0 and int(mask_np[i].sum()) > 1 and float(self.rng.random()) < self.macro_explore_prob:
+                        legal_ex = [int(a) for a in np.flatnonzero(mask_np[i]) if int(a) != ga and int(a) != _REORDER_ID]
+                        if legal_ex:
+                            if st_name == "BlindSelect" and _SKIP_BLIND_ID in legal_ex:
+                                alt_a = _SKIP_BLIND_ID
+                            else:
+                                p_ex = np.maximum(0.0, probs_np[i, legal_ex].astype(np.float64))
+                                if float(p_ex.sum()) > 0.0:
+                                    p_ex = 0.5 * (p_ex / float(p_ex.sum())) + 0.5 / len(legal_ex)
+                                    alt_a = int(self.rng.choice(legal_ex, p=p_ex))
+                                else:
+                                    alt_a = int(self.rng.choice(legal_ex))
+                            ga = alt_a
+                            greedy_a_np[i] = alt_a
+                            if alt_a in {int(v) for v in spec_np[i, 0] if int(v) >= 0} if False else True:
+                                g_pk_np[i] = -1
+
             if mode is None:
                 p_vec = np.where(mask_np[i], probs_np[i], 0.0).astype(np.float32)
                 s_p = float(p_vec.sum())
@@ -1955,6 +2106,7 @@ class BatchedSearchEngine:
                     p_vec /= s_p
                 top3 = _format_top3(probs_np[i], mask_np[i])
                 pks = [int(p) for p in g_pk_np[i] if int(p) >= 0]
+                is_cm = i in sh_decoupled_set
                 results[i] = SearchResult(
                     action=ga,
                     picks=pks,
@@ -1971,6 +2123,8 @@ class BatchedSearchEngine:
                     distill_picks=list(pks),
                     distill_sel_spec=g_sp_np[i].copy(),
                     distill_pick_masks=g_pm_np[i].copy(),
+                    solver_controlled=is_cm,
+                    is_full_search=False,
                 )
             elif mode == "macro_vine":
                 macro_gi.append(i)
@@ -2799,6 +2953,7 @@ class BatchedSearchEngine:
                                     critic_is_pwin=self.critic_is_pwin,
                                     seed_folds=sf_alive,
                                     critic_fold_models=self.critic_fold_models,
+                                    lcb_beta=self.critic_lcb_beta,
                                 )
                             else:
                                 c_pwin_t = extract_pwin(
@@ -2819,6 +2974,7 @@ class BatchedSearchEngine:
                             critic_is_pwin=self.critic_is_pwin,
                             seed_folds=sf_alive,
                             critic_fold_models=self.critic_fold_models,
+                            lcb_beta=self.critic_lcb_beta,
                         ).float().cpu().numpy()
                         c_mask = None
                         c_lp_np = None
@@ -3353,18 +3509,15 @@ class BatchedSearchEngine:
         else:
             self._active_seq_plan.pop(job.game_id, None)
 
-        p_prior = np.where(job.mask_row, job.probs_row, 0.0).astype(np.float32)
-        s_p = float(p_prior.sum())
-        if s_p > 0.0:
-            p_prior /= s_p
-        else:
-            p_prior = job.mask_row.astype(np.float32) / max(1, int(job.mask_row.sum()))
-        if chosen.action != job.ga:
-            pi_imp = (0.15 * p_prior).astype(np.float32)
-            pi_imp[int(chosen.action)] += 0.85
-            pi_imp /= float(pi_imp.sum())
-        else:
-            pi_imp = p_prior
+        pi_imp, ca_arr, cq_arr, cp_arr, cv_arr = _build_completed_q_policy(
+            cands,
+            cand_q,
+            job.mask_row,
+            job.probs_row,
+            job.lp_row,
+            float(cand_q[greedy_ci]) if greedy_ci < len(cand_q) else float(job.pwin_val),
+            c_scale=self.c_scale,
+        )
         pos_kl = job.mask_row & (pi_imp > 1e-12)
         kl_val = (
             float(
@@ -3402,6 +3555,11 @@ class BatchedSearchEngine:
             distill_picks=list(chosen.picks),
             distill_sel_spec=np.asarray(chosen.sel_spec, dtype=np.int32),
             distill_pick_masks=np.asarray(chosen.pick_masks, dtype=np.int32),
+            is_full_search=True,
+            cand_actions=ca_arr,
+            cand_qs=cq_arr,
+            cand_priors=cp_arr,
+            cand_valid=cv_arr,
         )
 
     @torch.no_grad()
@@ -3456,12 +3614,13 @@ class BatchedSearchEngine:
                         critic_is_pwin=self.critic_is_pwin,
                         seed_folds=sf_root,
                         critic_fold_models=self.critic_fold_models,
+                        lcb_beta=self.critic_lcb_beta,
                     )
                 elif has_folds and fold_lg_r is not None and (
                     self.value_source == "value" or self.critic_is_pwin or getattr(self.model, "critic_type", "") == "hl_gauss_pwin"
                 ):
-                    pwin_t = self.model.critic_folds.aggregate_oof(
-                        self.model.critic_folds.values_from_logits(fold_lg_r), sf_root
+                    pwin_t = self.model.critic_folds.aggregate_lcb(
+                        self.model.critic_folds.values_from_logits(fold_lg_r), sf_root, lcb_beta=self.critic_lcb_beta
                     ).clamp(0.0, 1.0)
                 else:
                     pwin_t = extract_pwin(
@@ -3560,6 +3719,7 @@ class BatchedSearchEngine:
                 reorder_mask=self.reorder_mask,
                 obs_hide_face_down=True,
                 disable_softlocks=True,
+                auto_cashout=True,
             )
             self._mv_slot_meta = [None] * cap
             self._mv_free_slots = list(range(cap))
@@ -3620,6 +3780,7 @@ class BatchedSearchEngine:
                 critic_is_pwin=self.critic_is_pwin,
                 seed_folds=sf_leaf,
                 critic_fold_models=self.critic_fold_models,
+                lcb_beta=self.critic_lcb_beta,
             )
             pv_np = pwin_t.float().cpu().numpy()
             items = list(pending_leaves)
@@ -3722,35 +3883,49 @@ class BatchedSearchEngine:
                         hctx_c_np = vec._hctx[c_arr]
                         hctx_c_t = torch.from_numpy(hctx_c_np).to(self.device)
 
-                    acts_c, _, _, pks_c, _, _ = self.model.act(
-                        obs_c,
-                        m_c_t,
-                        spec_c_t,
-                        hctx_c_t,
-                        hctx_np=hctx_c_np,
-                        amp=use_amp,
-                        pick_fn=self.net.pick_roll,
-                        greedy=True,
-                    )
-                    acts_c_np = acts_c.cpu().numpy()
-                    pks_c_np = pks_c.cpu().numpy()
-                    combat_mask_arr = np.zeros(cap, dtype=np.uint8)
+                    if use_full_vec:
+                        acts_c_np, pks_c_np = self._act_split_combat(
+                            obs_c,
+                            m_c_t,
+                            spec_c_t,
+                            hctx_c_t,
+                            hctx_c_np,
+                            obs_buf,
+                            use_amp=use_amp,
+                            greedy=True,
+                        )
+                    else:
+                        acts_c_np, pks_c_np = self._act_split_combat(
+                            obs_c,
+                            m_c_t,
+                            spec_c_t,
+                            hctx_c_t,
+                            hctx_c_np,
+                            obs_buf[c_arr],
+                            use_amp=use_amp,
+                            greedy=True,
+                        )
+                    use_rollout_cs = bool(self.combat_solver and self.rollout_combat_solver)
                     if use_full_vec:
                         a_np[:] = acts_c_np
                         pk_np[:] = pks_c_np
                         self._mv_last_act[:] = acts_c_np
-                        if self.combat_solver and self._sc_off is not None:
-                            for s_i in cont_slots:
-                                if int(np.argmax(obs_buf[s_i, self._sc_off : self._sc_off + 10])) in (0, 1, 3):
-                                    combat_mask_arr[s_i] = 1
+                        if use_rollout_cs and self._sc_off is not None:
+                            st_c = np.argmax(obs_buf[:, self._sc_off : self._sc_off + 10], axis=1)
+                            combat_mask_arr = np.isin(st_c, (0, 1, 3)).astype(np.uint8)
+                        else:
+                            combat_mask_arr = None
                     else:
-                        for loc, s_i in enumerate(cont_slots):
-                            a_np[s_i] = int(acts_c_np[loc])
-                            pk_np[s_i] = pks_c_np[loc]
-                            self._mv_last_act[s_i] = int(acts_c_np[loc])
-                            if self.combat_solver and self._sc_off is not None and int(np.argmax(obs_buf[s_i, self._sc_off : self._sc_off + 10])) in (0, 1, 3):
-                                combat_mask_arr[s_i] = 1
-                    if self.combat_solver and combat_mask_arr.any():
+                        a_np[c_arr] = acts_c_np
+                        pk_np[c_arr] = pks_c_np
+                        self._mv_last_act[c_arr] = acts_c_np
+                        if use_rollout_cs and self._sc_off is not None:
+                            combat_mask_arr = np.zeros(cap, dtype=np.uint8)
+                            st_c = np.argmax(obs_buf[c_arr, self._sc_off : self._sc_off + 10], axis=1)
+                            combat_mask_arr[c_arr] = np.isin(st_c, (0, 1, 3)).astype(np.uint8)
+                        else:
+                            combat_mask_arr = None
+                    if combat_mask_arr is not None and combat_mask_arr.any():
                         vec.apply_combat_solver(
                             a_np,
                             pk_np,
@@ -3771,7 +3946,8 @@ class BatchedSearchEngine:
 
                 self.total_rollout_steps += len(active_slots)
                 o, _, term, trunc, info = vec.step(a_np, pk_np)
-                statuses = vec.game_statuses() if self.macro_search_horizon_antes > 0 else None
+                sc_off_v = self._sc_off
+                statuses = vec.game_statuses() if (self.macro_search_horizon_antes > 0 and sc_off_v is None) else None
                 obs_buf = vec.obs_buffer
 
                 for i in active_slots:
@@ -3787,8 +3963,17 @@ class BatchedSearchEngine:
                         self._mv_free_slots.append(i)
                         _on_world_done(jid, ci_t, w_t, 1.0 if won else 0.0)
                         continue
-                    if statuses is not None:
-                        st_s, ante_s, _, _, _, rwon_s, term_s = statuses[i]
+                    if self.macro_search_horizon_antes > 0:
+                        if sc_off_v is not None:
+                            st_idx_i = int(np.argmax(obs_buf[i, sc_off_v : sc_off_v + 10]))
+                            ante_s = int(round(float(obs_buf[i, sc_off_v + 10])))
+                            rwon_s = bool(obs_buf[i, sc_off_v + 45] > 0.5)
+                            term_s = st_idx_i == 9
+                            is_shop_s = st_idx_i == 3
+                        else:
+                            assert statuses is not None
+                            st_s, ante_s, _, _, _, rwon_s, term_s = statuses[i]
+                            is_shop_s = st_s == "Shop"
                         if rwon_s or ante_s > 8:
                             self._mv_slot_meta[i] = None
                             self._mv_last_act[i] = -1
@@ -3801,7 +3986,7 @@ class BatchedSearchEngine:
                             self._mv_free_slots.append(i)
                             _on_world_done(jid, ci_t, w_t, 0.0)
                             continue
-                        if (ante_s >= tgt_a and st_s == "Shop") or steps_t >= max_vine_steps:
+                        if (ante_s >= tgt_a and is_shop_s) or steps_t >= max_vine_steps:
                             pending_leaves.append((jid, ci_t, w_t, gid_t, obs_buf[i].copy(), o["selection"][i].copy()))
                             self._mv_slot_meta[i] = None
                             self._mv_last_act[i] = -1
@@ -3980,6 +4165,7 @@ class BatchedSearchEngine:
                             critic_is_pwin=self.critic_is_pwin,
                             seed_folds=sf_leaf,
                             critic_fold_models=self.critic_fold_models,
+                            lcb_beta=self.critic_lcb_beta,
                         )
                         pv_np = pwin_t.float().cpu().numpy()
                         for idx_p, (k_p, ci_p, w_p, _, _, _) in enumerate(pending_leaves):
@@ -4044,39 +4230,39 @@ class BatchedSearchEngine:
                             spec_c_t = torch.from_numpy(vec._specs[c_arr]).to(self.device).long()
                             hctx_c_np = vec._hctx[c_arr]
                             hctx_c_t = torch.from_numpy(hctx_c_np).to(self.device)
-                            acts_c, _, _, pks_c, _, _ = self.model.act(
+                            acts_c_np, pks_c_np = self._act_split_combat(
                                 obs_c,
                                 m_c_t,
                                 spec_c_t,
                                 hctx_c_t,
-                                hctx_np=hctx_c_np,
-                                amp=use_amp,
-                                pick_fn=self.net.pick_roll,
+                                hctx_c_np,
+                                obs_buf[c_arr],
+                                use_amp=use_amp,
                                 greedy=True,
                             )
-                            acts_c_np = acts_c.cpu().numpy()
-                            pks_c_np = pks_c.cpu().numpy()
-                            combat_mask_arr = np.zeros(cap, dtype=np.uint8)
+                            a_np[c_arr] = acts_c_np
+                            pk_np[c_arr] = pks_c_np
                             for loc, s_i in enumerate(cont_slots):
-                                a_np[s_i] = int(acts_c_np[loc])
-                                pk_np[s_i] = pks_c_np[loc]
                                 sm = slot_meta[s_i]
                                 if sm is not None:
                                     sm[9] = int(acts_c_np[loc])
-                                if self.combat_solver and self._sc_off is not None and int(np.argmax(obs_buf[s_i, self._sc_off : self._sc_off + 10])) in (0, 1, 3):
-                                    combat_mask_arr[s_i] = 1
-                            if self.combat_solver and combat_mask_arr.any():
-                                vec.apply_combat_solver(
-                                    a_np,
-                                    pk_np,
-                                    combat_mask_arr,
-                                    full_combat=self.full_combat,
-                                    fast_guard=True,
-                                )
+                            if self.combat_solver and self.rollout_combat_solver and self._sc_off is not None:
+                                combat_mask_arr = np.zeros(cap, dtype=np.uint8)
+                                st_c = np.argmax(obs_buf[c_arr, self._sc_off : self._sc_off + 10], axis=1)
+                                combat_mask_arr[c_arr] = np.isin(st_c, (0, 1, 3)).astype(np.uint8)
+                                if combat_mask_arr.any():
+                                    vec.apply_combat_solver(
+                                        a_np,
+                                        pk_np,
+                                        combat_mask_arr,
+                                        full_combat=self.full_combat,
+                                        fast_guard=True,
+                                    )
 
                         self.total_rollout_steps += len(active_slots)
                         o, _, term, trunc, info = vec.step(a_np, pk_np)
-                        statuses = vec.game_statuses()
+                        sc_off_v = self._sc_off
+                        statuses = vec.game_statuses() if sc_off_v is None else None
                         obs_buf = vec.obs_buffer
 
                         for i in active_slots:
@@ -4091,7 +4277,16 @@ class BatchedSearchEngine:
                                 slot_meta[i] = None
                                 free_slots.append(i)
                                 continue
-                            st_s, ante_s, _, _, _, rwon_s, term_s = statuses[i]
+                            if sc_off_v is not None:
+                                st_idx_i = int(np.argmax(obs_buf[i, sc_off_v : sc_off_v + 10]))
+                                ante_s = int(round(float(obs_buf[i, sc_off_v + 10])))
+                                rwon_s = bool(obs_buf[i, sc_off_v + 45] > 0.5)
+                                term_s = st_idx_i == 9
+                                is_shop_s = st_idx_i == 3
+                            else:
+                                assert statuses is not None
+                                st_s, ante_s, _, _, _, rwon_s, term_s = statuses[i]
+                                is_shop_s = st_s == "Shop"
                             if rwon_s or ante_s > 8:
                                 q_worlds[k_t][ci_t][w_t] = 1.0
                                 slot_meta[i] = None
@@ -4102,7 +4297,7 @@ class BatchedSearchEngine:
                                 slot_meta[i] = None
                                 free_slots.append(i)
                                 continue
-                            if (ante_s >= tgt_a and st_s == "Shop") or steps_t >= max_vine_steps:
+                            if (ante_s >= tgt_a and is_shop_s) or steps_t >= max_vine_steps:
                                 pending_leaves.append((k_t, ci_t, w_t, gid_t, obs_buf[i].copy(), o["selection"][i].copy()))
                                 slot_meta[i] = None
                                 free_slots.append(i)
@@ -4199,18 +4394,18 @@ class BatchedSearchEngine:
                 if chosen.action != ga:
                     self.overrides += 1
 
-                p_prior = np.where(mask_np[gi], probs_np[gi], 0.0).astype(np.float32)
-                s_p = float(p_prior.sum())
-                if s_p > 0.0:
-                    p_prior /= s_p
-                else:
-                    p_prior = mask_np[gi].astype(np.float32) / max(1, int(mask_np[gi].sum()))
-                if chosen.action != ga:
-                    pi_imp = (0.15 * p_prior).astype(np.float32)
-                    pi_imp[int(chosen.action)] += 0.85
-                    pi_imp /= float(pi_imp.sum())
-                else:
-                    pi_imp = p_prior
+                pi_imp, ca_arr, cq_arr, cp_arr, cv_arr = _build_completed_q_policy(
+                    cands,
+                    cand_q,
+                    mask_np[gi],
+                    probs_np[gi],
+                    lp_np[gi],
+                    float(cand_q[greedy_ci]) if greedy_ci < len(cand_q) else float(pwin_np[gi]),
+                    c_scale=self.c_scale,
+                    chosen_action=int(chosen.action),
+                    greedy_action=ga,
+                    prior_mix=max(float(self.lp_prior_mix), 0.04),
+                )
                 pos_kl = mask_np[gi] & (pi_imp > 1e-12)
                 kl_val = (
                     float(np.clip(np.sum(pi_imp[pos_kl].astype(np.float64) * (np.log(pi_imp[pos_kl].astype(np.float64)) - np.maximum(-30.0, lp_np[gi][pos_kl].astype(np.float64)))), 0.0, 20.0))
@@ -4239,12 +4434,85 @@ class BatchedSearchEngine:
                         distill_picks=list(chosen.picks),
                         distill_sel_spec=np.asarray(chosen.sel_spec, dtype=np.int32),
                         distill_pick_masks=np.asarray(chosen.pick_masks, dtype=np.int32),
+                        is_full_search=True,
+                        cand_actions=ca_arr,
+                        cand_qs=cq_arr,
+                        cand_priors=cp_arr,
+                        cand_valid=cv_arr,
                     )
                 )
             return out_results
         finally:
             if hasattr(self.model, "len_buckets"):
                 self.model.len_buckets = prev_buckets
+
+
+def _build_completed_q_policy(
+    cands: Sequence[MacroCandidate],
+    cand_q: Sequence[float],
+    mask_row: np.ndarray,
+    probs_row: np.ndarray,
+    lp_row: np.ndarray,
+    v_base: float,
+    *,
+    c_scale: float = 2.0,
+    chosen_action: int = -1,
+    greedy_action: int = -1,
+    prior_mix: float = 0.04,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Builds Completed-Q Gumbel improved policy and fixed-width `(8,)` candidate Q targets."""
+    p_prior = np.where(mask_row, probs_row, 0.0).astype(np.float64)
+    s_p = float(p_prior.sum())
+    if s_p > 0.0:
+        p_prior /= s_p
+    else:
+        p_prior = mask_row.astype(np.float64) / max(1, int(mask_row.sum()))
+
+    q_comp = np.full(mask_row.shape[0], float(v_base), dtype=np.float64)
+    ca = np.full(8, -1, dtype=np.int32)
+    cq = np.zeros(8, dtype=np.float32)
+    cp = np.zeros(8, dtype=np.float32)
+    cv = np.zeros(8, dtype=bool)
+    seen_a: set[int] = set()
+    slot_k = 0
+    for c, qv in zip(cands, cand_q):
+        aid = int(c.action)
+        if 0 <= aid < len(q_comp) and aid not in seen_a:
+            seen_a.add(aid)
+            q_comp[aid] = float(qv)
+            if slot_k < 8:
+                ca[slot_k] = aid
+                cq[slot_k] = float(qv)
+                cp[slot_k] = float(p_prior[aid])
+                cv[slot_k] = True
+                slot_k += 1
+
+    lp_eff = np.maximum(-30.0, lp_row.astype(np.float64))
+    n_legal = max(1, int(mask_row.sum()))
+    floor_lp = math.log(max(1e-4, float(prior_mix)) / float(n_legal))
+    for aid in seen_a:
+        if mask_row[aid] and q_comp[aid] > float(v_base) + 1e-6:
+            lp_eff[aid] = max(lp_eff[aid], floor_lp)
+    if (
+        chosen_action >= 0
+        and greedy_action >= 0
+        and chosen_action != greedy_action
+        and chosen_action < len(mask_row)
+        and mask_row[chosen_action]
+    ):
+        lp_eff[chosen_action] = max(lp_eff[chosen_action], float(lp_eff[greedy_action]))
+
+    logits_imp = np.where(
+        mask_row,
+        lp_eff + float(c_scale) * 2.5 * (q_comp - float(v_base)),
+        -1e9,
+    )
+    if mask_row.any():
+        logits_imp -= float(logits_imp[mask_row].max())
+    ex = np.where(mask_row, np.exp(np.clip(logits_imp, -30.0, 0.0)), 0.0)
+    s_ex = float(ex.sum())
+    pi_imp = (ex / s_ex).astype(np.float32) if s_ex > 0.0 else p_prior.astype(np.float32)
+    return pi_imp, ca, cq, cp, cv
 
 
 def _format_top3(probs_1d: np.ndarray, mask_1d: np.ndarray) -> str:
@@ -4800,6 +5068,7 @@ def evaluate_batched_search(
     amp: bool = True,
     critic_is_pwin: bool = False,
     critic_fold_models: Sequence[Any] | None = None,
+    critic_lcb_beta: float = 0.0,
     risk_gate: bool = True,
     lp_prior_mix: float = 0.005,
     q_span_floor: float = 0.0,
@@ -4807,8 +5076,10 @@ def evaluate_batched_search(
     min_worlds: int = 4,
     max_final_worlds: int = 8,
     combat_solver: bool = False,
+    rollout_combat_solver: bool = False,
     full_combat: bool = False,
     combat_weights: bool = False,
+    combat_model: Any | None = None,
     macro_vine_search: bool = False,
     macro_search_max_ante: int = 5,
     macro_search_arms: int = 4,
@@ -4829,7 +5100,11 @@ def evaluate_batched_search(
     t0 = time.perf_counter()
     decks_list = list(decks)
     n_conc = min(max(1, int(batch_games)), int(episodes))
-    eff_max_workers = max(int(max_workers), 2048) if macro_vine_search else max(64, int(max_workers))
+    eff_max_workers = (
+        max(int(max_workers), min(2048, max(256, n_conc * max(2, int(macro_search_arms)) * max(2, int(macro_search_stage1_worlds)))))
+        if macro_vine_search
+        else max(64, int(max_workers))
+    )
     eng = BatchedSearchEngine(
         net,
         device,
@@ -4864,11 +5139,14 @@ def evaluate_batched_search(
         use_gumbel_noise=False,
         critic_is_pwin=critic_is_pwin,
         critic_fold_models=critic_fold_models,
+        critic_lcb_beta=critic_lcb_beta,
         lp_prior_mix=lp_prior_mix,
         q_span_floor=q_span_floor,
         combat_solver=combat_solver,
+        rollout_combat_solver=rollout_combat_solver,
         full_combat=full_combat,
         combat_weights=combat_weights,
+        combat_model=combat_model,
         macro_vine_search=macro_vine_search,
         macro_search_max_ante=macro_search_max_ante,
         macro_search_arms=macro_search_arms,
@@ -5142,9 +5420,12 @@ def evaluate_with_search(
     amp: bool = True,
     critic_is_pwin: bool = False,
     critic_fold_models: Sequence[Any] | None = None,
+    critic_lcb_beta: float = 0.0,
     combat_solver: bool = False,
+    rollout_combat_solver: bool = False,
     full_combat: bool = False,
     combat_weights: bool = False,
+    combat_model: Any | None = None,
     macro_vine_search: bool = False,
     macro_search_max_ante: int = 5,
     macro_search_arms: int = 4,
@@ -5201,9 +5482,12 @@ def evaluate_with_search(
             amp=amp,
             critic_is_pwin=critic_is_pwin,
             critic_fold_models=critic_fold_models,
+            critic_lcb_beta=critic_lcb_beta,
             combat_solver=combat_solver,
+            rollout_combat_solver=rollout_combat_solver,
             full_combat=full_combat,
             combat_weights=combat_weights,
+            combat_model=combat_model,
             macro_vine_search=macro_vine_search,
             macro_search_max_ante=macro_search_max_ante,
             macro_search_arms=macro_search_arms,

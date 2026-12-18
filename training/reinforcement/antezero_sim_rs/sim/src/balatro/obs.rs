@@ -244,34 +244,43 @@ fn playing_card_features(c: &PlayingCard, f: &mut [f32], x: &ObsCtx, zone: Playi
 	}
 	f[29] = if ranked { 1.0 } else { 0.0 };
 	f[30] = if c.forced.is_locked() { 1.0 } else { 0.0 };
-	f[31] = if matches!(id, 14 | 2 | 3 | 5 | 8) {
+	let live = !c.core.debuff;
+	f[31] = if live && matches!(id, 14 | 2 | 3 | 5 | 8) {
 		1.0
 	} else {
 		0.0
 	};
-	f[32] = if (2..=10).contains(&id) && id % 2 == 0 {
+	f[32] = if live && (2..=10).contains(&id) && id % 2 == 0 {
 		1.0
 	} else {
 		0.0
 	};
-	f[33] = if id == 14 || ((3..=9).contains(&id) && id % 2 == 1) {
+	f[33] = if live && (id == 14 || ((3..=9).contains(&id) && id % 2 == 1)) {
 		1.0
 	} else {
 		0.0
 	};
-	f[34] = if (2..=5).contains(&id) { 1.0 } else { 0.0 };
-	f[35] = if x.idol && id == x.idol_id && su[x.idol_suit as usize] {
+	f[34] = if live && (2..=5).contains(&id) {
 		1.0
 	} else {
 		0.0
 	};
-	f[36] = if x.mail && id == x.mail_id { 1.0 } else { 0.0 };
-	f[37] = if x.ancient && su[x.ancient_suit as usize] {
+	f[35] = if live && x.idol && id == x.idol_id && su[x.idol_suit as usize] {
 		1.0
 	} else {
 		0.0
 	};
-	f[38] = if x.castle && su[x.castle_suit as usize] {
+	f[36] = if live && x.mail && id == x.mail_id {
+		1.0
+	} else {
+		0.0
+	};
+	f[37] = if live && x.ancient && su[x.ancient_suit as usize] {
+		1.0
+	} else {
+		0.0
+	};
+	f[38] = if live && x.castle && su[x.castle_suit as usize] {
 		1.0
 	} else {
 		0.0

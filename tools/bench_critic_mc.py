@@ -285,6 +285,7 @@ def run_benchmark(
 
     v_hat = np.empty(n_eval, dtype=np.float32)
     v_oof = np.empty(n_eval, dtype=np.float32)
+    v_lcb = np.empty(n_eval, dtype=np.float32)
     has_folds = getattr(model, "critic_folds", None) is not None
     with torch.no_grad():
         for i0 in range(0, n_eval, 256):
@@ -294,8 +295,10 @@ def run_benchmark(
             v_hat[i0 : i0 + 256] = vv.float().cpu().numpy()
             if has_folds:
                 v_oof[i0 : i0 + 256] = model.predict_value_oof(xb, amp=amp).float().cpu().numpy()
+                v_lcb[i0 : i0 + 256] = model.predict_value_lcb(xb, lcb_beta=0.5, amp=amp).float().cpu().numpy()
             else:
                 v_oof[i0 : i0 + 256] = v_hat[i0 : i0 + 256]
+                v_lcb[i0 : i0 + 256] = v_hat[i0 : i0 + 256]
 
     # Expand all states x `worlds` CRN seeds (using SAME seed vector for each state & counterfactual pair!)
     crn_seeds = [int(rng.integers(1, 2**31 - 1)) for _ in range(worlds)]
@@ -328,12 +331,16 @@ def run_benchmark(
     st_r = r_bar[:n_states]
     st_v = v_hat[:n_states]
     st_oof = v_oof[:n_states]
+    st_lcb = v_lcb[:n_states]
     err = st_v - st_r
     rmse = float(math.sqrt(float(np.mean(err**2))))
     mae = float(np.mean(np.abs(err)))
     var_r = float(np.var(st_r))
     r2 = float(1.0 - np.mean(err**2) / max(1e-6, var_r)) if var_r > 1e-6 else 0.0
     oof_rmse = float(math.sqrt(float(np.mean((st_oof - st_r) ** 2)))) if has_folds else rmse
+    oof_r2 = float(1.0 - np.mean((st_oof - st_r) ** 2) / max(1e-6, var_r)) if (has_folds and var_r > 1e-6) else r2
+    lcb_rmse = float(math.sqrt(float(np.mean((st_lcb - st_r) ** 2)))) if has_folds else rmse
+    lcb_r2 = float(1.0 - np.mean((st_lcb - st_r) ** 2) / max(1e-6, var_r)) if (has_folds and var_r > 1e-6) else r2
 
     by_source: dict[str, dict[str, Any]] = {}
     srcs = np.array([s["source"] for s in all_states])
@@ -360,6 +367,8 @@ def run_benchmark(
     sig5 = np.abs(dr) >= 0.05
     acc3 = float((np.sign(dv[sig3]) == np.sign(dr[sig3])).mean()) if sig3.any() else float("nan")
     acc5 = float((np.sign(dv[sig5]) == np.sign(dr[sig5])).mean()) if sig5.any() else float("nan")
+    dv_lcb = v_lcb[n_states::2] - v_lcb[n_states + 1 :: 2]
+    lcb_acc3 = float((np.sign(dv_lcb[sig3]) == np.sign(dr[sig3])).mean()) if (has_folds and sig3.any()) else acc3
 
     for item in eval_list:
         item["env"].close()
@@ -371,6 +380,9 @@ def run_benchmark(
         "total_rollouts": int(len(roll_envs)),
         "rmse_v_vs_rbar": rmse,
         "oof_rmse_vs_rbar": oof_rmse,
+        "oof_r2_vs_rbar": oof_r2,
+        "lcb_rmse_vs_rbar": lcb_rmse,
+        "lcb_r2_vs_rbar": lcb_r2,
         "mae_v_vs_rbar": mae,
         "r2_v_vs_rbar": r2,
         "mean_rbar": float(st_r.mean()),
@@ -379,13 +391,14 @@ def run_benchmark(
         "pairwise_total": int(len(cf_pairs)),
         "pairwise_sig_03_count": int(sig3.sum()),
         "pairwise_acc_03": acc3,
+        "pairwise_lcb_acc_03": lcb_acc3,
         "pairwise_sig_05_count": int(sig5.sum()),
         "pairwise_acc_05": acc5,
     }
     print(f"\n=== STEP A: {n_states}-STATE x M={worlds} MULTI-ROLLOUT CRITIC BENCHMARK ===")
     print(
-        f"RMSE(V_hat, R_bar_{worlds})={rmse:.4f} (OOF={oof_rmse:.4f}) | MAE={mae:.4f} | R^2={r2:.4f} | "
-        f"Pairwise ΔV acc (|ΔR|>=0.03, n={res['pairwise_sig_03_count']})={acc3:.1%} | (>=0.05, n={res['pairwise_sig_05_count']})={acc5:.1%}"
+        f"RMSE(V_hat, R_bar_{worlds})={rmse:.4f} (OOF={oof_rmse:.4f} R^2={oof_r2:.4f} | LCB={lcb_rmse:.4f} R^2={lcb_r2:.4f}) "
+        f"| MAE={mae:.4f} | R^2={r2:.4f} | Pairwise ΔV acc (|ΔR|>=0.03, n={res['pairwise_sig_03_count']})={acc3:.1%} (LCB={lcb_acc3:.1%}) | (>=0.05, n={res['pairwise_sig_05_count']})={acc5:.1%}"
     )
     for src, st in by_source.items():
         print(

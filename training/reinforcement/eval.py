@@ -69,12 +69,17 @@ def run_eval_episodes(
     tactical_assist: bool = False,
     combat_solver: bool = False,
     full_combat: bool = False,
+    fast_guard: bool = False,
     combat_weights: bool = False,
+    combat_net: Any | None = None,
     progress: bool = True,
 ) -> EvalResult:
     """Runs `episodes` complete games across `decks` at `stake` in parallel `BalatroVecEnv`."""
     t0 = time.perf_counter()
-    decks_list = list(decks)
+    if isinstance(decks, str):
+        decks_list = [d.strip() for d in decks.split(",") if d.strip()] or list(DECKS)
+    else:
+        decks_list = list(decks)
     n_envs = int(num_envs if num_envs is not None else min(max(len(decks_list), episodes), 256))
     vec = BalatroVecEnv(
         n_envs,
@@ -167,16 +172,75 @@ def run_eval_episodes(
             spec_t = torch.from_numpy(info["sel_spec"]).to(device).long()
             hctx_t = torch.from_numpy(info["hand_ctx"]).to(device)
 
-            a, _, _, pk, _, _ = model.act(
-                obs_t,
-                mask_t,
-                spec_t,
-                hctx_t,
-                info["hand_ctx"],
-                amp=use_amp,
-                pick_fn=net.pick_roll,
-                greedy=greedy,
-            )
+            cm_target = combat_net if combat_net is not None else (net if getattr(model, "combat_scorer", None) is not None else None)
+            if cm_target is not None and "scalars" in gmap:
+                sc_off_ev = gmap["scalars"][0]
+                is_sh_ev = np.argmax(vec.obs_buffer[:, sc_off_ev : sc_off_ev + 10], axis=1) == 1
+                sh_i = np.flatnonzero(is_sh_ev)
+                ma_i = np.flatnonzero(~is_sh_ev)
+                bsz_ev = obs_t.shape[0]
+                a = torch.zeros(bsz_ev, dtype=torch.long, device=device)
+                pk = torch.full((bsz_ev, 5), -1, dtype=torch.long, device=device)
+                if len(ma_i) > 0:
+                    ma_t = torch.from_numpy(ma_i.astype(np.int64)).to(device)
+                    ma_a, _, _, ma_pk, _, _ = model.act(
+                        obs_t.index_select(0, ma_t),
+                        mask_t.index_select(0, ma_t),
+                        spec_t.index_select(0, ma_t),
+                        hctx_t.index_select(0, ma_t),
+                        info["hand_ctx"][ma_i],
+                        amp=use_amp,
+                        pick_fn=net.pick_roll,
+                        greedy=greedy,
+                    )
+                    a[ma_t] = ma_a
+                    pk[ma_t] = ma_pk
+                if len(sh_i) > 0:
+                    cm = cm_target.model
+                    cm.eval()
+                    sh_t = torch.from_numpy(sh_i.astype(np.int64)).to(device)
+                    if getattr(cm, "combat_scorer", None) is not None:
+                        am_ev, ad_ev, aa_ev, ap_ev, af_ev, av_ev, _ = vec.write_combat_arms(sh_i)
+                        ca, cpk, _, _ = cm.act_combat_arms(
+                            obs_t.index_select(0, sh_t),
+                            mask_t.index_select(0, sh_t),
+                            spec_t.index_select(0, sh_t),
+                            hctx_t.index_select(0, sh_t),
+                            info["hand_ctx"][sh_i],
+                            torch.from_numpy(am_ev).to(device),
+                            torch.from_numpy(ad_ev).to(device),
+                            torch.from_numpy(aa_ev).to(device),
+                            torch.from_numpy(ap_ev).to(device),
+                            torch.from_numpy(af_ev).to(device),
+                            torch.from_numpy(av_ev).to(device),
+                            amp=use_amp,
+                            pick_fn=cm_target.pick_roll,
+                            greedy=greedy,
+                        )
+                    else:
+                        ca, _, _, cpk, _, _ = cm.act(
+                            obs_t.index_select(0, sh_t),
+                            mask_t.index_select(0, sh_t),
+                            spec_t.index_select(0, sh_t),
+                            hctx_t.index_select(0, sh_t),
+                            info["hand_ctx"][sh_i],
+                            amp=use_amp,
+                            pick_fn=cm_target.pick_roll,
+                            greedy=greedy,
+                        )
+                    a[sh_t] = ca
+                    pk[sh_t] = cpk
+            else:
+                a, _, _, pk, _, _ = model.act(
+                    obs_t,
+                    mask_t,
+                    spec_t,
+                    hctx_t,
+                    info["hand_ctx"],
+                    amp=use_amp,
+                    pick_fn=net.pick_roll,
+                    greedy=greedy,
+                )
             apk = torch.cat([a[:, None], pk], dim=1).cpu().numpy()
             a_np = np.ascontiguousarray(apk[:, 0], dtype=np.int32)
             pk_np = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
@@ -192,7 +256,7 @@ def run_eval_episodes(
                     else None
                 )
                 c_sw, c_pl, c_di, c_re = vec.apply_combat_solver(
-                    a_np, pk_np, active_u8, full_combat=full_combat, weights=w_np
+                    a_np, pk_np, active_u8, full_combat=full_combat, weights=w_np, fast_guard=fast_guard
                 )
                 solver_counts[0] += c_sw
                 solver_counts[1] += c_pl
@@ -288,6 +352,7 @@ def evaluate_policy(
     *,
     episodes: int = 120,
     stake: int = 8,
+    decks: list[str] | tuple[str, ...] = DECKS,
     threads: int = 16,
     seed: int = 100_000,
     amp: bool = True,
@@ -295,16 +360,19 @@ def evaluate_policy(
     tactical_assist: bool = False,
     combat_solver: bool = False,
     full_combat: bool = False,
+    fast_guard: bool = False,
     combat_weights: bool = False,
+    combat_net: Any | None = None,
     include_sampled: bool = True,
 ) -> dict[str, Any]:
-    """Evaluates greedy (and optionally sampled) Gold-Stake performance across all 15 decks."""
+    """Evaluates greedy (and optionally sampled) Gold-Stake performance across `decks`."""
     greedy_res = run_eval_episodes(
         net,
         device,
         episodes=episodes,
         greedy=True,
         stake=stake,
+        decks=decks,
         threads=threads,
         seed=seed,
         amp=amp,
@@ -312,7 +380,9 @@ def evaluate_policy(
         tactical_assist=tactical_assist,
         combat_solver=combat_solver,
         full_combat=full_combat,
+        fast_guard=fast_guard,
         combat_weights=combat_weights,
+        combat_net=combat_net,
     )
     out: dict[str, Any] = {
         "greedy_win": greedy_res.win_rate,
@@ -334,6 +404,7 @@ def evaluate_policy(
             episodes=episodes,
             greedy=False,
             stake=stake,
+            decks=decks,
             threads=threads,
             seed=seed + 50_000,
             amp=amp,
@@ -341,6 +412,7 @@ def evaluate_policy(
             tactical_assist=tactical_assist,
             combat_solver=combat_solver,
             full_combat=full_combat,
+            fast_guard=fast_guard,
             combat_weights=combat_weights,
         )
         out["sampled_win"] = samp_res.win_rate
@@ -367,6 +439,7 @@ def evaluate_all_stakes(
     tactical_assist: bool = False,
     combat_solver: bool = False,
     full_combat: bool = False,
+    fast_guard: bool = False,
     combat_weights: bool = False,
     progress: bool = True,
 ) -> dict[str, Any]:
@@ -464,7 +537,7 @@ def evaluate_all_stakes(
             pk_np = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
             if combat_solver:
                 w_np = w_est.get_weights(vec.obs_buffer, o["selection"], obs_t) if w_est is not None else None
-                vec.apply_combat_solver(a_np, pk_np, None, full_combat=full_combat, weights=w_np)
+                vec.apply_combat_solver(a_np, pk_np, None, full_combat=full_combat, weights=w_np, fast_guard=fast_guard)
             elif tactical_assist:
                 apply_tactical_assist_batch(vec.obs_buffer, info["action_mask"], info["hand_ctx"], a_np, pk_np, gmap)
 
@@ -862,6 +935,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--weights", required=True, help="Path to checkpoint `.pt` or run directory.")
     p.add_argument("--episodes", type=int, default=300, help="Episodes per mode (or per stake with --all-stakes).")
     p.add_argument("--stake", type=int, default=8, help="Balatro stake 1..8 (8 = Gold).")
+    p.add_argument("--decks", default="", help="Optional comma-separated deck filter (e.g. b_black,b_nebula).")
     p.add_argument("--all-stakes", action="store_true", help="Evaluate greedy performance across all 8 stakes (White..Gold).")
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--seed", type=int, default=200_000)
@@ -869,6 +943,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--reorder-mask", action="store_true", help="Mask provably neutral joker reorders.")
     p.add_argument("--tactical-assist", action="store_true", help="Enable zero-peeking Phase E0 Blueprint swaps and lethal execution guard.")
     p.add_argument("--combat-solver", action="store_true", help="Enable zero-peeking Phase E1.5 Rust combat solver.")
+    p.add_argument("--fast-guard", action="store_true", help="Skip Ante <= 2 CRN-24 discard-hedging solver overrides (keeps utility swaps, DNA/Sixth, h==1 lethal/rescue, Trading Disc-1).")
+    p.add_argument("--rollout-combat-solver", action="store_true", help="Also run Rust combat solver inside Macro-Vine rollout worlds (slower).")
     p.add_argument("--full-combat", action="store_true", help="Use full Regime A+B Rust combat oracle (Phase E2).")
     p.add_argument("--combat-weights", action="store_true", help="Feed batched critic finite-difference CombatEconWeights into Rust combat solver.")
     p.add_argument("--search", action="store_true", help="Also benchmark Run95RoundSearch lookahead.")
@@ -898,6 +974,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--search-prior-mix", type=float, default=0.005, help="Uniform smoothing floor mixed into prior log-probs during search.")
     p.add_argument("--no-risk-gate", action="store_true", help="Disable unanimous-clear risk gate on round search.")
     p.add_argument("--critic-fold-weights", default="", help="Optional comma-separated cross-fitted fold checkpoints.")
+    p.add_argument("--critic-lcb-beta", type=float, default=0.0, help="LCB beta (mu - beta * std) for ensemble/fold critics.")
+    p.add_argument("--combat-weights-path", default="", help="Optional decoupled frozen combat model checkpoint for SelectingHand.")
     p.add_argument("--search-m", type=int, default=16, help="Gumbel Top-K macro-action budget per state.")
     p.add_argument("--macro-vine-search", action="store_true", help="Enable Step E +H-Ante / Full-Run CRN Macro Search on pivotal Ante <= max_ante macro steps.")
     p.add_argument("--macro-search-max-ante", type=int, default=5)
@@ -926,6 +1004,11 @@ def main(argv: list[str] | None = None) -> None:
     dev = torch.device(args.device)
     groups, _ = obs_layout()
     net = build_policy(groups, dev, weights=args.weights, len_buckets=4, compile_model=bool(args.compile))
+    combat_net = (
+        build_policy(groups, dev, weights=args.combat_weights_path, len_buckets=4, compile_model=bool(args.compile))
+        if args.combat_weights_path
+        else None
+    )
     if args.all_stakes:
         ares = evaluate_all_stakes(
             net,
@@ -938,6 +1021,7 @@ def main(argv: list[str] | None = None) -> None:
             tactical_assist=args.tactical_assist,
             combat_solver=args.combat_solver or args.full_combat,
             full_combat=args.full_combat,
+            fast_guard=args.fast_guard,
             combat_weights=args.combat_weights,
         )
         lo, hi = ares["overall_ci"]
@@ -974,11 +1058,17 @@ def main(argv: list[str] | None = None) -> None:
         saved_img = render_all_stakes_image(ares, img_path, baseline=baseline)
         print(f"Saved all-stakes heatmap: {saved_img}")
         return
+    eval_decks = (
+        tuple(d.strip() for d in str(args.decks).split(",") if d.strip())
+        if str(args.decks).strip()
+        else DECKS
+    )
     res = evaluate_policy(
         net,
         dev,
         episodes=args.episodes,
         stake=args.stake,
+        decks=eval_decks,
         threads=args.threads,
         seed=args.seed,
         amp=(dev.type == "cuda"),
@@ -986,7 +1076,9 @@ def main(argv: list[str] | None = None) -> None:
         tactical_assist=args.tactical_assist,
         combat_solver=args.combat_solver or args.full_combat,
         full_combat=args.full_combat,
+        fast_guard=args.fast_guard,
         combat_weights=args.combat_weights,
+        combat_net=combat_net,
         include_sampled=not args.greedy_only,
     )
     lo, hi = res["greedy_ci"]
@@ -1067,9 +1159,12 @@ def main(argv: list[str] | None = None) -> None:
             amp=(dev.type == "cuda"),
             critic_is_pwin=detect_critic_is_pwin(args.weights),
             critic_fold_models=fold_models,
+            critic_lcb_beta=float(args.critic_lcb_beta),
             combat_solver=bool(args.combat_solver or args.full_combat),
+            rollout_combat_solver=bool(args.rollout_combat_solver),
             full_combat=bool(args.full_combat),
             combat_weights=bool(args.combat_weights),
+            combat_model=(combat_net.model if combat_net is not None else None),
             macro_vine_search=bool(args.macro_vine_search),
             macro_search_max_ante=int(args.macro_search_max_ante),
             macro_search_arms=int(args.macro_search_arms),
