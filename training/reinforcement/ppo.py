@@ -573,6 +573,7 @@ class PPOTrainer:
                 lp,
                 amp=use_amp,
                 pick_fn=None,
+                row_mask=am_j,
             )
             akl_loss = akl * (float(anchor_coef) * len(j) / float(nb))
             aux_m["anchor_kl"] = akl_val

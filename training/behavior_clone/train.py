@@ -42,6 +42,7 @@ _MACRO_FAMILY_NAMES: tuple[str, ...] = (
     "SELECT_BLIND",
     "SKIP_BLIND",
     "REROLL_BOSS",
+    "CASH_OUT",
     "BUY",
     "BUY_USE",
     "REROLL_SHOP",

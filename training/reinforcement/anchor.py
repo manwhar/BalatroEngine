@@ -71,6 +71,7 @@ class AnchorPolicy:
         *,
         amp: bool = False,
         pick_fn=None,
+        row_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, float]:
         """Returns `(k3_kl_mean_tensor, scalar_value)` measuring `KL(pi_cur || pi_anchor)`."""
         with torch.no_grad():
@@ -87,13 +88,18 @@ class AnchorPolicy:
             )
         delta = (ref_lp.float() - cur_lp.float()).clamp(-3.0, 3.0)
         kl_vec = delta.exp() - 1.0 - delta
-        kl_mean = kl_vec.mean()
+        if row_mask is not None:
+            rm = row_mask.float()
+            kl_mean = (kl_vec * rm).sum() / rm.sum().clamp(min=1.0)
+        else:
+            kl_mean = kl_vec.mean()
         return kl_mean, float(kl_mean.detach().item())
 
     @staticmethod
-    def macro_state_mask(xb: torch.Tensor) -> torch.Tensor:
+    def macro_state_mask(xb: torch.Tensor, sc_off: int = 0) -> torch.Tensor:
         """True on macro decision states (`BlindSelect`, `Shop`, `*_Pack`) where BU priors apply."""
-        return (xb[:, 0] > 0.5) | (xb[:, 3] > 0.5) | (xb[:, 4:9].max(dim=1).values > 0.5)
+        s = xb[:, sc_off : sc_off + 10]
+        return (s[:, 0] > 0.5) | (s[:, 3] > 0.5) | (s[:, 4:9].max(dim=1).values > 0.5)
 
     def _forward_kl_on_idx(
         self,
@@ -144,7 +150,8 @@ class AnchorPolicy:
         row_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, float]:
         """Forward KL `KL(pi_BU(.|s) || pi_theta(.|s))` restricted to macro states (`Shop`/`Pack`/`BlindSelect`)."""
-        m_mac = self.macro_state_mask(xb)
+        sc_off = int(self.model.g["scalars"][0]) if "scalars" in getattr(self.model, "g", {}) else 0
+        m_mac = self.macro_state_mask(xb, sc_off=sc_off)
         if row_mask is not None:
             m_mac = m_mac & row_mask.bool()
         if not bool(m_mac.any().item()):

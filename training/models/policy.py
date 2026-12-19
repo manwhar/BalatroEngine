@@ -281,6 +281,11 @@ class Policy(nn.Module):
             torch.tensor([a == "REORDER_JOKERS" or a.startswith(JOKER_MOVES) for a in self.actions]),
             persistent=False,
         )
+        self.register_buffer(
+            "sell_ent_mask",
+            torch.tensor([a.startswith(("SELL_JOKER_", "SELL_CONS_")) for a in self.actions]),
+            persistent=False,
+        )
 
         self.count_emb = nn.Embedding(17, d)
         self.hand_emb = nn.Embedding(13, d)
@@ -659,8 +664,9 @@ class Policy(nn.Module):
         lp_all = torch.where(self.jmove_mask, lp_top[:, -1:] + lp_sub, lp_top[:, :-1]).masked_fill(~mask, -1e9)
         p_top, p_sub = lp_top.exp(), lp_sub.exp()
         ent_full = -(p_top * lp_top).sum(-1) + p_top[:, -1].detach() * (-(p_sub * lp_sub).sum(-1)) * any_jm.squeeze(1)
-        # Exclude REORDER_JOKERS & JOKER_* actions from action entropy bonus so PPO cannot farm risk-free no-op reorders.
-        m_non_ro = mask & ~self.reorder_ent_mask
+        # Exclude REORDER_JOKERS / JOKER_* and SELL_* from the action entropy bonus so PPO cannot farm
+        # no-op reorders or dump 50-60% of the shop entropy bonus onto 5-7 SELL_* slots over END_SHOP/REROLL.
+        m_non_ro = mask & ~(self.reorder_ent_mask | self.sell_ent_mask)
         has_non_ro = m_non_ro.any(1)
         lp_nr = F.log_softmax(logits.float().masked_fill(~m_non_ro, -1e9), dim=-1)
         ent_nr = -(lp_nr.exp() * lp_nr).sum(-1)

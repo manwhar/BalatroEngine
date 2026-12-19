@@ -47,9 +47,13 @@ class OnlineDistillConfig:
     name: str = "d512_dagger_v1"
     teacher_weights: str = ""
     teacher_map: str = ""            # Optional deck:ckpt comma-separated overrides for MOPD consolidation
+    macro_teacher_weights: str = ""  # Optional frozen Macro teacher (e.g. bc_bu_macro_v2/best.pt) for dual-teacher DAgger
+    macro_teacher_mix: float = 0.0   # Linear probability mix weight alpha on Shop/Pack: (1-a)*p_RL + a*p_BU
+    blind_select_bu_mix: float = -1.0  # Optional override alpha on BlindSelect (<0 uses macro_teacher_mix)
     teacher_preset: str = "run95"
     student_preset: str = "d512"
     student_weights: str = ""        # Optional warm-start (empty = train student from scratch)
+    multi_glob_tokens: bool = False  # Build/train student with 4-token split global stem (prefix_tokens=7)
     run_root: str = ""               # Optional override base dir (defaults to training/{weights,metrics})
     resume: bool = False
     seed: int = 0
@@ -131,6 +135,31 @@ class OnlineDistillConfig:
         return float(self.lr_floor + (self.lr - self.lr_floor) * cos_w)
 
 
+def _macro_mix_weights(
+    xb: torch.Tensor,
+    sc_off: int,
+    *,
+    macro_teacher_mix: float,
+    blind_select_bu_mix: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Returns `(alpha_vec, is_blind_select, is_shop_or_pack)` from `scalars[0..9]` (`obs.rs:335`)."""
+    sc = xb[:, sc_off : sc_off + 10]
+    is_bs = sc[:, 0] > 0.5
+    is_sp = (sc[:, 3] > 0.5) | (sc[:, 4:9].max(dim=1).values > 0.5)
+    a_bs = float(macro_teacher_mix if blind_select_bu_mix < 0.0 else blind_select_bu_mix)
+    a_sp = float(macro_teacher_mix)
+    alpha = torch.where(
+        is_bs,
+        torch.full((xb.shape[0],), a_bs, device=xb.device, dtype=torch.float32),
+        torch.where(
+            is_sp,
+            torch.full((xb.shape[0],), a_sp, device=xb.device, dtype=torch.float32),
+            torch.zeros((xb.shape[0],), device=xb.device, dtype=torch.float32),
+        ),
+    )
+    return alpha, is_bs, is_sp
+
+
 def online_distill_loss(
     student_model: nn.Module,
     teacher_model: nn.Module,
@@ -140,6 +169,9 @@ def online_distill_loss(
     mb_pk: torch.Tensor,
     mb_pm: torch.Tensor,
     *,
+    macro_teacher_model: nn.Module | None = None,
+    macro_teacher_mix: float = 0.0,
+    blind_select_bu_mix: float = -1.0,
     pick_weight: float = 1.0,
     gate_weight: float = 0.5,
     value_weight: float = 0.5,
@@ -153,25 +185,62 @@ def online_distill_loss(
     t_raw = getattr(teacher_model, "_orig_mod", teacher_model)
     pick_fn = pick_fn or s_raw.pick_cards
     use_amp = bool(amp and xb.device.type == "cuda")
+    use_macro_mix = (
+        macro_teacher_model is not None
+        and (float(macro_teacher_mix) > 0.0 or float(blind_select_bu_mix) > 0.0)
+    )
 
     with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
         t_logits, t_v_pred, t_hand_h, t_glob_h, _, _ = teacher_model(xb, extra=True)
         t_ro = t_glob_h[:, 0]
         t_lp_all, _ = t_raw.action_dist(t_logits, t_ro, mb_mask)
         t_v_logits = t_raw.v_dist.forward_logits(t_ro) if t_raw.v_dist is not None else None
-        t_aux = t_raw.aux(t_ro) if t_raw.aux is not None else None
+        t_aux = t_raw.aux.forward_all(t_ro) if t_raw.aux is not None else None
         t_mask_avail, t_gate_z, _ = t_raw._eval_rust_mask_gate(xb, mb_sp[:, 0], mb_sp[:, 2], t_hand_h, t_glob_h)
+
+        # Optional dual-teacher probability mixture strictly on BlindSelect / Shop / Pack (never SelectingHand / RoundEval)
+        t_p_base = torch.where(mb_mask, t_lp_all.float().exp(), torch.zeros_like(t_lp_all, dtype=torch.float32))
+        t_p = t_p_base
+        bu_lp_full: torch.Tensor | None = None
+        mac_idx: torch.Tensor | None = None
+        is_bs_mask: torch.Tensor | None = None
+        is_mac_mask: torch.Tensor | None = None
+        if use_macro_mix:
+            sc_off = t_raw.g["scalars"][0]
+            alpha_v, is_bs_mask, is_sp_mask = _macro_mix_weights(
+                xb,
+                sc_off,
+                macro_teacher_mix=macro_teacher_mix,
+                blind_select_bu_mix=blind_select_bu_mix,
+            )
+            is_mac_mask = is_bs_mask | is_sp_mask
+            mac_idx = torch.nonzero(alpha_v > 0.0, as_tuple=False).squeeze(-1)
+            if mac_idx.numel() > 0:
+                mt_raw = getattr(macro_teacher_model, "_orig_mod", macro_teacher_model)
+                xb_m = xb.index_select(0, mac_idx)
+                mb_m = mb_mask.index_select(0, mac_idx)
+                mt_lg, _, _, mt_gh, _, _ = macro_teacher_model(xb_m, extra=True)
+                mt_lp, _ = mt_raw.action_dist(mt_lg, mt_gh[:, 0], mb_m)
+                mt_p = torch.where(mb_m, mt_lp.float().exp(), torch.zeros_like(mt_lp, dtype=torch.float32))
+                a_m = alpha_v.index_select(0, mac_idx)[:, None]
+                mix_m = (1.0 - a_m) * t_p_base.index_select(0, mac_idx) + a_m * mt_p
+                mix_m = torch.where(mb_m, mix_m, torch.zeros_like(mix_m))
+                mix_sum = mix_m.sum(dim=1, keepdim=True).clamp(min=1e-12)
+                mix_m = mix_m / mix_sum
+                t_p = t_p_base.clone()
+                t_p.index_copy_(0, mac_idx, mix_m)
+                bu_lp_full = mt_lp.float()
 
     with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
         s_logits, s_v_pred, s_hand_h, s_glob_h, s_hand_info, s_joker_h = student_model(xb, extra=True)
         s_ro = s_glob_h[:, 0]
         s_lp_all, s_ent = s_raw.action_dist(s_logits, s_ro, mb_mask)
         s_v_logits = s_raw.v_dist.forward_logits(s_ro) if s_raw.v_dist is not None else None
-        s_aux = s_raw.aux(s_ro) if s_raw.aux is not None else None
+        s_aux = s_raw.aux.forward_all(s_ro) if s_raw.aux is not None else None
 
-    # 1. Exact forward / reverse / JS KL between teacher and student over legal actions
-    t_p = torch.where(mb_mask, t_lp_all.float().exp(), torch.zeros_like(t_lp_all, dtype=torch.float32))
-    t_lp_c = t_lp_all.float().clamp(min=-30.0)
+    # 1. Exact forward / reverse / JS KL between (mixed) teacher and student over legal actions
+    t_lp_tgt = torch.where((t_p > 1e-12) & mb_mask, t_p.clamp(min=1e-12).log(), torch.full_like(t_p, -30.0))
+    t_lp_c = t_lp_tgt.float().clamp(min=-30.0)
     s_lp_c = s_lp_all.float().clamp(min=-30.0)
     if kl_mode == "forward":
         pos = (t_p > 1e-12) & mb_mask
@@ -245,16 +314,20 @@ def online_distill_loss(
     else:
         loss_val = 0.5 * F.mse_loss(s_v_pred.float(), t_v_pred.float().detach())
 
-    # 4. Auxiliary heads distillation (soft BCE on P(win), P(beat_ante) + SmoothL1 on dollars_sym)
+    # 4. Auxiliary heads distillation (soft BCE on P(win), P(beat_ante), Ante 2..8 survival + SmoothL1 on dollars_sym)
     if s_aux is not None and t_aux is not None and aux_coef > 0.0:
-        t_w, t_a, t_d = t_aux
-        s_w, s_a, s_d = s_aux
+        t_w, t_a, t_d = t_aux[0], t_aux[1], t_aux[2]
+        s_w, s_a, s_d = s_aux[0], s_aux[1], s_aux[2]
         t_pw = torch.sigmoid(t_w.float())
         t_pa = torch.sigmoid(t_a.float())
         loss_aux_w = F.binary_cross_entropy_with_logits(s_w.float(), t_pw)
         loss_aux_a = F.binary_cross_entropy_with_logits(s_a.float(), t_pa)
         loss_aux_d = F.smooth_l1_loss(s_d.float(), t_d.float())
         loss_aux = loss_aux_w + loss_aux_a + 0.25 * loss_aux_d
+        t_surv = t_aux[3] if len(t_aux) > 3 else None
+        s_surv = s_aux[3] if len(s_aux) > 3 else None
+        if s_surv is not None and t_surv is not None:
+            loss_aux = loss_aux + 0.5 * F.binary_cross_entropy_with_logits(s_surv.float(), torch.sigmoid(t_surv.float()))
     else:
         loss_aux = torch.zeros((), device=xb.device, dtype=torch.float32)
 
@@ -271,6 +344,18 @@ def online_distill_loss(
         t_top1 = t_lp_all.argmax(dim=1)
         top1_agree = float((s_top1 == t_top1).float().mean().item())
         val_mae = float((s_v_pred.float() - t_v_pred.float()).abs().mean().item())
+        bu_agree = 0.0
+        if bu_lp_full is not None and mac_idx is not None and mac_idx.numel() > 0:
+            bu_agree = float((s_top1.index_select(0, mac_idx) == bu_lp_full.argmax(dim=1)).float().mean().item())
+        skip_id = s_raw.actions.index("SKIP_BLIND")
+        bs_skip_mask = mb_mask[:, skip_id]
+        if is_bs_mask is not None:
+            bs_skip_mask = bs_skip_mask & is_bs_mask
+        skip_p_mean = (
+            float(s_lp_all[bs_skip_mask, skip_id].float().exp().mean().item())
+            if bool(bs_skip_mask.any().item())
+            else 0.0
+        )
 
     metrics = {
         "loss": float(total.detach().item()),
@@ -280,6 +365,8 @@ def online_distill_loss(
         "val_kl": float(loss_val.detach().item()),
         "aux_loss": float(loss_aux.detach().item()),
         "top1_agree": top1_agree,
+        "bu_agree": bu_agree,
+        "skip_p": skip_p_mean,
         "gate_agree": gate_agree,
         "pick_acc": pick_acc,
         "val_mae": val_mae,
@@ -306,12 +393,14 @@ def _write_summary(
         "| Metric | Value |",
         "|---|---|",
         f"| Teacher | `{cfg.teacher_weights}` (`{cfg.teacher_preset}`) |",
-        f"| Student Preset | `{cfg.student_preset}` |",
+        f"| Macro Teacher | `{cfg.macro_teacher_weights or 'none'}` (mix={cfg.macro_teacher_mix:.2f}, bs_mix={cfg.blind_select_bu_mix:.2f}) |",
+        f"| Student Preset | `{cfg.student_preset}` (multi_glob={cfg.multi_glob_tokens}) |",
         f"| Update | {update}/{max_updates} |",
         f"| Total Env Steps | {total_steps:,} |",
         f"| Best Eval Greedy WR | {best_eval_win:.2%} (ante={best_eval_ante:.2f}) |",
         f"| Policy KL | {last_row.get('policy_kl', float('nan')):.4f} |",
-        f"| Top-1 Agreement | {last_row.get('top1_agree', float('nan')):.2%} |",
+        f"| Top-1 Agreement (RL / BU) | {last_row.get('top1_agree', float('nan')):.2%} / {last_row.get('bu_agree', float('nan')):.2%} |",
+        f"| BlindSelect SKIP Prob | {last_row.get('skip_p', float('nan')):.3%} |",
         f"| Pick Accuracy | {last_row.get('pick_acc', float('nan')):.2%} |",
         f"| Value MAE | {last_row.get('val_mae', float('nan')):.4f} |",
         f"| Teacher Rollout Prob | {last_row.get('teacher_prob', float('nan')):.2%} |",
@@ -396,7 +485,26 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
                 teachers.append(tn)
             deck_to_tid[dk_s] = path_to_tid[r_p]
 
-    # Trainable student (`d512 x 12`)
+    # Optional frozen Macro teacher (e.g. clean CASH_OUT-fixed bc_bu_macro_v2/best.pt)
+    macro_teacher_net = None
+    if str(cfg.macro_teacher_weights).strip() and (float(cfg.macro_teacher_mix) > 0.0 or float(cfg.blind_select_bu_mix) > 0.0):
+        macro_teacher_net = build_policy(
+            groups,
+            device,
+            weights=cfg.macro_teacher_weights,
+            len_buckets=cfg.len_buckets,
+            compile_model=False,
+        )
+        macro_teacher_net.model.eval()
+        macro_teacher_net.model.requires_grad_(False)
+        print(
+            f"[Distill:{cfg.name}] Macro teacher loaded: {cfg.macro_teacher_weights} "
+            f"(shop_pack_mix={cfg.macro_teacher_mix:.2f}, blind_select_mix="
+            f"{cfg.macro_teacher_mix if cfg.blind_select_bu_mix < 0.0 else cfg.blind_select_bu_mix:.2f})",
+            flush=True,
+        )
+
+    # Trainable student (`d512 x 12`, optional `--multi-glob-tokens` 4-token split global stem)
     student_net = build_policy(
         groups,
         device,
@@ -404,6 +512,7 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
         critic_type=cfg.critic_type,
         aux_heads=cfg.aux_heads,
         aux_version=cfg.aux_version,
+        multi_glob_tokens=(True if cfg.multi_glob_tokens else None),
         weights=student_init,
         len_buckets=cfg.len_buckets,
         compile_model=cfg.compile_model,
@@ -678,6 +787,9 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
                                 flat_sp.index_select(0, u_idx),
                                 flat_pk.index_select(0, u_idx),
                                 flat_pm.index_select(0, u_idx),
+                                macro_teacher_model=(macro_teacher_net.model if macro_teacher_net is not None else None),
+                                macro_teacher_mix=cfg.macro_teacher_mix,
+                                blind_select_bu_mix=cfg.blind_select_bu_mix,
                                 pick_weight=cfg.pick_weight,
                                 gate_weight=cfg.gate_weight,
                                 value_weight=cfg.value_weight,
@@ -705,6 +817,9 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
                                     flat_sp.index_select(0, sub_idx),
                                     flat_pk.index_select(0, sub_idx),
                                     flat_pm.index_select(0, sub_idx),
+                                    macro_teacher_model=(macro_teacher_net.model if macro_teacher_net is not None else None),
+                                    macro_teacher_mix=cfg.macro_teacher_mix,
+                                    blind_select_bu_mix=cfg.blind_select_bu_mix,
                                     pick_weight=cfg.pick_weight,
                                     gate_weight=cfg.gate_weight,
                                     value_weight=cfg.value_weight,
@@ -817,9 +932,10 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
                     if "eval_greedy_win" in row
                     else ""
                 )
+                bu_s = f" bu={row.get('bu_agree', 0.0):.1%} skp={row.get('skip_p', 0.0):.2%}" if macro_teacher_net is not None else ""
                 print(
                     f"[Distill:{cfg.name}] u={update:4d}/{max_updates} steps={total_steps:10,d} "
-                    f"loss={row['loss']:.3f} kl={row['policy_kl']:.3f} top1={row['top1_agree']:.1%} "
+                    f"loss={row['loss']:.3f} kl={row['policy_kl']:.3f} top1={row['top1_agree']:.1%}{bu_s} "
                     f"pk={row['pick_acc']:.1%} vmae={row['val_mae']:.3f} p_t={p_teacher:.2f} "
                     f"lr={lr_now:.2e} {sps:6.0f}sps{ev_s}",
                     flush=True,
@@ -843,9 +959,13 @@ def parse_args(argv: list[str] | None = None) -> OnlineDistillConfig:
     p.add_argument("--name", required=True)
     p.add_argument("--teacher-weights", required=True, help="Default frozen teacher checkpoint `.pt`.")
     p.add_argument("--teacher-map", default="", help="Optional comma-separated deck:ckpt overrides (e.g. b_black:path/best.pt).")
+    p.add_argument("--macro-teacher-weights", default="", help="Optional frozen Macro teacher checkpoint `.pt` (e.g. bc_bu_macro_v2/best.pt).")
+    p.add_argument("--macro-teacher-mix", type=float, default=0.0, help="Linear mix weight alpha on Shop/Pack: (1-a)*p_RL + a*p_BU.")
+    p.add_argument("--blind-select-bu-mix", type=float, default=-1.0, help="Optional mix weight alpha override on BlindSelect (<0 uses --macro-teacher-mix).")
     p.add_argument("--teacher-preset", choices=tuple(PRESETS.keys()), default="run95")
     p.add_argument("--student-preset", choices=tuple(PRESETS.keys()), default="d512")
     p.add_argument("--student-weights", default="", help="Optional student warm-start `.pt`.")
+    p.add_argument("--multi-glob-tokens", action="store_true", help="Train student with 4-token split global stem (prefix_tokens=7).")
     p.add_argument("--run-root", default="")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--seed", type=int, default=0)
@@ -901,9 +1021,13 @@ def parse_args(argv: list[str] | None = None) -> OnlineDistillConfig:
         name=ns.name,
         teacher_weights=ns.teacher_weights,
         teacher_map=ns.teacher_map,
+        macro_teacher_weights=ns.macro_teacher_weights,
+        macro_teacher_mix=float(ns.macro_teacher_mix),
+        blind_select_bu_mix=float(ns.blind_select_bu_mix),
         teacher_preset=ns.teacher_preset,
         student_preset=ns.student_preset,
         student_weights=ns.student_weights,
+        multi_glob_tokens=bool(ns.multi_glob_tokens),
         run_root=ns.run_root,
         resume=ns.resume,
         seed=ns.seed,

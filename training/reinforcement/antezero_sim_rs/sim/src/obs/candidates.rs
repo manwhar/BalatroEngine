@@ -127,21 +127,56 @@ pub(crate) fn rough_score(
 	}
 	let l = &hands[top.hand];
 	let mut chips = l.chips;
+	let mut mult = l.mult;
 	let mut core = CardMask::EMPTY;
 	let splash = areas.has_joker(Joker::Splash);
+	let has_odd = areas.has_joker(Joker::OddTodd);
+	let has_even = areas.has_joker(Joker::EvenSteven);
+	let has_fib = areas.has_joker(Joker::Fibonacci);
+	let has_scholar = areas.has_joker(Joker::Scholar);
+	let has_scary = areas.has_joker(Joker::ScaryFace);
+	let has_smiley = areas.has_joker(Joker::Smiley);
+	let pareidolia = areas.has_joker(Joker::Pareidolia);
+	if areas.has_joker(Joker::Half) && n <= 3 {
+		mult += 20.0;
+	}
 	for (k, c) in cards[..n].iter().enumerate() {
 		if splash || top.mask >> k & 1 == 1 || c.is_stone() {
 			chips += c.chip_bonus();
+			if !c.core.debuff && !c.is_stone() {
+				let rid = c.rank.id();
+				if has_odd && (rid == 14 || ((3..=9).contains(&rid) && rid % 2 == 1)) {
+					chips += 31.0;
+				}
+				if has_even && (2..=10).contains(&rid) && rid % 2 == 0 {
+					mult += 4.0;
+				}
+				if has_fib && matches!(rid, 14 | 2 | 3 | 5 | 8) {
+					mult += 8.0;
+				}
+				if has_scholar && rid == 14 {
+					chips += 20.0;
+					mult += 4.0;
+				}
+				if (has_scary || has_smiley) && (matches!(rid, 11..=13) || pareidolia) {
+					if has_scary {
+						chips += 30.0;
+					}
+					if has_smiley {
+						mult += 5.0;
+					}
+				}
+			}
 			core.insert(idx[k]);
 		}
 	}
 	Rough {
 		mask,
 		estimate: if plasma {
-			let avg = 0.5 * (chips + l.mult);
+			let avg = 0.5 * (chips + mult);
 			avg * avg
 		} else {
-			chips * l.mult
+			chips * mult
 		},
 		core: Some((top.hand, core)),
 	}

@@ -32,7 +32,7 @@ from ..models.io import build_policy
 from ..sim.env import ACTIONS, BalatroEnv, DECKS, SEL_FEATURES, obs_layout
 from ..sim.state_bridge import BLIND_NAME_TO_KEY, DECK_TO_KEY, EncodedTransition, encode_step
 
-CACHE_SCHEMA_VERSION = 9
+CACHE_SCHEMA_VERSION = 10
 DEFAULT_TRAJECTORIES_DIR = Path("output/prod/trajectories")
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent / "cache"
 

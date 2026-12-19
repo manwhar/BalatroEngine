@@ -2884,6 +2884,147 @@ def test_direct_combat_scorer_all_play_actions_and_verb_embs() -> None:
     print("PASS: test_direct_combat_scorer_all_play_actions_and_verb_embs")
 
 
+def test_online_distill_multi_glob_dual_teacher_and_9487_grads() -> None:
+    """Verifies `--multi-glob-tokens` student + dual-teacher Macro mix + `aux_v2` surv + 7 `OBS=9487` gradients."""
+    from training.reinforcement.online_distill import _macro_mix_weights, online_distill_loss, parse_args
+
+    cfg = parse_args([
+        "--name", "mgt_dual_test",
+        "--teacher-weights", "rl.pt",
+        "--macro-teacher-weights", "bu.pt",
+        "--macro-teacher-mix", "0.25",
+        "--blind-select-bu-mix", "0.40",
+        "--multi-glob-tokens",
+        "--critic-type", "hl_gauss_pwin",
+        "--aux-version", "2",
+        "--shop-preview-lr-mult", "1.0",
+    ])
+    assert cfg.multi_glob_tokens is True
+    assert cfg.macro_teacher_weights == "bu.pt"
+    assert abs(cfg.macro_teacher_mix - 0.25) < 1e-6
+    assert abs(cfg.blind_select_bu_mix - 0.40) < 1e-6
+
+    groups, obs_sz = obs_layout()
+    dev = torch.device("cpu")
+    t_rl = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, len_buckets=1)
+    t_bu = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, len_buckets=1)
+    s_net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, multi_glob_tokens=True, len_buckets=1)
+    assert s_net.model.multi_glob_tokens is True and s_net.model.prefix_tokens == 7
+    assert t_rl.model.prefix_tokens == 4 and t_bu.model.prefix_tokens == 4
+
+    sc_off = t_rl.model.g["scalars"][0]
+    B = 4
+    xb = torch.zeros((B, obs_sz + len(SEL_FEATURES)), dtype=torch.float32)
+    xb[0, sc_off + 0] = 1.0  # BlindSelect
+    xb[1, sc_off + 1] = 1.0  # SelectingHand
+    xb[2, sc_off + 2] = 1.0  # RoundEval
+    xb[3, sc_off + 3] = 1.0  # Shop
+    # Populate non-zero tag, discard (has_pv = 1.0 > 0.5), and distinct hand cards so all 7 OBS=9487 layers receive signal
+    if "discard_preview" in s_net.model.g:
+        d_off, _, d_c = s_net.model.g["discard_preview"]
+        xb[1, d_off : d_off + d_c] = 1.0
+    if "discard_card_ev" in s_net.model.g:
+        dc_off, dc_r, dc_c = s_net.model.g["discard_card_ev"]
+        xb[1, dc_off : dc_off + dc_r * dc_c] = 1.0
+    h_off, _, h_c = s_net.model.g["hand"]
+    xb[1, h_off] = 1.0  # hand card 0 present (rank 2)
+    xb[1, h_off + 2] = 2.0
+    xb[1, h_off + h_c] = 1.0  # hand card 1 present (rank 9)
+    xb[1, h_off + h_c + 2] = 9.0
+    xb[1, h_off + 2 * h_c] = 1.0  # hand card 2 present (rank 14) so 2-of-3 pick has non-trivial gradient
+    xb[1, h_off + 2 * h_c + 2] = 14.0
+    bt_off = s_net.model.g["blind_tags"][0]
+    xb[0, bt_off + 1] = 3.0  # big tag id
+    tg_off = s_net.model.g["tags"][0]
+    xb[0, tg_off] = 3.0
+    xb[0, tg_off + 1] = 2.0  # tag_hand_emb
+
+    alpha_v, is_bs, is_sp = _macro_mix_weights(xb, sc_off, macro_teacher_mix=0.25, blind_select_bu_mix=0.40)
+    assert abs(float(alpha_v[0]) - 0.40) < 1e-6 and bool(is_bs[0])
+    assert float(alpha_v[1]) == 0.0 and not bool(is_bs[1]) and not bool(is_sp[1])
+    assert float(alpha_v[2]) == 0.0 and not bool(is_bs[2]) and not bool(is_sp[2])
+    assert abs(float(alpha_v[3]) - 0.25) < 1e-6 and bool(is_sp[3])
+
+    skip_id = ACTIONS.index("SKIP_BLIND")
+    sel_id = ACTIONS.index("SELECT_BLIND")
+    disc_id = ACTIONS.index("DISCARD")
+    end_id = ACTIONS.index("END_SHOP")
+    buy_id = ACTIONS.index("BUY_0")
+    mask = torch.zeros((B, len(ACTIONS)), dtype=torch.bool)
+    mask[0, [sel_id, skip_id]] = True
+    mask[1, [0, disc_id]] = True
+    mask[2, ACTIONS.index("CASH_OUT")] = True
+    mask[3, [end_id, buy_id]] = True
+
+    # Simulate v4_econ's -65 SKIP_BLIND wall vs bc_bu_macro_v2 wanting SKIP_BLIND
+    with torch.no_grad():
+        t_rl.model.glob_head.bias[int(t_rl.model.aslot[skip_id])] = -65.0
+        t_bu.model.glob_head.bias[int(t_bu.model.aslot[skip_id])] = 5.0
+        t_bu.model.glob_head.bias[int(t_bu.model.aslot[sel_id])] = 0.0
+        # Non-zero upstream aux_surv so survival distillation carries non-zero gradient
+        t_rl.model.aux.ante_surv.bias.fill_(0.7)
+
+    # Active card-pick pointer row on SelectingHand (2 of 3 hand cards) so pick_step_emb/pick_pos_gate train
+    sp = torch.full((B, 4), -1, dtype=torch.long)
+    pk = torch.full((B, 5), -1, dtype=torch.long)
+    pm = torch.zeros((B, 5), dtype=torch.int32)
+    sp[1] = torch.tensor([1, 2, 2, 0b111])  # DISCARD, min=2, max=2, elig={0,1,2}
+    pk[1, :2] = torch.tensor([0, 1])
+    pm[1, 0] = 0b111
+    pm[1, 1] = 0b110
+    pm[1, 2] = 1 << 24
+
+    # Simulate student starting near RL teacher (-65 SKIP_BLIND wall): dual-teacher mix must produce large KL
+    # forcing SKIP_BLIND open, whereas pure RL teacher KL stays near 0.
+    with torch.no_grad():
+        s_net.model.glob_head.bias[int(s_net.model.aslot[skip_id])] = -65.0
+    loss_rl_only, m_rl = online_distill_loss(
+        s_net.model, t_rl.model, xb, mask, sp, pk, pm, kl_mode="forward", amp=False
+    )
+    loss_mix, m_mix = online_distill_loss(
+        s_net.model,
+        t_rl.model,
+        xb,
+        mask,
+        sp,
+        pk,
+        pm,
+        macro_teacher_model=t_bu.model,
+        macro_teacher_mix=0.25,
+        blind_select_bu_mix=0.40,
+        kl_mode="forward",
+        amp=False,
+    )
+    # Row 0 (BlindSelect) contributes ~0.40 * 30 / 4 = 3.0 extra KL pulling SKIP_BLIND up from -65
+    assert torch.isfinite(loss_mix) and m_mix["policy_kl"] > m_rl["policy_kl"] + 1.0, (m_rl["policy_kl"], m_mix["policy_kl"])
+    assert s_net.model.aux.ante_surv.bias.grad is None
+    loss_mix.backward()
+    assert s_net.model.aux.ante_surv.bias.grad is not None and s_net.model.aux.ante_surv.bias.grad.abs().sum() > 0
+
+    # Verify fresh multi_glob student gives non-zero grads to OBS=9487 layers from step 1
+    checked = [
+        ("discard_enc.discard_bias.weight", s_net.model.discard_enc.discard_bias.weight),
+        ("discard_enc.glob_proj.weight", s_net.model.discard_enc.glob_proj.weight),
+        ("discard_enc.hand_card_proj.weight", s_net.model.discard_enc.hand_card_proj.weight),
+        ("big_tag_delta.weight", s_net.model.big_tag_delta.weight),
+        ("tag_hand_emb.weight", s_net.model.tag_hand_emb.weight),
+        ("pick_step_emb.weight", s_net.model.pick_step_emb.weight),
+        ("pick_pos_gate.weight", s_net.model.pick_pos_gate.weight),
+    ]
+    zero_grads = [nm for nm, p_t in checked if p_t.grad is None or float(p_t.grad.abs().max().item()) == 0.0]
+    assert not zero_grads, f"Zero grad on: {zero_grads}"
+
+    # Verify save/reload preserves multi_glob_tokens=True and prefix_tokens=7
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        p_ck = Path(td) / "mgt.pt"
+        save_checkpoint(p_ck, s_net.model, s_net.config)
+        reloaded = build_policy(groups, dev, weights=p_ck, len_buckets=1)
+        assert reloaded.config["multi_glob_tokens"] is True and reloaded.model.prefix_tokens == 7
+        assert reloaded.config["aux_version"] == 2 and reloaded.config["critic_type"] == "hl_gauss_pwin"
+    print(f"PASS: test_online_distill_multi_glob_dual_teacher_and_9487_grads (kl_rl={m_rl['policy_kl']:.3f} kl_mix={m_mix['policy_kl']:.3f})")
+
+
 if __name__ == "__main__":
     test_gumbel_mcts_operators()
     test_symbolic_macro_candidates_and_utility_reorders()
@@ -2913,4 +3054,5 @@ if __name__ == "__main__":
     test_crn_dapo_clip_high_and_deck_filter()
     test_online_distill_teacher_map_and_kl_modes()
     test_direct_combat_scorer_all_play_actions_and_verb_embs()
+    test_online_distill_multi_glob_dual_teacher_and_9487_grads()
     print("ALL PHASE 4 TESTS PASSED!")

@@ -1568,6 +1568,9 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
     p.add_argument("--distill-steps", type=int, default=dflt.distill_steps_per_cycle)
     p.add_argument("--distill-anchor-kl", type=float, default=dflt.distill_anchor_kl)
     p.add_argument("--distill-rollback-drop", type=float, default=dflt.distill_rollback_drop, help="Post-distill eval winrate drop threshold vs best.pt before rolling back.")
+    p.add_argument("--pick-weight", type=float, default=dflt.pick_weight, help="Card-pick pointer CE weight during ExIt distillation.")
+    p.add_argument("--value-weight", type=float, default=dflt.value_weight, help="Critic value loss weight during ExIt distillation (0.0 keeps shared trunk frozen).")
+    p.add_argument("--aux-coef", type=float, default=dflt.aux_coef, help="Auxiliary head loss weight during ExIt distillation (0.0 keeps shared trunk frozen).")
     p.add_argument("--ent-reg", type=float, default=dflt.ent_reg, help="Entropy bonus weight during ExIt distillation (0.0 avoids macro entropy inflation).")
     p.add_argument("--batch-size", type=int, default=dflt.batch_size)
     p.add_argument("--microbatch-size", type=int, default=dflt.microbatch_size)
@@ -1677,6 +1680,9 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         distill_steps_per_cycle=ns.distill_steps,
         distill_anchor_kl=ns.distill_anchor_kl,
         distill_rollback_drop=float(ns.distill_rollback_drop),
+        pick_weight=float(ns.pick_weight),
+        value_weight=float(ns.value_weight),
+        aux_coef=float(ns.aux_coef),
         ent_reg=float(ns.ent_reg),
         macro_only_actor=bool(ns.macro_only_actor),
         sted_coef=float(ns.sted_coef),

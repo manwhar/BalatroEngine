@@ -117,6 +117,26 @@ def unblock_skip_blind(model: Policy, target_prob: float) -> None:
     with torch.no_grad():
         model.glob_head.weight[skip_slot].copy_(model.glob_head.weight[sel_slot])
         model.glob_head.bias[skip_slot].copy_(model.glob_head.bias[sel_slot] + offset)
+        # Also mirror ShopPreviewEncoder.macro_shop_bias (0=SELECT_BLIND, 1=SKIP_BLIND) so
+        # learned post-head negative bias cannot immediately re-suppress SKIP_BLIND below -6.5!
+        sp = getattr(model, "shop_preview", None)
+        if sp is not None and hasattr(sp, "macro_shop_bias"):
+            sp.macro_shop_bias.weight[1].copy_(sp.macro_shop_bias.weight[0])
+
+
+def unblock_reroll_boss(model: Policy, target_prob: float = 0.05) -> None:
+    """Re-initializes `REROLL_BOSS` logit row from `SELECT_BLIND` so collapsed `p~1e-42` gets live CRN-DAPO gradients."""
+    p = float(target_prob)
+    if not (0.0 < p < 0.5):
+        raise ValueError(f"target_prob must lie in (0.0, 0.5), got {target_prob!r}")
+    sel_aid = model.actions.index("SELECT_BLIND")
+    rr_aid = model.actions.index("REROLL_BOSS")
+    sel_slot = int(model.aslot[sel_aid].item())
+    rr_slot = int(model.aslot[rr_aid].item())
+    offset = math.log(p / (1.0 - p))
+    with torch.no_grad():
+        model.glob_head.weight[rr_slot].copy_(model.glob_head.weight[sel_slot])
+        model.glob_head.bias[rr_slot].copy_(model.glob_head.bias[sel_slot] + offset)
 
 
 def copy_text_embeddings(model: nn.Module, path: str | Path, dev: torch.device | str) -> list[nn.Parameter]:

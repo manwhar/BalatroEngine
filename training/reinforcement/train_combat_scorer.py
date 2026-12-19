@@ -821,10 +821,10 @@ def collect_combat_vine_probes(
                         )
                         pk_m[s_int] = pk_fb[0].cpu().numpy().astype(np.int32)
 
-                    # Probabilistic probing biased toward Antes 1-3 & Black Deck
+                    # Balanced probing across Antes 1-8 (mild tilt to early Ante 1-2 & Black Deck so A4-8 aren't starved).
                     if len(probes) + len(jobs) < probes_target and int(cnt[loc]) >= 2 and u_i < MAX_COMBAT_ARMS:
-                        p_probe = 0.20 * (1.8 if ante_m[s_int] <= 3 else 1.0) * (1.8 if dk_idx_m[s_int] == 4 else 1.0)
-                        if rng.random() < min(0.65, p_probe):
+                        p_probe = 0.22 * (1.25 if ante_m[s_int] <= 2 else 1.0) * (1.5 if dk_idx_m[s_int] == 4 else 1.0)
+                        if rng.random() < min(0.55, p_probe):
                             snap = vec_main.snapshot_slot(s_int)
                             sdec = snap.solve_combat(int(a_m[s_int]), [int(p) for p in pk_m[s_int] if int(p) >= 0], full_combat=False)
                             cand_idx = _select_combat_shortlist(
@@ -964,13 +964,17 @@ def _distill_combat_probes(
             out6_det = (out6[0].detach(), out6[1].detach(), out6[2].detach(), out6[3].detach(), out6[4], out6[5].detach())
             scored = model.score_combat_arms(xb, mb, am, ad, af, av, amp=use_amp, out6=out6_det)
 
-        arm_lg = scored["arm_logits"]
+        arm_lg = scored["arm_logits"].float()
+        lp_arms_cond = F.log_softmax(arm_lg.masked_fill(~av, -1e9), dim=-1)
+        ref_arm_lg = ref_scored["arm_logits"].float().detach()
+        ref_lp_cond = F.log_softmax(ref_arm_lg.masked_fill(~av, -1e9), dim=-1)
+
         sub_lg = arm_lg.gather(1, c_idx).masked_fill(~c_val, -1e9)
         sub_lp_theta = F.log_softmax(sub_lg, dim=-1)
 
         with torch.no_grad():
-            # Anchor Completed-Q prior to fixed ref_model (not live model!) and cap sigma to avoid noise spikes.
-            sub_prior = ref_scored["lp_arms"].detach().gather(1, c_idx).masked_fill(~c_val, -1e9)
+            # Anchor Completed-Q prior to fixed ref_model conditional arms (zero leak into lp_combat_tot/lp_other!) and cap sigma.
+            sub_prior = ref_lp_cond.gather(1, c_idx).masked_fill(~c_val, -1e9)
             q_mean = (c_qs * c_val.float()).sum(dim=1, keepdim=True) / c_val.sum(dim=1, keepdim=True).clamp(min=1).float()
             sigma = (c_scale / q_stds.clamp(min=0.05)).clamp(max=25.0).unsqueeze(1)
             z_sub = (sub_prior + sigma * (c_qs - q_mean)).masked_fill(~c_val, -1e9)
@@ -984,22 +988,22 @@ def _distill_combat_probes(
         )
         loss_kl = kl_terms.sum(dim=1).mean()
 
-        # StED pairwise hinge over evaluated arms
+        # StED pairwise hinge over conditional Play/Discard arm log-probs (does NOT distort lp_combat_tot vs USE_CONS/REORDER).
         cq_m = torch.where(c_val, c_qs, -1e9)
         best_pos = cq_m.argmax(dim=1, keepdim=True)
         best_q = cq_m.gather(1, best_pos)
-        lp_sub_all = scored["lp_arms"].gather(1, c_idx)
+        lp_sub_all = lp_arms_cond.gather(1, c_idx)
         lp_best = lp_sub_all.gather(1, best_pos)
         gap_q = best_q - c_qs
         decisive = c_val & (gap_q >= float(sted_margin))
         hinge = F.relu(0.15 - (lp_best - lp_sub_all)) * decisive.float()
         loss_sted = hinge.sum() / decisive.float().sum().clamp(min=1.0)
 
-        # Full-512 Anchor KL to prevent un-probed subset hallucination / entropy blowup
-        ref_p = torch.where(av, ref_scored["lp_arms"].float().exp(), torch.zeros_like(av, dtype=torch.float32))
+        # Full-512 conditional Anchor KL to prevent un-probed subset hallucination / entropy blowup
+        ref_p = torch.where(av, ref_lp_cond.exp(), torch.zeros_like(av, dtype=torch.float32))
         anch_terms = torch.where(
             av & (ref_p > 1e-12),
-            ref_p * (ref_scored["lp_arms"].float().clamp(min=-30.0) - scored["lp_arms"].float().clamp(min=-30.0)),
+            ref_p * (ref_lp_cond.clamp(min=-30.0) - lp_arms_cond.clamp(min=-30.0)),
             torch.zeros_like(ref_p),
         )
         loss_anch = anch_terms.sum(dim=1).mean()
@@ -1184,6 +1188,8 @@ def run_combat_scorer(args: argparse.Namespace) -> None:
                     best_win = ev_win
                     save_checkpoint(weights_dir / "best.pt", net.model, net.config, opt=opt, state={"cycle": cyc, "eval_win": ev_win})
             save_checkpoint(weights_dir / "ckpt.pt", net.model, net.config, opt=opt, state={"cycle": cyc})
+            if args.eval_episodes <= 0 and cyc == args.cycles:
+                save_checkpoint(weights_dir / "best.pt", net.model, net.config, opt=opt, state={"cycle": cyc})
             elapsed = time.perf_counter() - t0
             row = {
                 "cycle": cyc,

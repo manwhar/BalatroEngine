@@ -146,10 +146,11 @@ pub(super) fn write_macro_ctx(
 	} else {
 		0.0
 	};
-	out[17] = if matches!(
-		boss,
-		BlindKind::Eye | BlindKind::Mouth | BlindKind::Psychic | BlindKind::Ox
-	) {
+	// Split Psychic (0.5) from Eye|Mouth|Ox (1.0) inside macro_ctx[17] so shop/build
+	// valuation can distinguish "must play 5 cards" (breaks Half Joker!) without changing OBS_SIZE.
+	out[17] = if boss == BlindKind::Psychic {
+		0.5
+	} else if matches!(boss, BlindKind::Eye | BlindKind::Mouth | BlindKind::Ox) {
 		1.0
 	} else {
 		0.0

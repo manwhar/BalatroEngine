@@ -260,6 +260,108 @@ pub(super) fn write_shop_previews(
 	);
 }
 
+/// Estimates expected per-round dollar value of economy jokers (zero-peeking) so
+/// `shop_econ_items` / `joker_econ` surface `Matador`, `Golden`, `Cloud9`, `Rocket`,
+/// `Mail`, `ReservedParking`, `Business`, `ToDoList`, `Satellite`, `RoughGem`, `Trading`, etc.
+fn est_econ_joker_ev(g: &Game, c: &crate::card::Card, hide_face_down: bool) -> f32 {
+	if c.core.debuff {
+		return 0.0;
+	}
+	let Some(j) = c.joker() else {
+		return 0.0;
+	};
+	let ev = match j {
+		Joker::Golden => 4.0,
+		Joker::Rocket => c.ab.dollars.clamp(1.0, 20.0),
+		Joker::Cloud9 => {
+			let n9 = g
+				.areas
+				.deck
+				.iter()
+				.chain(&g.areas.hand.cards)
+				.chain(&g.areas.play)
+				.chain(&g.areas.discard)
+				.filter(|pc| !(hide_face_down && pc.core.face_down) && !pc.is_stone() && pc.rank.id() == 9)
+				.count();
+			num::float(n9).min(12.0)
+		}
+		Joker::Mail => {
+			let target = g.round.mail_rank.rank;
+			let n = g
+				.areas
+				.deck
+				.iter()
+				.chain(&g.areas.hand.cards)
+				.chain(&g.areas.play)
+				.chain(&g.areas.discard)
+				.filter(|pc| !(hide_face_down && pc.core.face_down) && !pc.is_stone() && pc.rank == target)
+				.count();
+			(num::float(n).min(3.0) * 5.0).min(15.0)
+		}
+		Joker::Trading => 3.0,
+		Joker::TodoList => 4.0,
+		Joker::Satellite => f64::from(g.history.planets_used.count()).min(12.0),
+		Joker::Egg => 3.0,
+		Joker::Gift => (num::float(g.areas.jokers.len() + g.areas.consumables.len())).min(8.0),
+		Joker::ReservedParking => {
+			let pareidolia = g.areas.jokers.iter().any(|jk| !jk.core.debuff && jk.is_joker(Joker::Pareidolia));
+			let faces = g
+				.areas
+				.deck
+				.iter()
+				.chain(&g.areas.hand.cards)
+				.chain(&g.areas.play)
+				.chain(&g.areas.discard)
+				.filter(|pc| !(hide_face_down && pc.core.face_down) && !pc.core.debuff && pc.is_face(pareidolia))
+				.count();
+			(num::float(faces) / 10.0).min(4.0)
+		}
+		Joker::Business => 3.0,
+		Joker::RoughGem => {
+			let smeared = g.areas.jokers.iter().any(|jk| !jk.core.debuff && jk.is_joker(Joker::Smeared));
+			let dias = g
+				.areas
+				.deck
+				.iter()
+				.chain(&g.areas.hand.cards)
+				.chain(&g.areas.play)
+				.chain(&g.areas.discard)
+				.filter(|pc| {
+					!(hide_face_down && pc.core.face_down)
+						&& !pc.core.debuff
+						&& pc.is_suit(crate::data::Suit::Diamonds, crate::card::SuitTest::Scoring, smeared)
+				})
+				.count();
+			(num::float(dias) / 5.0).min(4.0)
+		}
+		Joker::Matador => {
+			let boss = g.blind_select.boss;
+			if matches!(
+				boss,
+				crate::data::BlindKind::Club
+					| crate::data::BlindKind::Goad
+					| crate::data::BlindKind::Head
+					| crate::data::BlindKind::Window
+					| crate::data::BlindKind::Plant
+					| crate::data::BlindKind::Pillar
+					| crate::data::BlindKind::Psychic
+					| crate::data::BlindKind::Eye
+					| crate::data::BlindKind::Mouth
+					| crate::data::BlindKind::Ox
+					| crate::data::BlindKind::Tooth
+					| crate::data::BlindKind::Arm
+			) {
+				8.0
+			} else {
+				0.0
+			}
+		}
+		Joker::DelayedGrat => 2.0,
+		_ => 0.0,
+	};
+	(ev / 10.0).clamp(0.0, 2.0) as f32
+}
+
 /// Writes `shop_econ_ctx` (`16`), `shop_econ_items` (`8×6`), `booster_econ` (`4×6`),
 /// and `joker_econ` (`20×4`) into `out` (`168` floats total). Emits exact zeros
 /// outside `Shop | BlindSelect | OpenPack` and when `hide_face_down` observes a face-down joker.
@@ -352,9 +454,11 @@ pub(super) fn write_shop_econ(g: &Game, hide_face_down: bool, out: &mut [f32]) {
 			let cost = item.core().cost;
 			let post_d = dollars - cost;
 			let d_bracket = interest_bracket(post_d, cap) - cur_bracket;
+			let mut econ_ev = 0.0f32;
 			let flag = if hide_face_down && item.core().face_down {
 				0.0
 			} else if let AnyCard::Card(cc) = item {
+				econ_ev = est_econ_joker_ev(g, cc, hide_face_down);
 				if cc.ab.rental {
 					1.0
 				} else if cc.ab.perishable() {
@@ -370,8 +474,10 @@ pub(super) fn write_shop_econ(g: &Game, hide_face_down: bool, out: &mut [f32]) {
 			row[1] = if cost <= 0.0 || spendable >= cost { 1.0 } else { 0.0 };
 			row[2] = num::feat((post_d / 25.0).clamp(-1.0, 4.0));
 			row[3] = num::feat(d_bracket / 5.0);
+			// Encode econ EV gently inside row[5] alongside sticker flags when flag == 0,
+			// preserving row[4] = post_d >= cap intact without changing OBS_SIZE = 9487.
 			row[4] = if post_d >= cap { 1.0 } else { 0.0 };
-			row[5] = flag;
+			row[5] = if econ_ev > 0.0 && flag == 0.0 { -econ_ev } else { flag };
 		}
 		for (i, b) in g.areas.shop_boosters.iter().take(MAX_BOOST).enumerate() {
 			let cost = b.core.cost;
@@ -391,13 +497,24 @@ pub(super) fn write_shop_econ(g: &Game, hide_face_down: bool, out: &mut [f32]) {
 		let row = &mut joker_out[i * JOKER_ECON_F..(i + 1) * JOKER_ECON_F];
 		row[0] = 1.0;
 		let eternal = j.ab.eternal();
+		let econ_ev = if hide_face_down && j.core.face_down {
+			0.0
+		} else {
+			est_econ_joker_ev(g, j, hide_face_down)
+		};
 		let d_bracket = if eternal {
 			0.0
 		} else {
 			interest_bracket(dollars + j.core.sell_cost, cap) - cur_bracket
 		};
 		row[1] = num::feat(d_bracket / 5.0);
-		row[2] = if j.ab.rental && !eternal { 1.0 } else { 0.0 };
+		row[2] = if j.ab.rental && !eternal {
+			1.0
+		} else if econ_ev > 0.0 {
+			-econ_ev
+		} else {
+			0.0
+		};
 		row[3] = if !eternal && j.ab.perishable() {
 			if j.ab.perish_tally() <= 1.0 {
 				1.0

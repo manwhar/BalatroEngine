@@ -20,7 +20,7 @@ import torch
 from ..behavior_clone.dataset import DEFAULT_TRAJECTORIES_DIR
 from ..metrics.logger import MetricsLogger
 from ..metrics.plots import plot_rl_dashboard
-from ..models.io import PRESETS, build_policy, save_checkpoint, unblock_skip_blind
+from ..models.io import PRESETS, build_policy, save_checkpoint, unblock_reroll_boss, unblock_skip_blind
 from ..sim.env import ACTIONS, BalatroVecEnv, DECKS, SEL_FEATURES, obs_layout
 from ..sim.pool_builder import DEFAULT_POOL_CACHE_DIR
 from .anchor import AnchorPolicy
@@ -73,7 +73,12 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
     peek_update = int(resumed_payload.get("state", {}).get("update", 0)) if resumed_payload is not None else 0
     if cfg.unblock_skip_prob > 0.0 and resumed_payload is None:
         unblock_skip_blind(net.model, cfg.unblock_skip_prob)
-        print(f"[RL:{cfg.name}] Unblocked SKIP_BLIND logit prior (p0={cfg.unblock_skip_prob:.1%})", flush=True)
+        unblock_reroll_boss(net.model, min(0.05, cfg.unblock_skip_prob))
+        print(
+            f"[RL:{cfg.name}] Unblocked SKIP_BLIND (p0={cfg.unblock_skip_prob:.1%}) "
+            f"& REROLL_BOSS (p0={min(0.05, cfg.unblock_skip_prob):.1%}) logit priors",
+            flush=True,
+        )
     anchor: AnchorPolicy | None = None
     if cfg.anchor_kl_coef > 0.0 and not AnchorPolicy.should_release(cfg, peek_update):
         anchor_path = cfg.anchor_weights or cfg.weights or init_weights
@@ -88,6 +93,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         )
         if cfg.unblock_skip_prob > 0.0 and resumed_payload is None:
             unblock_skip_blind(anchor.model, cfg.unblock_skip_prob)
+            unblock_reroll_boss(anchor.model, min(0.05, cfg.unblock_skip_prob))
         print(
             f"[RL:{cfg.name}] Loaded frozen anchor policy from {anchor_path} "
             f"(anchor_kl={cfg.anchor_kl_coef:.4g}->{cfg.anchor_kl_end:.4g} over {cfg.anchor_kl_anneal_updates}u)",
@@ -193,6 +199,16 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             if cfg.pool_b_frac > 0.0
             else None
         )
+        frozen_phase_net = None
+        if cfg.train_phase != "all":
+            fp_w = str(getattr(cfg, "frozen_phase_weights", "") or "").strip()
+            if fp_w:
+                frozen_phase_net = build_policy(groups, device, weights=fp_w, len_buckets=cfg.len_buckets, multi_glob_tokens=None, compile_model=False)
+                frozen_phase_net.model.eval()
+                frozen_phase_net.model.requires_grad_(False)
+            elif anchor is not None:
+                frozen_phase_net = type("_FrozenRef", (), {"model": anchor.model, "pick_roll": anchor.pick_fn})()
+            print(f"[RL:{cfg.name}] Phase-split training active: train_phase={cfg.train_phase} frozen_counterpart={'custom' if fp_w else ('anchor' if anchor is not None else 'NONE')}", flush=True)
         crn_collector = AsyncCRNCollector(
             env,
             net,
@@ -219,6 +235,10 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             mask_solver_actor=cfg.mask_solver_actor,
             macro_temp=cfg.macro_temp,
             crn_dapo=cfg.crn_dapo,
+            dapo_drop_zero_frac=cfg.dapo_drop_zero_frac,
+            train_phase=cfg.train_phase,
+            frozen_phase_model=(frozen_phase_net.model if frozen_phase_net is not None else None),
+            frozen_phase_pick_fn=(getattr(frozen_phase_net, "pick_roll", None) if frozen_phase_net is not None else None),
         )
         crn_collector.reset()
         batch_steps = max(cfg.num_envs * cfg.num_steps, int(cfg.crn_batch_steps))
@@ -246,6 +266,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             mask_solver_actor=cfg.mask_solver_actor,
             macro_temp=cfg.macro_temp,
             crn_dapo=cfg.crn_dapo,
+            dapo_drop_zero_frac=cfg.dapo_drop_zero_frac,
         )
         collector.reset()
         batch_steps = cfg.num_envs * cfg.num_steps
@@ -340,8 +361,14 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                     if str(cfg.decks).strip()
                     else DECKS
                 )
+                ev_main_net = frozen_phase_net if (cfg.train_phase == "combat" and frozen_phase_net is not None) else net
+                ev_combat_net = (
+                    net
+                    if (cfg.train_phase == "combat" and frozen_phase_net is not None)
+                    else (frozen_phase_net if (cfg.train_phase == "macro" and frozen_phase_net is not None) else None)
+                )
                 ev_res = evaluate_policy(
-                    net,
+                    ev_main_net,
                     device,
                     episodes=cfg.eval_episodes,
                     stake=cfg.stake,
@@ -353,6 +380,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                     combat_solver=cfg.combat_solver,
                     full_combat=cfg.full_combat,
                     combat_weights=cfg.dynamic_combat_weights,
+                    combat_net=ev_combat_net,
                     include_sampled=True,
                 )
                 row["eval_greedy_win"] = ev_res["greedy_win"]
@@ -571,6 +599,9 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--crn-phase-lambda", type=float, default=0.95, help="Blind-boundary lambda for Phase-TD(lambda).")
     p.add_argument("--crn-max-ep-steps", type=int, default=750, help="Max steps per full episode before safety cap.")
     p.add_argument("--crn-dapo", action="store_true", help="Mask zero-contrast CRN seed groups out of actor PG/entropy.")
+    p.add_argument("--dapo-drop-zero-frac", type=float, default=0.0, help="Drop obs buffers on this fraction of zero-contrast CRN groups on completion (DAPO dynamic sampling).")
+    p.add_argument("--train-phase", choices=("all", "macro", "combat"), default="all", help="Phase-split decoupled training: route the opposite phase to a frozen counterpart network.")
+    p.add_argument("--frozen-phase-weights", default="", help="Optional separate checkpoint for the frozen phase counterpart (defaults to --anchor-weights).")
     p.add_argument("--macro-temp", type=float, default=1.0, help="Boltzmann exploration temperature on Shop/BlindSelect/Pack steps in CRN mode.")
     p.add_argument("--no-dr-grpo", action="store_true", help="Disable constant-scale Dr. GRPO advantage scaling.")
     p.add_argument("--dr-grpo-adv-scale", type=float, default=0.35, help="Constant divisor for Dr. GRPO advantages.")
@@ -791,6 +822,9 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         crn_phase_lambda=ns.crn_phase_lambda,
         crn_max_ep_steps=ns.crn_max_ep_steps,
         crn_dapo=bool(ns.crn_dapo),
+        dapo_drop_zero_frac=float(ns.dapo_drop_zero_frac),
+        train_phase=str(ns.train_phase),
+        frozen_phase_weights=str(ns.frozen_phase_weights),
         macro_temp=float(ns.macro_temp),
         dr_grpo=not ns.no_dr_grpo,
         dr_grpo_adv_scale=ns.dr_grpo_adv_scale,

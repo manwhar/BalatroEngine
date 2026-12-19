@@ -234,6 +234,9 @@ class RLConfig:
     crn_phase_lambda: float = 0.95
     crn_max_ep_steps: int = 750
     crn_dapo: bool = False           # Zero actor gradient & mask PG on zero-contrast CRN groups
+    dapo_drop_zero_frac: float = 0.0 # Dynamic sampling: drop x_blocks on this fraction of zero-contrast CRN groups (0.8-0.9 saves RAM & boosts PG SNR)
+    train_phase: str = "all"         # "all" | "macro" (SelectingHand routed to frozen counterpart) | "combat" (non-SelectingHand routed to frozen counterpart)
+    frozen_phase_weights: str = ""   # Optional separate checkpoint for the frozen phase counterpart (defaults to --anchor-weights)
     macro_temp: float = 1.0          # Boltzmann temperature on Shop/BlindSelect/Pack steps during CRN rollouts
     dr_grpo: bool = True
     dr_grpo_adv_scale: float = 0.35

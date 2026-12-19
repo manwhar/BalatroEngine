@@ -204,7 +204,7 @@ class CompletedEpisode:
 class _SlotTrajectory:
     """Zero-copy chunked float32 observation storage + contiguous metadata for one in-flight episode."""
 
-    def __init__(self, obs_dim: int, n_actions: int, init_cap: int = 256, block_size: int = 64) -> None:
+    def __init__(self, obs_dim: int, n_actions: int, init_cap: int = 128, block_size: int = 32) -> None:
         self.obs_dim = obs_dim
         self.n_actions = n_actions
         self.init_cap = init_cap
@@ -406,6 +406,10 @@ class AsyncCRNCollector:
         mask_solver_actor: bool = False,
         macro_temp: float = 1.0,
         crn_dapo: bool = False,
+        dapo_drop_zero_frac: float = 0.0,
+        train_phase: str = "all",
+        frozen_phase_model: Any | None = None,
+        frozen_phase_pick_fn: Any | None = None,
     ) -> None:
         self.env = env
         self.net = net
@@ -432,12 +436,19 @@ class AsyncCRNCollector:
         self.mask_solver_actor = bool(mask_solver_actor)
         self.macro_temp = max(1.0, float(macro_temp))
         self.crn_dapo = bool(crn_dapo)
+        self.dapo_drop_zero_frac = max(0.0, min(1.0, float(dapo_drop_zero_frac)))
+        tp = str(train_phase or "all").strip().lower()
+        if tp not in ("all", "macro", "combat"):
+            raise ValueError(f"Unsupported train_phase={train_phase!r}")
+        self.train_phase = tp
+        self.frozen_phase_model = frozen_phase_model
+        self.frozen_phase_pick_fn = frozen_phase_pick_fn
         self._gmap: dict[str, tuple[int, int, int]] = dict(getattr(net.model, "g", {}))
 
         self.obs_len = int(env.obs_size)
         self.obs_dim = int(env.obs_size + len(SEL_FEATURES))
         self.n_actions = int(env.n_actions)
-        self.slots: list[_SlotTrajectory] = [_SlotTrajectory(self.obs_dim, self.n_actions, init_cap=256) for _ in range(env.n)]
+        self.slots: list[_SlotTrajectory] = [_SlotTrajectory(self.obs_dim, self.n_actions, init_cap=128, block_size=32) for _ in range(env.n)]
         self.slot_lens = np.zeros(env.n, dtype=np.int32)
 
         self.obs_pin: torch.Tensor | None = None
@@ -470,9 +481,13 @@ class AsyncCRNCollector:
         self._next_group_id = 1
         self._ticket_q: deque[CRNTicket] = deque()
         self._pending_groups: dict[int, list[CompletedEpisode]] = {}
+        self._pending_counts: dict[int, int] = {}
         self._ready_groups: deque[list[CompletedEpisode]] = deque()
         self._ready_steps = 0
         self.total_pool_b_games = 0
+        self.total_zero_groups_seen = 0
+        self.total_zero_groups_dropped = 0
+        self.total_mixed_groups_seen = 0
 
     def _enqueue_group(self) -> None:
         gid = self._next_group_id
@@ -600,12 +615,37 @@ class AsyncCRNCollector:
                 ep_return=float(self.ep_ret[i]),
                 truncated_len=truncated_len,
             )
-            grp = self._pending_groups.setdefault(t.group_id, [])
-            grp.append(ep)
-            if len(grp) >= self.crn_k:
-                full_grp = self._pending_groups.pop(t.group_id)
-                self._ready_groups.append(full_grp)
-                self._ready_steps += sum(len(g_ep.a) for g_ep in full_grp)
+            self._pending_groups.setdefault(t.group_id, []).append(ep)
+        else:
+            sl.reset()
+        cnt = self._pending_counts.get(t.group_id, 0) + 1
+        if cnt >= self.crn_k:
+            self._pending_counts.pop(t.group_id, None)
+            full_grp = self._pending_groups.pop(t.group_id, [])
+            if full_grp:
+                k_n = len(full_grp)
+                mean_r = sum(g_ep.r_win for g_ep in full_grp) / float(k_n)
+                has_contrast = any(abs(g_ep.r_win - mean_r) > 1e-6 for g_ep in full_grp)
+                if has_contrast:
+                    self.total_mixed_groups_seen += 1
+                    keep_grp = True
+                else:
+                    self.total_zero_groups_seen += 1
+                    keep_grp = not (
+                        self.crn_dapo
+                        and k_n > 1
+                        and self.dapo_drop_zero_frac > 0.0
+                        and float(self.seed_rng.random()) < self.dapo_drop_zero_frac
+                    )
+                    if not keep_grp:
+                        self.total_zero_groups_dropped += 1
+                        for g_ep in full_grp:
+                            g_ep.x_blocks.clear()
+                if keep_grp:
+                    self._ready_groups.append(full_grp)
+                    self._ready_steps += sum(len(g_ep.a) for g_ep in full_grp)
+        else:
+            self._pending_counts[t.group_id] = cnt
 
         # Record stats identically to TaskCurriculum without touching cur/nxt queues there
         if t.is_pool_b:
@@ -657,7 +697,44 @@ class AsyncCRNCollector:
             x, mask, spec_t, hctx_t, hctx_np = self._build_dev_inputs()
             pre_mask_np = self._info["action_mask"]
             pre_obs_np = self.env.obs_buffer
-            if self.macro_temp > 1.0 and sc_off >= 0:
+            if self.train_phase != "all" and self.frozen_phase_model is not None and sc_off >= 0:
+                is_sh_np = pre_obs_np[:, sc_off + 1] > 0.5
+                is_active_np = is_sh_np if self.train_phase == "combat" else (~is_sh_np)
+                act_i = np.flatnonzero(is_active_np)
+                frz_i = np.flatnonzero(~is_active_np)
+                a = torch.zeros(n, dtype=torch.long, device=self.dev)
+                lp = torch.zeros(n, dtype=torch.float32, device=self.dev)
+                behav_lp = torch.zeros(n, dtype=torch.float32, device=self.dev)
+                v = torch.zeros(n, dtype=torch.float32, device=self.dev)
+                pk = torch.full((n, 5), -1, dtype=torch.long, device=self.dev)
+                sp = torch.zeros((n, 4), dtype=torch.long, device=self.dev)
+                pm = torch.zeros((n, 5), dtype=torch.int32, device=self.dev)
+                if len(act_i) > 0:
+                    idx_a = torch.from_numpy(act_i.astype(np.int64)).to(self.dev)
+                    xa, ma, spa, hca = x.index_select(0, idx_a), mask.index_select(0, idx_a), spec_t.index_select(0, idx_a), hctx_t.index_select(0, idx_a)
+                    hca_np = hctx_np[act_i]
+                    if self.train_phase == "macro" and self.macro_temp > 1.0:
+                        is_mac_a = (pre_obs_np[act_i, sc_off + 0] > 0.5) | (pre_obs_np[act_i, sc_off + 3] > 0.5) | (pre_obs_np[act_i, sc_off + 4 : sc_off + 9].max(axis=1) > 0.5)
+                        t_a = torch.where(torch.from_numpy(is_mac_a).to(self.dev), float(self.macro_temp), 1.0)
+                        with torch.no_grad():
+                            aa, lpa, va, pka, spa_o, pma, blpa = model.act(xa, ma, spa, hca, hca_np, amp=self.amp, pick_fn=self.net.pick_roll, action_temp=t_a, return_behav_lp=True)
+                    else:
+                        with torch.no_grad():
+                            aa, lpa, va, pka, spa_o, pma = model.act(xa, ma, spa, hca, hca_np, amp=self.amp, pick_fn=self.net.pick_roll)
+                        blpa = lpa
+                    a[idx_a], lp[idx_a], behav_lp[idx_a], v[idx_a] = aa, lpa.float(), blpa.float(), va.float()
+                    pk[idx_a], sp[idx_a], pm[idx_a] = pka, spa_o, pma.to(pm.dtype)
+                if len(frz_i) > 0:
+                    idx_f = torch.from_numpy(frz_i.astype(np.int64)).to(self.dev)
+                    xf, mf, spf, hcf = x.index_select(0, idx_f), mask.index_select(0, idx_f), spec_t.index_select(0, idx_f), hctx_t.index_select(0, idx_f)
+                    hcf_np = hctx_np[frz_i]
+                    fp_pick = self.frozen_phase_pick_fn or self.frozen_phase_model.pick_cards
+                    with torch.no_grad():
+                        af, lpf, vf, pkf, spf_o, pmf = self.frozen_phase_model.act(xf, mf, spf, hcf, hcf_np, amp=self.amp, pick_fn=fp_pick, greedy=(self.train_phase == "macro"))
+                    a[idx_f], lp[idx_f], behav_lp[idx_f], v[idx_f] = af, lpf.float(), lpf.float(), vf.float()
+                    pk[idx_f], sp[idx_f], pm[idx_f] = pkf, spf_o, pmf.to(pm.dtype)
+                phase_actor_mask_np = is_active_np
+            elif self.macro_temp > 1.0 and sc_off >= 0:
                 is_macro = (
                     (pre_obs_np[:, sc_off + 0] > 0.5)
                     | (pre_obs_np[:, sc_off + 3] > 0.5)
@@ -680,16 +757,18 @@ class AsyncCRNCollector:
                         action_temp=temp_t,
                         return_behav_lp=True,
                     )
+                phase_actor_mask_np = None
             else:
                 with torch.no_grad():
                     a, lp, v, pk, sp, pm = model.act(
                         x, mask, spec_t, hctx_t, hctx_np, amp=self.amp, pick_fn=self.net.pick_roll
                     )
                 behav_lp = lp
+                phase_actor_mask_np = None
             bs_can_skip = pre_mask_np[:, _SKIP_BLIND_ID] & pre_mask_np[:, _SELECT_BLIND_ID]
             if bs_can_skip.any():
                 skip_opps += int(bs_can_skip.sum())
-                if self.skip_explore_prob > 0.0 and bt_off >= 0 and sc_off >= 0:
+                if self.train_phase != "combat" and self.skip_explore_prob > 0.0 and bt_off >= 0 and sc_off >= 0:
                     a_cpu = a.detach().cpu().numpy()
                     elig_rows: list[int] = []
                     for i in np.flatnonzero(bs_can_skip):
@@ -717,9 +796,13 @@ class AsyncCRNCollector:
                         raw_m = getattr(model, "_orig_mod", model)
                         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=self.amp):
                             fl_logits, _, _, fl_glob, _, _ = raw_m(x.index_select(0, idx_t), extra=True)
-                            fl_lp_all, _ = raw_m.action_dist(fl_logits, fl_glob, mask.index_select(0, idx_t))
-                        skip_lps = fl_lp_all[:, _SKIP_BLIND_ID]
-                        sel_lps = fl_lp_all[:, _SELECT_BLIND_ID]
+                            # Match tempered behavior policy `mu` when `macro_temp > 1.0` so `behav_lp` stays exact.
+                            fl_t = float(self.macro_temp) if self.macro_temp > 1.0 else 1.0
+                            fl_lp_all, _ = raw_m.action_dist(fl_logits / fl_t, fl_glob, mask.index_select(0, idx_t))
+                            fl_lp_pi, _ = raw_m.action_dist(fl_logits, fl_glob, mask.index_select(0, idx_t))
+                        skip_lps = fl_lp_pi[:, _SKIP_BLIND_ID]
+                        skip_mu_lps = fl_lp_all[:, _SKIP_BLIND_ID]
+                        sel_mu_lps = fl_lp_all[:, _SELECT_BLIND_ID]
                         safe_mask = skip_lps >= -6.5
                         if bool(safe_mask.any().item()):
                             behav_lp = lp.clone()
@@ -727,8 +810,8 @@ class AsyncCRNCollector:
                             log_q = math.log(q)
                             log_1mq = math.log1p(-q)
                             safe_pos = np.flatnonzero(safe_mask.detach().cpu().numpy())
-                            mu_skip = torch.logaddexp(skip_lps[safe_mask].float(), sel_lps[safe_mask].float() + log_q)
-                            mu_sel = sel_lps[safe_mask].float() + log_1mq
+                            mu_skip = torch.logaddexp(skip_mu_lps[safe_mask].float(), sel_mu_lps[safe_mask].float() + log_q)
+                            mu_sel = sel_mu_lps[safe_mask].float() + log_1mq
                             safe_skip = skip_lps[safe_mask]
 
                             flip_rows, flip_pos = [], []
@@ -773,7 +856,7 @@ class AsyncCRNCollector:
             pm_np = i_np[:, 10:15]
             exec_a_np = a_np.copy()
             exec_pk_np = pk_np.copy()
-            actor_mask_np = np.ones(n, dtype=bool)
+            actor_mask_np = np.ones(n, dtype=bool) if phase_actor_mask_np is None else phase_actor_mask_np.copy()
             if self.combat_solver:
                 w_np = (
                     self.combat_weights_estimator.get_weights(obs_np, sel_np, x)
@@ -806,24 +889,31 @@ class AsyncCRNCollector:
             act_jmove += int(cats[3])
             act_shop += int(cats[4])
 
+            # Fast vectorized path avoids 1,024 Python calls/step for metadata & obs copying.
             rounds_np = self.prev_round
             for i in range(n):
-                slots[i].append_split(
-                    obs_np[i],
-                    sel_np[i],
-                    obs_len,
-                    mask_cpu[i],
-                    a_np[i],
-                    f_np[i, 0],
-                    f_np[i, 1],
-                    f_np[i, 2],
-                    pk_np[i],
-                    sp_np[i],
-                    pm_np[i],
-                    antes_np[i],
-                    rounds_np[i],
-                    bool(actor_mask_np[i]),
-                )
+                sl = slots[i]
+                idx = sl.n
+                if idx >= sl.cap:
+                    sl._grow_meta()
+                blk_i, blk_off = divmod(idx, sl._block_size)
+                if blk_i >= len(sl._x_blocks):
+                    sl._x_blocks.append(np.empty((sl._block_size, sl.obs_dim), dtype=np.float32))
+                blk = sl._x_blocks[blk_i]
+                blk[blk_off, :obs_len] = obs_np[i]
+                blk[blk_off, obs_len:] = sel_np[i]
+                sl.mask[idx] = mask_cpu[i]
+                sl.a[idx] = a_np[i]
+                sl.lp[idx] = f_np[i, 0]
+                sl.behav_lp[idx] = f_np[i, 1]
+                sl.v[idx] = f_np[i, 2]
+                sl.pk[idx] = pk_np[i]
+                sl.sp[idx] = sp_np[i]
+                sl.pm[idx] = pm_np[i]
+                sl.ante[idx] = antes_np[i]
+                sl.round_num[idx] = rounds_np[i]
+                sl.actor_mask[idx] = bool(actor_mask_np[i])
+                sl.n = idx + 1
             slot_lens += 1
 
             reset_seeds = np.array([t.seed for t in self.nxt_tickets], dtype=np.uint64)
@@ -998,7 +1088,9 @@ class AsyncCRNCollector:
                         adv_ep = w_rloo * a_rloo + (1.0 - w_rloo) * (g_ret - ep.v)
                     else:
                         adv_ep = g_ret - ep.v
-                    adv_ep = adv_ep * np.float32(mean_ep_len / max(1.0, float(L)))
+                    # Clamp length scaling so freak 12-step Ante 1 deaths do not saturate grad_norm with -25x spikes.
+                    len_scale = float(np.clip(mean_ep_len / max(1.0, float(L)), 0.35, 3.0))
+                    adv_ep = adv_ep * np.float32(len_scale)
                     ro_pen = max(self.toggle_cost, self.unneeded_reorder_penalty)
                     if ro_pen > 0.0:
                         adv_ep = adv_ep - np.float32(ro_pen) * ep.ro_unneeded

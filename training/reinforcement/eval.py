@@ -72,6 +72,7 @@ def run_eval_episodes(
     fast_guard: bool = False,
     combat_weights: bool = False,
     combat_net: Any | None = None,
+    combat_ante_max: int = 0,
     progress: bool = True,
 ) -> EvalResult:
     """Runs `episodes` complete games across `decks` at `stake` in parallel `BalatroVecEnv`."""
@@ -176,6 +177,9 @@ def run_eval_episodes(
             if cm_target is not None and "scalars" in gmap:
                 sc_off_ev = gmap["scalars"][0]
                 is_sh_ev = np.argmax(vec.obs_buffer[:, sc_off_ev : sc_off_ev + 10], axis=1) == 1
+                if combat_ante_max > 0:
+                    ante_ev = np.rint(vec.obs_buffer[:, sc_off_ev + 10]).astype(np.int32)
+                    is_sh_ev = is_sh_ev & (ante_ev <= int(combat_ante_max))
                 sh_i = np.flatnonzero(is_sh_ev)
                 ma_i = np.flatnonzero(~is_sh_ev)
                 bsz_ev = obs_t.shape[0]
@@ -363,6 +367,7 @@ def evaluate_policy(
     fast_guard: bool = False,
     combat_weights: bool = False,
     combat_net: Any | None = None,
+    combat_ante_max: int = 0,
     include_sampled: bool = True,
 ) -> dict[str, Any]:
     """Evaluates greedy (and optionally sampled) Gold-Stake performance across `decks`."""
@@ -383,6 +388,7 @@ def evaluate_policy(
         fast_guard=fast_guard,
         combat_weights=combat_weights,
         combat_net=combat_net,
+        combat_ante_max=combat_ante_max,
     )
     out: dict[str, Any] = {
         "greedy_win": greedy_res.win_rate,
@@ -976,6 +982,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--critic-fold-weights", default="", help="Optional comma-separated cross-fitted fold checkpoints.")
     p.add_argument("--critic-lcb-beta", type=float, default=0.0, help="LCB beta (mu - beta * std) for ensemble/fold critics.")
     p.add_argument("--combat-weights-path", default="", help="Optional decoupled frozen combat model checkpoint for SelectingHand.")
+    p.add_argument("--combat-ante-max", type=int, default=0, help="When >0 with --combat-weights-path, route SelectingHand to combat model only on Ante <= N.")
     p.add_argument("--search-m", type=int, default=16, help="Gumbel Top-K macro-action budget per state.")
     p.add_argument("--macro-vine-search", action="store_true", help="Enable Step E +H-Ante / Full-Run CRN Macro Search on pivotal Ante <= max_ante macro steps.")
     p.add_argument("--macro-search-max-ante", type=int, default=5)
@@ -1079,6 +1086,7 @@ def main(argv: list[str] | None = None) -> None:
         fast_guard=args.fast_guard,
         combat_weights=args.combat_weights,
         combat_net=combat_net,
+        combat_ante_max=int(args.combat_ante_max),
         include_sampled=not args.greedy_only,
     )
     lo, hi = res["greedy_ci"]
