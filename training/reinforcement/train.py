@@ -24,7 +24,7 @@ from ..models.io import PRESETS, build_policy, save_checkpoint, unblock_reroll_b
 from ..sim.env import ACTIONS, BalatroVecEnv, DECKS, SEL_FEATURES, obs_layout
 from ..sim.pool_builder import DEFAULT_POOL_CACHE_DIR
 from .anchor import AnchorPolicy
-from .collector import RolloutCollector
+from .collector import DoubleBufferedRolloutCollector, RolloutCollector
 from .combat_weights import CombatWeightsEstimator
 from .config import RLConfig, STAKE_NAMES, TRAINING_DIR, parse_stake_weights
 from .crn_collector import AsyncCRNCollector, build_rare_synergy_pool
@@ -65,9 +65,11 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         aux_version=cfg.aux_version,
         critic_folds=cfg.critic_folds or None,
         multi_glob_tokens=(True if cfg.multi_glob_tokens else None),
+        ent_enc=(cfg.ent_enc if cfg.ent_enc != "id" else None),
         weights=init_weights,
         len_buckets=cfg.len_buckets,
         compile_model=cfg.compile_model,
+        compile_mode=cfg.compile_mode,
     )
 
     peek_update = int(resumed_payload.get("state", {}).get("update", 0)) if resumed_payload is not None else 0
@@ -143,43 +145,133 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             pass
 
     dyn_reward = cfg.uses_dynamic_reward_shaping()
-    env = BalatroVecEnv(
-        cfg.num_envs,
-        stake=cfg.stake,
-        max_steps=cfg.max_steps,
-        endless_ante=cfg.endless_ante,
-        reward_blind=1.0 if dyn_reward else cfg.reward_blind,
-        reward_win=0.0 if dyn_reward else cfg.reward_win,
-        reward_win_log=False if dyn_reward else cfg.win_log,
-        reward_lose=0.0 if dyn_reward else cfg.reward_lose,
-        reward_lose_partial=False if dyn_reward else cfg.reward_lose_partial,
-        reward_skip_deferred=cfg.reward_skip_deferred,
-        reward_money=(cfg.reward_mode == "money"),
-        money_per_reward=cfg.money_per_reward,
-        reward_best_score=(cfg.reward_mode == "best_score"),
-        reorder_mask=cfg.reorder_mask,
-        disable_softlocks=cfg.disable_softlocks,
-        obs_hide_face_down=cfg.obs_hide_face_down,
-        threads=cfg.env_threads,
-        seed_start=cfg.seed + start_update * cfg.num_envs,
+    use_async_collect = bool(
+        cfg.async_collect
+        and (not cfg.crn_mode)
+        and (not cfg.combat_solver)
+        and cfg.skip_explore_prob <= 0.0
+        and cfg.num_envs >= 64
+        and cfg.num_envs % 2 == 0
     )
-    curriculum = TaskCurriculum(
-        env,
-        seed=cfg.seed + start_update,
-        stake=cfg.stake,
-        stake_only=cfg.stake_only,
-        stake_weights=cfg.stake_weights,
-        emphasize_hard_decks=cfg.emphasize_hard_decks,
-        decks=cfg.decks,
-        start_frac=cfg.start_frac_at(start_update),
-        start_reseed=cfg.start_reseed,
-        trajectories_dir=cfg.trajectories_dir if max(cfg.start_frac, cfg.start_frac_end) > 0 else None,
-        pool_cache_dir=cfg.pool_cache_dir if max(cfg.start_frac, cfg.start_frac_end) > 0 else None,
-        start_min_ante=cfg.start_min_ante,
-        start_max_ante=cfg.start_max_ante,
-        max_points_per_run=cfg.max_points_per_run,
-        max_pool_runs=cfg.max_pool_runs,
-    )
+    async_collector: DoubleBufferedRolloutCollector | None = None
+    env: BalatroVecEnv | None = None
+    curriculum: TaskCurriculum | None = None
+    if use_async_collect:
+        e_half = cfg.num_envs // 2
+        env_a = BalatroVecEnv(
+            e_half,
+            stake=cfg.stake,
+            max_steps=cfg.max_steps,
+            endless_ante=cfg.endless_ante,
+            reward_blind=1.0 if dyn_reward else cfg.reward_blind,
+            reward_win=0.0 if dyn_reward else cfg.reward_win,
+            reward_win_log=False if dyn_reward else cfg.win_log,
+            reward_lose=0.0 if dyn_reward else cfg.reward_lose,
+            reward_lose_partial=False if dyn_reward else cfg.reward_lose_partial,
+            reward_skip_deferred=cfg.reward_skip_deferred,
+            reward_money=(cfg.reward_mode == "money"),
+            money_per_reward=cfg.money_per_reward,
+            reward_best_score=(cfg.reward_mode == "best_score"),
+            reorder_mask=cfg.reorder_mask,
+            disable_softlocks=cfg.disable_softlocks,
+            obs_hide_face_down=cfg.obs_hide_face_down,
+            threads=cfg.env_threads,
+            seed_start=cfg.seed + start_update * cfg.num_envs,
+        )
+        env_b = BalatroVecEnv(
+            e_half,
+            stake=cfg.stake,
+            max_steps=cfg.max_steps,
+            endless_ante=cfg.endless_ante,
+            reward_blind=1.0 if dyn_reward else cfg.reward_blind,
+            reward_win=0.0 if dyn_reward else cfg.reward_win,
+            reward_win_log=False if dyn_reward else cfg.win_log,
+            reward_lose=0.0 if dyn_reward else cfg.reward_lose,
+            reward_lose_partial=False if dyn_reward else cfg.reward_lose_partial,
+            reward_skip_deferred=cfg.reward_skip_deferred,
+            reward_money=(cfg.reward_mode == "money"),
+            money_per_reward=cfg.money_per_reward,
+            reward_best_score=(cfg.reward_mode == "best_score"),
+            reorder_mask=cfg.reorder_mask,
+            disable_softlocks=cfg.disable_softlocks,
+            obs_hide_face_down=cfg.obs_hide_face_down,
+            threads=cfg.env_threads,
+            seed_start=cfg.seed + start_update * cfg.num_envs + e_half,
+        )
+        cur_a = TaskCurriculum(
+            env_a,
+            seed=cfg.seed + start_update,
+            stake=cfg.stake,
+            stake_only=cfg.stake_only,
+            stake_weights=cfg.stake_weights,
+            emphasize_hard_decks=cfg.emphasize_hard_decks,
+            decks=cfg.decks,
+            start_frac=cfg.start_frac_at(start_update),
+            start_reseed=cfg.start_reseed,
+            trajectories_dir=cfg.trajectories_dir if max(cfg.start_frac, cfg.start_frac_end) > 0 else None,
+            pool_cache_dir=cfg.pool_cache_dir if max(cfg.start_frac, cfg.start_frac_end) > 0 else None,
+            start_min_ante=cfg.start_min_ante,
+            start_max_ante=cfg.start_max_ante,
+            max_points_per_run=cfg.max_points_per_run,
+            max_pool_runs=cfg.max_pool_runs,
+        )
+        cur_b = TaskCurriculum(
+            env_b,
+            seed=cfg.seed + start_update + 10_000,
+            stake=cfg.stake,
+            stake_only=cfg.stake_only,
+            stake_weights=cfg.stake_weights,
+            emphasize_hard_decks=cfg.emphasize_hard_decks,
+            decks=cfg.decks,
+            start_frac=cfg.start_frac_at(start_update),
+            start_reseed=cfg.start_reseed,
+            start_min_ante=cfg.start_min_ante,
+            start_max_ante=cfg.start_max_ante,
+            max_points_per_run=cfg.max_points_per_run,
+            max_pool_runs=cfg.max_pool_runs,
+            pool_override=(cur_a.pool, cur_a.points) if cur_a.pool is not None else None,
+        )
+        env = env_a
+        curriculum = cur_a
+        print(f"[RL:{cfg.name}] Async double-buffered collector ON (2x{e_half} envs, threads={cfg.env_threads}, compile_mode={cfg.compile_mode})", flush=True)
+    else:
+        env = BalatroVecEnv(
+            cfg.num_envs,
+            stake=cfg.stake,
+            max_steps=cfg.max_steps,
+            endless_ante=cfg.endless_ante,
+            reward_blind=1.0 if dyn_reward else cfg.reward_blind,
+            reward_win=0.0 if dyn_reward else cfg.reward_win,
+            reward_win_log=False if dyn_reward else cfg.win_log,
+            reward_lose=0.0 if dyn_reward else cfg.reward_lose,
+            reward_lose_partial=False if dyn_reward else cfg.reward_lose_partial,
+            reward_skip_deferred=cfg.reward_skip_deferred,
+            reward_money=(cfg.reward_mode == "money"),
+            money_per_reward=cfg.money_per_reward,
+            reward_best_score=(cfg.reward_mode == "best_score"),
+            reorder_mask=cfg.reorder_mask,
+            disable_softlocks=cfg.disable_softlocks,
+            obs_hide_face_down=cfg.obs_hide_face_down,
+            threads=cfg.env_threads,
+            seed_start=cfg.seed + start_update * cfg.num_envs,
+        )
+        curriculum = TaskCurriculum(
+            env,
+            seed=cfg.seed + start_update,
+            stake=cfg.stake,
+            stake_only=cfg.stake_only,
+            stake_weights=cfg.stake_weights,
+            emphasize_hard_decks=cfg.emphasize_hard_decks,
+            decks=cfg.decks,
+            start_frac=cfg.start_frac_at(start_update),
+            start_reseed=cfg.start_reseed,
+            trajectories_dir=cfg.trajectories_dir if max(cfg.start_frac, cfg.start_frac_end) > 0 else None,
+            pool_cache_dir=cfg.pool_cache_dir if max(cfg.start_frac, cfg.start_frac_end) > 0 else None,
+            start_min_ante=cfg.start_min_ante,
+            start_max_ante=cfg.start_max_ante,
+            max_points_per_run=cfg.max_points_per_run,
+            max_pool_runs=cfg.max_pool_runs,
+        )
     w_est = (
         CombatWeightsEstimator(
             net.model,
@@ -242,6 +334,26 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         )
         crn_collector.reset()
         batch_steps = max(cfg.num_envs * cfg.num_steps, int(cfg.crn_batch_steps))
+    elif use_async_collect:
+        async_collector = DoubleBufferedRolloutCollector(
+            (env_a, env_b),
+            net,
+            device,
+            (cur_a, cur_b),
+            amp=amp,
+            seed=cfg.seed + start_update,
+            log_dir=metrics_dir,
+            dynamic_reward_shaping=dyn_reward,
+            reward_blind=cfg.reward_blind_at(start_update),
+            reward_win=cfg.reward_win,
+            reward_lose=cfg.reward_lose,
+            toggle_cost=cfg.toggle_cost,
+            unneeded_reorder_penalty=cfg.unneeded_reorder_penalty,
+            lethal_generic_play_penalty=cfg.lethal_generic_play_penalty,
+            skip_explore_prob=cfg.skip_explore_prob,
+        )
+        async_collector.reset()
+        batch_steps = cfg.num_envs * cfg.num_steps
     else:
         collector = RolloutCollector(
             env,
@@ -304,6 +416,13 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                 total_steps += step_inc
                 ppo_metrics = trainer.update_from_batch(batch_obj, update)
                 del batch_obj
+            elif async_collector is not None:
+                async_collector.set_start_frac(cfg.start_frac_at(update - 1))
+                async_collector.set_reward_blind(r_blind_now)
+                roll = async_collector.collect(trainer.buffer, cfg.num_steps, update)  # type: ignore[arg-type]
+                step_inc = batch_steps
+                total_steps += step_inc
+                ppo_metrics = trainer.update(async_collector.last_x, update)
             else:
                 assert collector is not None
                 collector.set_reward_blind(r_blind_now)
@@ -314,7 +433,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
 
             dt = max(1e-6, time.perf_counter() - t0)
             sps = step_inc / dt
-            cur = curriculum.rolling_stats()
+            cur = async_collector.rolling_stats() if async_collector is not None else curriculum.rolling_stats()
 
             row: dict[str, Any] = {
                 "update": update,
@@ -511,7 +630,10 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                     flush=True,
                 )
     finally:
-        env.close()
+        if async_collector is not None:
+            async_collector.close()
+        elif env is not None:
+            env.close()
 
     return {
         "weights_dir": str(weights_dir),
@@ -585,6 +707,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--critic-type", choices=("scalar", "hl_gauss", "hl_gauss_pwin"), default=None)
     p.add_argument("--critic-folds", type=int, default=0, help="Enable E-fold cross-fitted critic heads (>=2).")
     p.add_argument("--multi-glob-tokens", action="store_true", help="Enable/migrate to 4-token split global stem.")
+    p.add_argument("--ent-enc", choices=("id", "rolemat"), default="id", help="Entity encoder: plain id table or declarative rolemat.")
     p.add_argument("--aux-heads", action="store_true", help="Enable unbiased P(win)/P(ante)/dollars aux heads.")
     p.add_argument("--aux-version", type=int, default=None, help="Aux head version (1=legacy, 2=7-Ante survival).")
     p.add_argument("--aux-coef", type=float, default=0.25)
@@ -656,6 +779,8 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--no-bf16", action="store_true")
     p.add_argument("--len-buckets", type=int, default=4)
     p.add_argument("--compile", action="store_true", help="Enable torch.compile (Inductor/Triton on Linux/WSL2).")
+    p.add_argument("--compile-mode", choices=("default", "max-autotune-no-cudagraphs", "reduce-overhead"), default="default", help="torch.compile mode.")
+    p.add_argument("--no-async-collect", action="store_true", help="Disable double-buffered async CPU/GPU rollout collector.")
     p.add_argument("--buf-device", default="", help="Set `cpu` if low on VRAM; empty keeps obs buffer on GPU.")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
 
@@ -810,6 +935,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         critic_type=critic_type,
         critic_folds=int(ns.critic_folds),
         multi_glob_tokens=bool(ns.multi_glob_tokens),
+        ent_enc=str(ns.ent_enc),
         aux_heads=aux_heads,
         aux_version=aux_version,
         aux_coef=ns.aux_coef,
@@ -858,6 +984,8 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         bf16=not ns.no_bf16,
         len_buckets=ns.len_buckets,
         compile_model=ns.compile,
+        compile_mode=str(ns.compile_mode),
+        async_collect=not ns.no_async_collect,
         buf_device=ns.buf_device,
         device=ns.device,
     )

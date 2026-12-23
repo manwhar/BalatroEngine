@@ -98,6 +98,10 @@ def build_rare_synergy_pool(
         ("b_black", ["j_hanging_chad", "j_photograph"], [], None, []),
         ("b_plasma", ["j_stuntman"], [], None, []),
         ("b_anaglyph", ["j_throwback", "j_joker"], [], None, []),
+        ("b_checkered", ["j_blueprint", "j_bloodstone"], [], None, []),
+        ("b_green", ["j_green_joker", "j_burglar"], [], None, []),
+        ("b_painted", ["j_baron", "j_joker"], [], None, [{"rank": 13, "suit": "Hearts", "seal": "Red", "center": "m_steel"}]),
+        ("b_zodiac", ["j_constellation", "j_fortune_teller"], ["c_hermit"], None, []),
     ]
 
     deck_filter = {str(d).strip() for d in decks if str(d).strip()} if decks else None
@@ -1078,19 +1082,21 @@ class AsyncCRNCollector:
                     g_ret[t] = lam_t * g_ret[t + 1] + (1.0 - lam_t) * ep.v[t + 1]
                 ret_all[cursor:end] = g_ret
 
-                # RLOO blended with Phase-TD advantage, normalized per trajectory so L_win >> L_lose & reorders cannot inflate advantage mass
+                # RLOO blended with Phase-TD advantage.
+                # Keep Phase-TD (g_ret - v) unscaled (step-local & unbiased across Antes) and apply only softly
+                # bounded sqrt(mean_ep_len / L) scaling to trajectory-wide RLOO so short A1-A2 losses do not get
+                # 3.0x per-step gradient vs 0.6x for A5-A8 runs (5x tempo skew) while keeping length variance bounded.
                 if self.crn_dapo and k_n > 1 and not has_contrast:
                     adv_ep = np.zeros(L, dtype=np.float32)
                 else:
+                    td_ep = g_ret - ep.v
                     if k_n > 1:
                         b_minus = (r_sum - ep.r_win) / float(k_n - 1)
                         a_rloo = ep.r_win - b_minus
-                        adv_ep = w_rloo * a_rloo + (1.0 - w_rloo) * (g_ret - ep.v)
+                        len_scale = float(np.clip(math.sqrt(mean_ep_len / max(1.0, float(L))), 0.75, 1.35))
+                        adv_ep = w_rloo * (a_rloo * np.float32(len_scale)) + (1.0 - w_rloo) * td_ep
                     else:
-                        adv_ep = g_ret - ep.v
-                    # Clamp length scaling so freak 12-step Ante 1 deaths do not saturate grad_norm with -25x spikes.
-                    len_scale = float(np.clip(mean_ep_len / max(1.0, float(L)), 0.35, 3.0))
-                    adv_ep = adv_ep * np.float32(len_scale)
+                        adv_ep = td_ep
                     ro_pen = max(self.toggle_cost, self.unneeded_reorder_penalty)
                     if ro_pen > 0.0:
                         adv_ep = adv_ep - np.float32(ro_pen) * ep.ro_unneeded

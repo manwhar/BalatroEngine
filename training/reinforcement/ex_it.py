@@ -942,6 +942,13 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 fm.eval()
                 fm.requires_grad_(False)
                 critic_fold_models.append(fm)
+    if getattr(cfg, "critic_weights", ""):
+        from training.models.critic import load_detached_critic
+        dc = load_detached_critic(cfg.critic_weights, device=device)
+        net.model._detached_critic = dc
+        net.model._detached_critic_blend = float(getattr(cfg, "critic_blend", 1.0))
+        net.model._detached_critic_lcb_beta = float(getattr(cfg, "critic_lcb_beta", 0.5))
+        print(f"[ExIt:{cfg.name}] Loaded DetachedEnsembleCritic ({dc.n_folds} folds, h={dc.hidden}, d_ctx={dc.d_ctx}, blend={float(getattr(cfg, 'critic_blend', 1.0)):.2f}) from {cfg.critic_weights}", flush=True)
     proposer_model = None
     if getattr(cfg, "proposer_weights", ""):
         proposer_model = build_policy(
@@ -1148,6 +1155,7 @@ def run_ex_it(cfg: ExItConfig) -> dict[str, Any]:
                 macro_explore_prob=float(getattr(cfg, "macro_explore_prob", 0.0)),
                 macro_vine_search=bool(cfg.macro_vine_search),
                 macro_search_max_ante=int(cfg.macro_search_max_ante),
+                macro_search_full_ante=int(getattr(cfg, "macro_search_full_ante", 0)),
                 macro_search_arms=int(cfg.macro_search_arms),
                 macro_search_stage1_worlds=int(cfg.macro_search_stage1_worlds),
                 macro_search_worlds=int(cfg.macro_search_worlds),
@@ -1531,6 +1539,8 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
     p.add_argument("--no-mask-solver-actor", action="store_true", help="Do not mask actor KL/PG on solver-assisted steps.")
     p.add_argument("--critic-folds", type=int, default=None, help="Number of seed-fold cross-fitted critic heads (E=2..4).")
     p.add_argument("--critic-fold-weights", default="", help="Optional comma-separated external fold checkpoint paths.")
+    p.add_argument("--critic-weights", default=dflt.critic_weights, help="Optional standalone DetachedEnsembleCritic checkpoint (.pt).")
+    p.add_argument("--critic-blend", type=float, default=dflt.critic_blend, help="Blend weight on DetachedEnsembleCritic vs backbone critic.")
     p.add_argument("--critic-lcb-beta", type=float, default=dflt.critic_lcb_beta, help="LCB beta (mu - beta * std) for fold/ensemble leaf evaluation.")
     p.add_argument("--combat-weights", default=dflt.combat_weights, help="Optional frozen combat model `.pt` for decoupled SelectingHand execution.")
     p.add_argument("--playout-cap-p", type=float, default=dflt.playout_cap_p, help="Playout Cap fraction p in (0, 1] performing full search; remaining 1-p run fast playouts for critic only.")
@@ -1590,6 +1600,7 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
     p.add_argument("--compile", action="store_true", help="Compile policy trunk & pick heads with torch.compile.")
     p.add_argument("--macro-vine-search", action="store_true", help="Enable Stage 3 W1->W SE-gated Macro Search teacher.")
     p.add_argument("--macro-search-max-ante", type=int, default=dflt.macro_search_max_ante)
+    p.add_argument("--macro-search-full-ante", type=int, default=dflt.macro_search_full_ante)
     p.add_argument("--macro-search-arms", type=int, default=dflt.macro_search_arms)
     p.add_argument("--macro-search-stage1-worlds", type=int, default=dflt.macro_search_stage1_worlds)
     p.add_argument("--macro-search-worlds", type=int, default=dflt.macro_search_worlds)
@@ -1643,6 +1654,8 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         mask_solver_actor=not ns.no_mask_solver_actor,
         critic_folds=ns.critic_folds,
         critic_fold_weights=ns.critic_fold_weights,
+        critic_weights=str(ns.critic_weights),
+        critic_blend=float(ns.critic_blend),
         critic_lcb_beta=float(ns.critic_lcb_beta),
         combat_weights=str(ns.combat_weights),
         playout_cap_p=float(ns.playout_cap_p),
@@ -1705,6 +1718,7 @@ def parse_args(argv: list[str] | None = None) -> ExItConfig:
         compile_model=bool(ns.compile),
         macro_vine_search=bool(ns.macro_vine_search),
         macro_search_max_ante=int(ns.macro_search_max_ante),
+        macro_search_full_ante=int(ns.macro_search_full_ante),
         macro_search_arms=int(ns.macro_search_arms),
         macro_search_stage1_worlds=int(ns.macro_search_stage1_worlds),
         macro_search_worlds=int(ns.macro_search_worlds),

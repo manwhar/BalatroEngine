@@ -421,6 +421,8 @@ class PPOTrainer:
         anchor_coef: float = 0.0,
         bu_kl_coef: float = 0.0,
         critic_only: bool = False,
+        dlr_denom: float | None = None,
+        surv_denom: float | None = None,
     ):
         if b.x.device.type == self.dev.type:
             xb = b.x[j]
@@ -484,6 +486,8 @@ class PPOTrainer:
                     b.dlr_mask[j],
                     ret_surv=ret_surv_j,
                     cur_ante=b.ante[j],
+                    dlr_denom=dlr_denom,
+                    surv_denom=surv_denom,
                 )
                 aux_m.update(aux_m_sub)
                 aux_loss = al * (len(j) / float(nb))
@@ -558,6 +562,8 @@ class PPOTrainer:
                 b.dlr_mask[j],
                 ret_surv=ret_surv_j,
                 cur_ante=b.ante[j],
+                dlr_denom=dlr_denom,
+                surv_denom=surv_denom,
             )
             aux_loss = al * (len(j) / float(nb))
 
@@ -596,7 +602,12 @@ class PPOTrainer:
         am_full = getattr(b, "actor_mask", None)
         nb_actor = max(1, int(am_full[jb].sum().item())) if am_full is not None else nb
         cs = c.microbatch_size or nb
-        aux_coef = float(getattr(c, "aux_coef", 0.25))
+        if nb > cs and b.x.device.type == self.dev.type:
+            # Pillar 5: exact length-sorted microbatching slashes padding FLOPs & peak VRAM with identical gradients
+            with torch.no_grad():
+                ord_jb = torch.argsort(self.model.row_lens(b.x[jb]))
+                jb = jb[ord_jb]
+                a_mb = a_mb[ord_jb]
         norms: list[float] = []
         for term in range(3):
             self.opt.zero_grad(set_to_none=True)
@@ -627,6 +638,21 @@ class PPOTrainer:
         am_full = getattr(b, "actor_mask", None)
         nb_actor = max(1, int(am_full[jb].sum().item())) if am_full is not None else nb
         cs = c.microbatch_size or nb
+        if nb > cs and b.x.device.type == self.dev.type:
+            # Pillar 5: exact length-sorted microbatching slashes padding FLOPs & peak VRAM with identical gradients
+            with torch.no_grad():
+                ord_jb = torch.argsort(self.model.row_lens(b.x[jb]))
+                jb = jb[ord_jb]
+                a_mb = a_mb[ord_jb]
+        dlr_denom_mb: float | None = None
+        surv_denom_mb: float | None = None
+        if self.model.aux is not None and b.ret_win is not None and nb > cs:
+            with torch.no_grad():
+                dlr_denom_mb = float(b.dlr_mask[jb].float().sum().item())
+                n_s = int(self.model.aux.n_ante_survival)
+                if n_s > 0 and getattr(b, "ret_surv", None) is not None:
+                    t_idx = torch.arange(1, n_s + 1, device=self.dev, dtype=torch.long)[None, :]
+                    surv_denom_mb = float((t_idx >= b.ante[jb][:, None].long()).float().sum().item())
         self.opt.zero_grad(set_to_none=True)
         acc = torch.zeros(4, device=self.dev)
         aux_sums: dict[str, float] = {}
@@ -636,6 +662,7 @@ class PPOTrainer:
         b_eff = float(bu_kl_coef) if ((not critic_only) and (self.bu_anchor is not None)) else 0.0
         for c0 in range(0, nb, cs):
             j = jb[c0 : c0 + cs]
+            chunk_frac = len(j) / float(nb)
             pg, vl, ent, ratio, d, aux_loss, akl_loss, aux_m = self._forward_losses(
                 b,
                 j,
@@ -645,6 +672,8 @@ class PPOTrainer:
                 anchor_coef=a_eff,
                 bu_kl_coef=b_eff,
                 critic_only=critic_only,
+                dlr_denom=(dlr_denom_mb * chunk_frac) if dlr_denom_mb is not None else None,
+                surv_denom=(surv_denom_mb * chunk_frac) if surv_denom_mb is not None else None,
             )
             if critic_only:
                 loss = vf_coef * vl

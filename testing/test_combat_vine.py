@@ -120,7 +120,7 @@ def test_combat_vine_end_to_end_cpu() -> None:
         if any(k in n for k in ("pick", "sel_verb", "discard_enc", "tactical"))
     )
     assert has_pick_grad, "Expected non-zero gradient on SelectingHand pick/verb/discard heads"
-    print(f"PASS: test_combat_vine_end_to_end_cpu (probes={len(probes)}, loss={float(loss.item()):.3f}, nll={stats['combat_nll']:.3f})")
+    print(f"PASS: test_combat_vine_end_to_end_cpu (probes={len(probes)}, loss={float(loss.item()):.3f}, dpo={stats['dpo_loss']:.3f}, acc={stats['dpo_acc']:.1%})")
 
 
 if __name__ == "__main__":

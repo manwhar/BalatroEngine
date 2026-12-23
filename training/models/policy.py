@@ -18,6 +18,7 @@ from . import hand_select as HS
 from . import speed as SP
 from .combat_scorer import COMBAT_ARM_F, DirectCombatSetScorer, joint_combat_log_probs
 from .critic import AuxiliaryHeads, CrossFittedCriticEnsemble, HLGaussValueHead, make_hl_gauss_head
+from .entity_encoder import RoleMatEntityEncoder
 from .layers import FastEncoder, FastEncoderLayer, GatedLoRA, ZeroLinear, pad_inputs, symlog
 from .tactical import (
     RUN_HISTORY_FEATURES,
@@ -148,6 +149,8 @@ class Policy(nn.Module):
         multi_glob_tokens: bool = False,
         macro_lora_rank: int = 0,
         combat_arm_dim: int = 0,
+        emb_fix: bool = False,
+        ent_enc: str = "id",
     ):
         super().__init__()
         self.d = d
@@ -159,6 +162,10 @@ class Policy(nn.Module):
         self.multi_glob_tokens = bool(multi_glob_tokens)
         self.macro_lora_rank = max(0, int(macro_lora_rank))
         self.combat_arm_dim = max(0, int(combat_arm_dim))
+        self.emb_fix = bool(emb_fix)
+        self.ent_enc = str(ent_enc or "id")
+        if self.ent_enc not in ("id", "rolemat"):
+            raise ValueError(f"Unknown ent_enc: {self.ent_enc!r} (expected 'id' or 'rolemat')")
         self.prefix_tokens = 7 if self.multi_glob_tokens else 4
         self.actions, self.sel_verbs = ACTIONS, SEL_VERBS
         self.play_action_id = self.actions.index("PLAY")
@@ -172,7 +179,12 @@ class Policy(nn.Module):
         self.len_buckets, self.len_round = 1, 1
         self.rows_fn = None
 
-        self.center = nn.Embedding(N_CENTER + 1, d)
+        if self.ent_enc == "rolemat":
+            self.center = None
+            self.center_enc: RoleMatEntityEncoder | None = RoleMatEntityEncoder(d, n_center=N_CENTER)
+        else:
+            self.center = nn.Embedding(N_CENTER + 1, d)
+            self.center_enc = None
         self.rank = nn.Embedding(16, d)
         self.suit = nn.Embedding(6, d)
         self.edition = nn.Embedding(6, d)
@@ -294,6 +306,28 @@ class Policy(nn.Module):
         nn.init.zeros_(self.pick_step_emb.weight)
         self.pick_pos_gate = nn.Embedding(5, d)
         nn.init.zeros_(self.pick_pos_gate.weight)
+        # Zero-init PickLoop v2 residuals (`pick_pair_exact` + `pick_set_attn`):
+        # 0.000% step-0 logit shift on migrated checkpoints.
+        self.pick_pair_mlp = nn.Sequential(
+            nn.Linear(8, 64),
+            nn.SiLU(),
+            ZeroLinear(64, 1),
+        )
+        self.pick_set_q = nn.Linear(d, d, bias=False)
+        self.pick_set_k = nn.Linear(d, d, bias=False)
+        self.pick_set_v = nn.Linear(d, d, bias=False)
+        self.pick_set_out = ZeroLinear(d, d)
+        # Zero-init PickLoop v3 residual (`pick_lookahead`): exact hand type of chosen | {j}.
+        self.pick_lookahead_mlp = nn.Sequential(
+            nn.Linear(15, 32),
+            nn.SiLU(),
+            ZeroLinear(32, 1),
+        )
+        # Zero-init PickLoop v3 completion (`pick_chosen_emb` + `pick_step_key`).
+        self.pick_chosen_emb = nn.Embedding(2, d)
+        nn.init.zeros_(self.pick_chosen_emb.weight)
+        self.pick_step_key = nn.Embedding(5, d)
+        nn.init.zeros_(self.pick_step_key.weight)
         self.jmove_gate = nn.Linear(d, 1)
         nn.init.zeros_(self.jmove_gate.weight)
         nn.init.zeros_(self.jmove_gate.bias)
@@ -369,6 +403,27 @@ class Policy(nn.Module):
             if self.combat_arm_dim > 0
             else None
         )
+        if self.emb_fix:
+            _zero_init_embs = {
+                "hand_emb",
+                "big_tag_delta",
+                "tag_hand_emb",
+                "pick_step_emb",
+                "pick_pos_gate",
+                "pick_chosen_emb",
+                "pick_step_key",
+            }
+            for _name, _mod in self.named_modules():
+                if _name.startswith("center_enc."):
+                    continue
+                if isinstance(_mod, nn.Embedding) and _name not in _zero_init_embs:
+                    nn.init.normal_(_mod.weight, mean=0.0, std=0.02)
+
+    def _embed_center(self, ids: torch.Tensor) -> torch.Tensor:
+        if self.center_enc is not None:
+            return self.center_enc(ids)
+        assert self.center is not None
+        return self.center(ids)
 
     def _value_scalar(self, ro: torch.Tensor) -> torch.Tensor:
         if self.v_dist is not None:
@@ -415,21 +470,28 @@ class Policy(nn.Module):
         if self.len_buckets <= 1 and self.len_round <= 1 and self.rows_fn is None:
             return self._rows(x, extra, return_folds=use_folds)
         rows = self._rows if (self.rows_fn is None or use_folds) else self.rows_fn[self.training]
+        # Compute & cache RoleMat table in eager Python OUTSIDE torch.compile so zero graph breaks!
+        ctbl = self.center_enc.weight_table() if self.center_enc is not None else None
         slots_cap = self.n_slots()
         lens = self.row_lens(x)
         if self.len_buckets <= 1:
             ln = int(lens.max())
-            return rows(x, extra, min(slots_cap, -(-ln // self.len_round) * self.len_round), return_folds=use_folds) if use_folds else rows(x, extra, min(slots_cap, -(-ln // self.len_round) * self.len_round))
+            bl = min(slots_cap, -(-ln // self.len_round) * self.len_round)
+            return rows(x, extra, bl, return_folds=use_folds, ctbl=ctbl) if use_folds else rows(x, extra, bl, ctbl=ctbl)
         plan = SP.bucket_plan(torch.bincount(lens, minlength=slots_cap + 1).tolist(), self.len_buckets, self.len_round, slots_cap)
         if len(plan) == 1:
-            return rows(x, extra, plan[0][1], return_folds=use_folds) if use_folds else rows(x, extra, plan[0][1])
+            return rows(x, extra, plan[0][1], return_folds=use_folds, ctbl=ctbl) if use_folds else rows(x, extra, plan[0][1], ctbl=ctbl)
         order = torch.argsort(lens, stable=True)
         inv = torch.empty_like(order)
         inv[order] = torch.arange(len(order), device=order.device)
         outs, s0 = [], 0
         for nb, max_len in plan:
             idx = order[s0 : s0 + nb]
-            outs.append(rows(x.index_select(0, idx), extra, max_len, return_folds=use_folds) if use_folds else rows(x.index_select(0, idx), extra, max_len))
+            outs.append(
+                rows(x.index_select(0, idx), extra, max_len, return_folds=use_folds, ctbl=ctbl)
+                if use_folds
+                else rows(x.index_select(0, idx), extra, max_len, ctbl=ctbl)
+            )
             s0 += nb
 
         def merge(parts):
@@ -441,7 +503,7 @@ class Policy(nn.Module):
 
         return merge(outs)
 
-    def _rows(self, x: torch.Tensor, extra: bool = False, L: int | None = None, *, return_folds: bool = False):
+    def _rows(self, x: torch.Tensor, extra: bool = False, L: int | None = None, *, return_folds: bool = False, ctbl: torch.Tensor | None = None):
         bsz = x.shape[0]
         sc = self.part(x, "scalars")[:, 0]
         parts = [sc, self.part(x, "hand_levels").reshape(bsz, -1), self.part(x, "counts")[:, 0], x[:, -self.n_sel :]]
@@ -516,10 +578,13 @@ class Policy(nn.Module):
             + self.big_tag_delta(bt[:, 1].clamp(0, N_TAG))
             + self.boss(bt[:, 2].clamp(0, N_BLIND))
         )
+        if ctbl is None and self.center_enc is not None:
+            ctbl = self.center_enc.weight_table()
         if self.fool_proj is not None and rh_ctx is not None:
             fool_id = rh_ctx[:, 1].long().clamp(0, N_CENTER)
             has_fool = (rh_ctx[:, 0:1] > 0.5).to(blind.dtype)
-            blind = blind + self.fool_proj(self.center(fool_id)) * has_fool
+            fool_e = F.embedding(fool_id, ctbl) if ctbl is not None else self._embed_center(fool_id)
+            blind = blind + self.fool_proj(fool_e) * has_fool
         if self.deck_emb is not None and self.stake_emb is not None:
             blind = blind + self.deck_emb(sc[:, 38].long().clamp(0, 19)) + self.stake_emb(sc[:, 37].long().clamp(0, 9))
 
@@ -555,8 +620,9 @@ class Policy(nn.Module):
         ids = fc.long()
         cid = ids[..., 1].clamp(0, N_CENTER)
         gi = torch.where(sub < self.card_rows, self.card_gi[c_idx.clamp(max=self.card_rows - 1)], len(CARD_GROUPS) + 2)
+        c_emb = F.embedding(cid, ctbl) if ctbl is not None else self._embed_center(cid)
         ct = (
-            self.center(cid)
+            c_emb
             + self.rank(ids[..., 2].clamp(0, 15))
             + self.suit(ids[..., 3].clamp(0, 5))
             + self.edition(ids[..., 4].clamp(0, 5))
@@ -707,6 +773,107 @@ class Policy(nn.Module):
         straight = straight_lut[ff_sc, rmask]
         return hand_lut[chosen.any(1).long(), m[:, 0], m[:, 1], straight, flush.long()]
 
+    def _pick_pair_bias(
+        self,
+        chosen: torch.Tensor,
+        r_idx: torch.Tensor,
+        s_idx: torch.Tensor,
+        wild: torch.Tensor,
+        count: torch.Tensor,
+        verb: torch.Tensor,
+    ) -> torch.Tensor:
+        """Computes `(N, MAX_HAND)` zero-init combinatorial pairwise bias against `chosen`."""
+        ch_f = chosen.float()
+        r_pos = r_idx > 0
+        ch_exp = chosen[:, None, :]
+        same_r = ((r_idx[:, :, None] == r_idx[:, None, :]) & r_pos[:, :, None] & ch_exp).float().sum(-1) / 4.0
+        wild_ch = (wild & chosen).float().sum(-1, keepdim=True)
+        same_s_raw = ((s_idx[:, :, None] == s_idx[:, None, :]) & (s_idx[:, :, None] > 0) & ch_exp).float().sum(-1)
+        same_s = torch.where(wild, ch_f.sum(-1, keepdim=True), same_s_raw + wild_ch) / 4.0
+        diff_r = (r_idx[:, :, None] - r_idx[:, None, :]).abs()
+        pair_vr = r_pos[:, :, None] & r_pos[:, None, :] & ch_exp
+        adj1 = (((diff_r == 1) | (diff_r == 12)) & pair_vr).float().sum(-1) / 2.0
+        adj2 = (((diff_r == 2) | (diff_r == 11)) & pair_vr).float().sum(-1) / 2.0
+        cr = torch.zeros(chosen.shape[0], 16, dtype=torch.float32, device=chosen.device)
+        cr.scatter_add_(1, r_idx, ch_f)
+        cr[:, 0] = 0.0
+        has_pair = (cr.max(-1, keepdim=True).values >= 2.0).float().expand(-1, MAX_HAND)
+        cnt_f = (count[:, None].float() / 4.0).expand(-1, MAX_HAND)
+        is_wild_f = wild.float()
+        is_disc_f = (verb[:, None] == 1).float().expand(-1, MAX_HAND)
+        feats = torch.stack([same_r, same_s, adj1, adj2, has_pair, cnt_f, is_wild_f, is_disc_f], dim=-1)
+        out_dtype = self.pick_pair_mlp[0].weight.dtype
+        return self.pick_pair_mlp(feats.to(out_dtype)).squeeze(-1).float()
+
+    def _pick_lookahead_bias(
+        self,
+        chosen: torch.Tensor,
+        prep,
+        verb: torch.Tensor,
+    ) -> torch.Tensor:
+        """Computes `(N, MAX_HAND)` zero-init exact hand-type lookahead bias for `chosen | {j}`."""
+        r_idx, s_idx, wild, need, ff_sc = prep
+        straight_lut, hand_lut, rank_bit = _hand_tables(chosen.device)
+        ch_l = chosen.long()
+        cr = torch.zeros(chosen.shape[0], 16, dtype=torch.long, device=chosen.device)
+        cr.scatter_add_(1, r_idx * ch_l, ch_l)
+        cr[:, 0] = 0
+        cs = torch.zeros(chosen.shape[0], 5, dtype=torch.long, device=chosen.device)
+        cs.scatter_add_(1, s_idx * ch_l, ch_l)
+        cs[:, 0] = 0
+        wild_ch = (wild & chosen).long().sum(1)
+
+        top2_v, top2_i = cr.topk(2, dim=1)
+        m0 = top2_v[:, 0].clamp(max=5)
+        m1 = top2_v[:, 1].clamp(max=5)
+        r0_idx = top2_i[:, 0]
+
+        not_ch = ~chosen
+        r_pos = (r_idx > 0) & not_ch
+        c_rj = cr.gather(1, r_idx) + r_pos.long()
+        same_top = (r_idx == r0_idx[:, None]) & r_pos
+        beat_top = (~same_top) & (c_rj > m0[:, None])
+        m0_j = torch.where(same_top, m0[:, None] + 1, torch.where(beat_top, c_rj, m0[:, None])).clamp(max=5)
+        m1_j = torch.where(same_top, m1[:, None], torch.where(beat_top, m0[:, None], torch.maximum(m1[:, None], c_rj))).clamp(max=5)
+
+        cs_max = cs[:, 1:5].max(1).values
+        s_pos = (s_idx > 0) & not_ch
+        cs_j = torch.where(s_pos, cs.gather(1, s_idx) + 1, cs_max[:, None])
+        flush_j = (torch.maximum(cs_max[:, None], cs_j) + wild_ch[:, None] + (wild & not_ch).long()) >= need[:, None]
+
+        rmask = ((cr > 0).long() * rank_bit).sum(1)
+        rmask_j = rmask[:, None] | (rank_bit[r_idx] * r_pos.long())
+        straight_j = straight_lut[ff_sc[:, None], rmask_j]
+
+        ht_j = hand_lut[torch.ones_like(m0_j), m0_j, m1_j, straight_j, flush_j.long()]
+        ht_cur = hand_lut[chosen.any(1).long(), m0, m1, straight_lut[ff_sc, rmask], ((cs_max + wild_ch) >= need).long()]
+        feats = torch.cat(
+            [
+                F.one_hot(ht_j, 13).float(),
+                (ht_j < ht_cur[:, None]).float().unsqueeze(-1),
+                (verb[:, None] == 1).float().expand(-1, MAX_HAND).unsqueeze(-1),
+            ],
+            dim=-1,
+        )
+        out_dtype = self.pick_lookahead_mlp[0].weight.dtype
+        return self.pick_lookahead_mlp(feats.to(out_dtype)).squeeze(-1).float()
+
+    def _pick_set_attn_delta(
+        self,
+        q: torch.Tensor,
+        items_k: torch.Tensor,
+        items_v: torch.Tensor,
+        chosen: torch.Tensor,
+    ) -> torch.Tensor:
+        """Single-head attention delta from query `q (N, d)` over chosen `items_k/v (N, H, d)`."""
+        has_ch = chosen.any(-1, keepdim=True)
+        q_p = self.pick_set_q(q.to(self.pick_set_q.weight.dtype))
+        scores = (items_k * q_p[:, None, :]).sum(-1).float() * (self.d**-0.5)
+        scores = scores.masked_fill(~chosen, -1e9)
+        attn = F.softmax(scores, dim=-1).to(items_v.dtype)
+        ctx = (attn[..., None] * items_v).sum(1)
+        return self.pick_set_out(ctx).to(q.dtype) * has_ch.to(q.dtype)
+
     def pick_cards(
         self,
         hand_h: torch.Tensor,
@@ -735,8 +902,12 @@ class Policy(nn.Module):
         joker_h_24 = F.pad(joker_h, (0, 0, 0, MAX_HAND - joker_h.shape[1]))
         items_h = torch.where(is_joker, joker_h_24, hand_h)
         keys = self.sel_k(items_h)
+        sa_dtype = self.pick_set_k.weight.dtype
+        items_sa_k = self.pick_set_k(items_h.to(sa_dtype))
+        items_sa_v = self.pick_set_v(items_h.to(sa_dtype))
         ok = ((elig[:, None] >> torch.arange(MAX_HAND, device=dev)) & 1).bool()
         use_he = (verb >= 0) & self.sel_he[verb.clamp(min=0)]
+        is_card_verb = (verb >= 0) & (verb != self.sel_verb_reorder_jokers)
         scale = self.d**-0.5
 
         if picks is not None:
@@ -758,19 +929,124 @@ class Policy(nn.Module):
             cond = torch.zeros_like(picked_h)
             cond[:, 1:] = picked_h[:, :-1].cumsum(1)
             q = q0[:, None, :] + self.sel_cond(cond) + self.pick_step_emb.weight[None, :5, :]
+            pair_bias_tf: torch.Tensor | None = None
+            look_bias_tf: torch.Tensor | None = None
             if hand_info is not None:
+                # 64cde8f incremental running accumulators over the 4 picked cards (no 5*B x 24 x 24 tensors).
                 r_idx, s_idx, wild, need, ff_sc = self._prep_hand_info(hand_info)
-                prep4 = (
-                    r_idx[:, None].expand(-1, 4, -1).reshape(bsz * 4, MAX_HAND),
-                    s_idx[:, None].expand(-1, 4, -1).reshape(bsz * 4, MAX_HAND),
-                    wild[:, None].expand(-1, 4, -1).reshape(bsz * 4, MAX_HAND),
-                    need[:, None].expand(-1, 4).reshape(bsz * 4),
-                    ff_sc[:, None].expand(-1, 4).reshape(bsz * 4),
-                )
+                straight_lut, hand_lut, rank_bit = _hand_tables(dev)
+                pk4 = cc[:, :4]  # (B, 4)
+                pv4 = is_card[:, :4]  # (B, 4)
+                pr4 = r_idx.gather(1, pk4)  # (B, 4)
+                ps4 = s_idx.gather(1, pk4)  # (B, 4)
+                pw4 = wild.gather(1, pk4) & pv4  # (B, 4)
+                r_pos_h = r_idx > 0
+                pv4_f = pv4.float()
+                pv4_l = pv4.long()
+
+                z_b1 = torch.zeros(bsz, 1, dtype=torch.long, device=dev)
+                z_b1h = torch.zeros(bsz, 1, MAX_HAND, dtype=torch.float32, device=dev)
+                # Cumulative rank/suit counts & wild count across steps 0..4.
+                d_cr = F.one_hot(pr4 * pv4_l, 16).long() * (pv4 & (pr4 > 0)).long()[..., None]
+                cr = torch.cat([torch.zeros(bsz, 1, 16, dtype=torch.long, device=dev), d_cr.cumsum(1)], dim=1)
+                d_cs = F.one_hot(ps4 * pv4_l, 5).long() * (pv4 & (ps4 > 0)).long()[..., None]
+                cs = torch.cat([torch.zeros(bsz, 1, 5, dtype=torch.long, device=dev), d_cs.cumsum(1)], dim=1)
+                wild_ch_l = torch.cat([z_b1, pw4.long().cumsum(1)], dim=1)  # (B, 5)
+
+                top2_v, top2_i = cr.topk(2, dim=-1)
+                m0 = top2_v[..., 0].clamp(max=5)
+                m1 = top2_v[..., 1].clamp(max=5)
+                r0_idx = top2_i[..., 0]
+                cs_max = cs[..., 1:5].max(-1).values
+                rmask = ((cr > 0).long() * rank_bit).sum(-1)
+                has_any_ch = chosen.any(-1).long()
+                ht_cur = hand_lut[
+                    has_any_ch,
+                    m0,
+                    m1,
+                    straight_lut[ff_sc[:, None], rmask],
+                    ((cs_max + wild_ch_l) >= need[:, None]).long(),
+                ]
                 ht = torch.full((bsz, 5), 12, dtype=torch.long, device=dev)
-                ht[:, 1:] = self._eval_hand(chosen[:, 1:].reshape(bsz * 4, MAX_HAND), prep4).reshape(bsz, 4)
+                ht[:, 1:] = ht_cur[:, 1:]
                 q = q + self.hand_emb(ht) * use_he[:, None, None]
-            lg = torch.cat([(keys[:, None, :, :] * q[:, :, None, :]).sum(-1), (q * self.sel_stop).sum(-1, keepdim=True)], dim=-1).float() * scale
+
+                # Incremental pairwise features (B, 4, 24) -> cumsum (B, 5, 24).
+                pr_pos = (pr4 > 0) & pv4
+                same_r_d = ((r_idx[:, None, :] == pr4[:, :, None]) & r_pos_h[:, None, :] & pv4[:, :, None]).float()
+                same_r = torch.cat([z_b1h, same_r_d.cumsum(1)], dim=1) / 4.0
+                same_s_d = ((s_idx[:, None, :] == ps4[:, :, None]) & (s_idx[:, None, :] > 0) & pv4[:, :, None]).float()
+                same_s_raw = torch.cat([z_b1h, same_s_d.cumsum(1)], dim=1)
+                ch_cnt_f = torch.cat([torch.zeros(bsz, 1, dtype=torch.float32, device=dev), pv4_f.cumsum(1)], dim=1)
+                wild_ch_f = wild_ch_l.float()
+                same_s = torch.where(wild[:, None, :], ch_cnt_f[:, :, None], same_s_raw + wild_ch_f[:, :, None]) / 4.0
+                diff_r = (r_idx[:, None, :] - pr4[:, :, None]).abs()
+                pair_vr = r_pos_h[:, None, :] & pr_pos[:, :, None]
+                adj1_d = (((diff_r == 1) | (diff_r == 12)) & pair_vr).float()
+                adj2_d = (((diff_r == 2) | (diff_r == 11)) & pair_vr).float()
+                adj1 = torch.cat([z_b1h, adj1_d.cumsum(1)], dim=1) / 2.0
+                adj2 = torch.cat([z_b1h, adj2_d.cumsum(1)], dim=1) / 2.0
+                has_pair = (m0 >= 2).float()[..., None].expand(-1, -1, MAX_HAND)
+                cnt_f = (count.float() / 4.0)[..., None].expand(-1, -1, MAX_HAND)
+                is_wild_f = wild[:, None, :].float().expand(-1, 5, -1)
+                is_disc_f = (verb == 1).float()[:, None, None].expand(-1, 5, MAX_HAND)
+                pair_feats = torch.stack([same_r, same_s, adj1, adj2, has_pair, cnt_f, is_wild_f, is_disc_f], dim=-1)
+                pair_bias_tf = (
+                    self.pick_pair_mlp(pair_feats.to(self.pick_pair_mlp[0].weight.dtype)).squeeze(-1).float()
+                    * is_card_verb[:, None, None].float()
+                )
+
+                # Lookahead bias directly from cumulative cr/cs/wild_ch_l.
+                not_ch = ~chosen
+                r_pos_la = r_pos_h[:, None, :] & not_ch
+                c_rj = cr.gather(2, r_idx[:, None, :].expand(-1, 5, -1)) + r_pos_la.long()
+                same_top = (r_idx[:, None, :] == r0_idx[..., None]) & r_pos_la
+                beat_top = (~same_top) & (c_rj > m0[..., None])
+                m0_j = torch.where(same_top, m0[..., None] + 1, torch.where(beat_top, c_rj, m0[..., None])).clamp(max=5)
+                m1_j = torch.where(same_top, m1[..., None], torch.where(beat_top, m0[..., None], torch.maximum(m1[..., None], c_rj))).clamp(max=5)
+                s_pos_la = (s_idx[:, None, :] > 0) & not_ch
+                cs_j = torch.where(s_pos_la, cs.gather(2, s_idx[:, None, :].expand(-1, 5, -1)) + 1, cs_max[..., None])
+                flush_j = (torch.maximum(cs_max[..., None], cs_j) + wild_ch_l[..., None] + (wild[:, None, :] & not_ch).long()) >= need[:, None, None]
+                rmask_j = rmask[..., None] | (rank_bit[r_idx][:, None, :] * r_pos_la.long())
+                straight_j = straight_lut[ff_sc[:, None, None], rmask_j]
+                ht_j = hand_lut[torch.ones_like(m0_j), m0_j, m1_j, straight_j, flush_j.long()]
+                look_feats = torch.cat(
+                    [
+                        F.one_hot(ht_j, 13).float(),
+                        (ht_j < ht_cur[..., None]).float().unsqueeze(-1),
+                        is_disc_f.unsqueeze(-1),
+                    ],
+                    dim=-1,
+                )
+                look_bias_tf = (
+                    self.pick_lookahead_mlp(look_feats.to(self.pick_lookahead_mlp[0].weight.dtype)).squeeze(-1).float()
+                    * is_card_verb[:, None, None].float()
+                )
+            # 64cde8f <=4-slot set_attn: gather only the 4 picked cards (replaces (5*B, 24, d) expansion).
+            pk4_idx = cc[:, :4, None].expand(-1, -1, self.d)
+            pk_sa_k = items_sa_k.gather(1, pk4_idx)  # (B, 4, d)
+            pk_sa_v = items_sa_v.gather(1, pk4_idx)  # (B, 4, d)
+            q_sa = self.pick_set_q(q[:, 1:].to(sa_dtype))  # (B, 4, d)
+            sa_scores = torch.bmm(q_sa, pk_sa_k.transpose(1, 2)).float() * scale  # (B, 4, 4)
+            tril4 = torch.tril(torch.ones(4, 4, dtype=torch.bool, device=dev))
+            sa_valid = tril4[None, :, :] & is_card[:, None, :4]  # (B, 4, 4)
+            sa_has = sa_valid.any(-1, keepdim=True)
+            sa_attn = F.softmax(sa_scores.masked_fill(~sa_valid, -1e9), dim=-1).to(pk_sa_v.dtype)
+            sa_ctx = torch.bmm(sa_attn, pk_sa_v)
+            sa_delta = self.pick_set_out(sa_ctx).to(q.dtype) * sa_has.to(q.dtype)
+            q = torch.cat([q[:, :1], q[:, 1:] + sa_delta], dim=1)
+            # 64cde8f factored card logits (eliminates (B, 5, 24, d) keys_tf tensor).
+            ch_w = self.pick_chosen_emb.weight.to(q.dtype)
+            ch0_lg = (q * ch_w[0]).sum(-1, keepdim=True).float()
+            ch1_lg = (q * ch_w[1]).sum(-1, keepdim=True).float()
+            sk_lg = (q * self.pick_step_key.weight[None, :5, :].to(q.dtype)).sum(-1, keepdim=True).float()
+            card_lg = (torch.bmm(q.to(keys.dtype), keys.transpose(1, 2)).float() + torch.where(chosen, ch1_lg, ch0_lg) + sk_lg) * scale
+            if pair_bias_tf is not None:
+                card_lg = card_lg + pair_bias_tf
+            if look_bias_tf is not None:
+                card_lg = card_lg + look_bias_tf
+            stop_lg = (q * self.sel_stop).sum(-1, keepdim=True).float() * scale
+            lg = torch.cat([card_lg, stop_lg], dim=-1)
             if pmask is not None:
                 al = HS.unpack_allow(pmask)
                 allow_cards = al[..., :MAX_HAND]
@@ -826,12 +1102,96 @@ class Policy(nn.Module):
         ent_sum = torch.zeros(bsz, device=dev)
         n_live = torch.zeros(bsz, device=dev)
         rec = []
+        sa_k_list: list[torch.Tensor] = []
+        sa_v_list: list[torch.Tensor] = []
+        sa_val_list: list[torch.Tensor] = []
+        ch_w_roll = self.pick_chosen_emb.weight
+        is_disc_roll = (verb == 1).float()[:, None].expand(-1, MAX_HAND)
+        if prep is not None:
+            r_idx_r, s_idx_r, wild_r, need_r, ff_sc_r = prep
+            straight_lut_r, hand_lut_r, rank_bit_r = _hand_tables(dev)
+            r_pos_r = r_idx_r > 0
+            cr_r = torch.zeros(bsz, 16, dtype=torch.long, device=dev)
+            cs_r = torch.zeros(bsz, 5, dtype=torch.long, device=dev)
+            wild_ch_r = torch.zeros(bsz, dtype=torch.long, device=dev)
+            same_r_r = torch.zeros(bsz, MAX_HAND, dtype=torch.float32, device=dev)
+            same_s_raw_r = torch.zeros(bsz, MAX_HAND, dtype=torch.float32, device=dev)
+            adj1_r = torch.zeros(bsz, MAX_HAND, dtype=torch.float32, device=dev)
+            adj2_r = torch.zeros(bsz, MAX_HAND, dtype=torch.float32, device=dev)
         for k in range(5):
             q = q0 + self.sel_cond(cond) + self.pick_step_emb.weight[k]
             if prep is not None:
-                he = self.hand_emb.weight[12] if k == 0 else self.hand_emb(self._eval_hand(chosen, prep))
-                q = q + he * use_he[:, None]
-            lg = torch.cat([(keys * q[:, None, :]).sum(-1), (q * self.sel_stop).sum(-1, keepdim=True)], dim=1).float() * scale
+                if k == 0:
+                    ht_cur_r = torch.full((bsz,), 12, dtype=torch.long, device=dev)
+                    m0_r = torch.zeros(bsz, dtype=torch.long, device=dev)
+                    m1_r = torch.zeros(bsz, dtype=torch.long, device=dev)
+                    r0_r = torch.zeros(bsz, dtype=torch.long, device=dev)
+                    cs_max_r = torch.zeros(bsz, dtype=torch.long, device=dev)
+                    rmask_r = torch.zeros(bsz, dtype=torch.long, device=dev)
+                else:
+                    top2_v, top2_i = cr_r.topk(2, dim=1)
+                    m0_r = top2_v[:, 0].clamp(max=5)
+                    m1_r = top2_v[:, 1].clamp(max=5)
+                    r0_r = top2_i[:, 0]
+                    cs_max_r = cs_r[:, 1:5].max(1).values
+                    rmask_r = ((cr_r > 0).long() * rank_bit_r).sum(1)
+                    ht_cur_r = hand_lut_r[
+                        chosen.any(1).long(),
+                        m0_r,
+                        m1_r,
+                        straight_lut_r[ff_sc_r, rmask_r],
+                        ((cs_max_r + wild_ch_r) >= need_r).long(),
+                    ]
+                q = q + self.hand_emb(ht_cur_r) * use_he[:, None]
+            if k > 0:
+                ck_cat = sa_k_list[0].unsqueeze(1) if k == 1 else torch.stack(sa_k_list, dim=1)
+                cv_cat = sa_v_list[0].unsqueeze(1) if k == 1 else torch.stack(sa_v_list, dim=1)
+                kv_r = sa_val_list[0].unsqueeze(1) if k == 1 else torch.stack(sa_val_list, dim=1)
+                q_sa_r = self.pick_set_q(q.to(sa_dtype)).unsqueeze(1)
+                sa_sc_r = torch.bmm(q_sa_r, ck_cat.transpose(1, 2)).squeeze(1).float() * scale
+                sa_has_r = kv_r.any(-1, keepdim=True)
+                sa_at_r = F.softmax(sa_sc_r.masked_fill(~kv_r, -1e9), dim=-1).to(cv_cat.dtype)
+                sa_cx_r = torch.bmm(sa_at_r.unsqueeze(1), cv_cat).squeeze(1)
+                q = q + self.pick_set_out(sa_cx_r).to(q.dtype) * sa_has_r.to(q.dtype)
+            ch_w_k = ch_w_roll.to(q.dtype)
+            ch0_k = (q * ch_w_k[0]).sum(-1, keepdim=True).float()
+            ch1_k = (q * ch_w_k[1]).sum(-1, keepdim=True).float()
+            sk_k = (q * self.pick_step_key.weight[k].to(q.dtype)).sum(-1, keepdim=True).float()
+            card_lg = (torch.bmm(keys, q.to(keys.dtype).unsqueeze(-1)).squeeze(-1).float() + torch.where(chosen, ch1_k, ch0_k) + sk_k) * scale
+            if prep is not None:
+                same_s_k = torch.where(wild_r, count[:, None].float(), same_s_raw_r + wild_ch_r[:, None].float()) / 4.0
+                has_pair_k = (m0_r >= 2).float()[:, None].expand(-1, MAX_HAND)
+                cnt_f_k = (count[:, None].float() / 4.0).expand(-1, MAX_HAND)
+                pb_feats = torch.stack(
+                    [same_r_r / 4.0, same_s_k, adj1_r / 2.0, adj2_r / 2.0, has_pair_k, cnt_f_k, wild_r.float(), is_disc_roll],
+                    dim=-1,
+                )
+                pb_k = self.pick_pair_mlp(pb_feats.to(self.pick_pair_mlp[0].weight.dtype)).squeeze(-1).float()
+                not_ch_k = ~chosen
+                r_pos_k = r_pos_r & not_ch_k
+                c_rj_k = cr_r.gather(1, r_idx_r) + r_pos_k.long()
+                same_top_k = (r_idx_r == r0_r[:, None]) & r_pos_k
+                beat_top_k = (~same_top_k) & (c_rj_k > m0_r[:, None])
+                m0_jk = torch.where(same_top_k, m0_r[:, None] + 1, torch.where(beat_top_k, c_rj_k, m0_r[:, None])).clamp(max=5)
+                m1_jk = torch.where(same_top_k, m1_r[:, None], torch.where(beat_top_k, m0_r[:, None], torch.maximum(m1_r[:, None], c_rj_k))).clamp(max=5)
+                s_pos_k = (s_idx_r > 0) & not_ch_k
+                cs_jk = torch.where(s_pos_k, cs_r.gather(1, s_idx_r) + 1, cs_max_r[:, None])
+                flush_jk = (torch.maximum(cs_max_r[:, None], cs_jk) + wild_ch_r[:, None] + (wild_r & not_ch_k).long()) >= need_r[:, None]
+                rmask_jk = rmask_r[:, None] | (rank_bit_r[r_idx_r] * r_pos_k.long())
+                straight_jk = straight_lut_r[ff_sc_r[:, None], rmask_jk]
+                ht_jk = hand_lut_r[torch.ones_like(m0_jk), m0_jk, m1_jk, straight_jk, flush_jk.long()]
+                lb_feats = torch.cat(
+                    [
+                        F.one_hot(ht_jk, 13).float(),
+                        (ht_jk < ht_cur_r[:, None]).float().unsqueeze(-1),
+                        is_disc_roll.unsqueeze(-1),
+                    ],
+                    dim=-1,
+                )
+                lb_k = self.pick_lookahead_mlp(lb_feats.to(self.pick_lookahead_mlp[0].weight.dtype)).squeeze(-1).float()
+                card_lg = card_lg + (pb_k + lb_k) * is_card_verb[:, None].float()
+            stop_lg = (q * self.sel_stop).sum(-1, keepdim=True).float() * scale
+            lg = torch.cat([card_lg, stop_lg], dim=1)
             allow = torch.cat([ok & ~chosen & (count < hi)[:, None], (count >= lo)[:, None]], dim=1)
             if masker is not None:
                 card_ok, stop_ok = masker.card_stop(chosen)
@@ -851,6 +1211,7 @@ class Policy(nn.Module):
             outs.append(torch.where(card, c, -1))
             if k < 4:
                 cc = c.clamp(max=MAX_HAND - 1)
+                cc_d = cc[:, None, None].expand(-1, 1, self.d)
                 chosen = chosen | (F.one_hot(cc, MAX_HAND).bool() & card[:, None])
                 count = count + card.long()
                 cond = cond + (
@@ -858,17 +1219,61 @@ class Policy(nn.Module):
                     * (1.0 + self.pick_pos_gate.weight[k])
                     * card[:, None]
                 )
+                sa_k_list.append(items_sa_k.gather(1, cc_d).squeeze(1))
+                sa_v_list.append(items_sa_v.gather(1, cc_d).squeeze(1))
+                sa_val_list.append(card)
+                if prep is not None:
+                    card_f = card.float()[:, None]
+                    pr_k = r_idx_r.gather(1, cc[:, None]).squeeze(1)
+                    ps_k = s_idx_r.gather(1, cc[:, None]).squeeze(1)
+                    cr_r.scatter_add_(1, (pr_k * card.long())[:, None], (card & (pr_k > 0)).long()[:, None])
+                    cs_r.scatter_add_(1, (ps_k * card.long())[:, None], (card & (ps_k > 0)).long()[:, None])
+                    wild_ch_r = wild_ch_r + (wild_r.gather(1, cc[:, None]).squeeze(1) & card).long()
+                    same_r_r = same_r_r + ((r_idx_r == pr_k[:, None]) & r_pos_r).float() * card_f
+                    same_s_raw_r = same_s_raw_r + ((s_idx_r == ps_k[:, None]) & (s_idx_r > 0)).float() * card_f
+                    diff_k = (r_idx_r - pr_k[:, None]).abs()
+                    pvr_k = r_pos_r & (pr_k[:, None] > 0)
+                    adj1_r = adj1_r + (((diff_k == 1) | (diff_k == 12)) & pvr_k).float() * card_f
+                    adj2_r = adj2_r + (((diff_k == 2) | (diff_k == 11)) & pvr_k).float() * card_f
                 done = done | (c == MAX_HAND)
         if record:
             return torch.stack(outs, 1), lp_sum, ent_sum / n_live.clamp(min=1), torch.stack(rec, 1)
         return torch.stack(outs, 1), lp_sum, ent_sum / n_live.clamp(min=1)
 
+    def pick_cards_roll_nomask(
+        self,
+        hand_h: torch.Tensor,
+        ro: torch.Tensor,
+        verb: torch.Tensor,
+        lo: torch.Tensor,
+        hi: torch.Tensor,
+        elig: torch.Tensor,
+        hand_info_hf: torch.Tensor,
+        hand_info_mods: torch.Tensor,
+        joker_h: torch.Tensor,
+        greedy: bool = False,
+        record: bool = True,
+    ):
+        """Pure-tensor rollout card-picker (no `HandMasker`) suitable for `torch.compile`."""
+        return self.pick_cards(
+            hand_h,
+            ro,
+            verb,
+            lo,
+            hi,
+            elig,
+            picks=None,
+            hand_info=(hand_info_hf, hand_info_mods),
+            masker=None,
+            record=record,
+            joker_h=joker_h,
+            greedy=greedy,
+        )
+
     @staticmethod
     def strip_rust_mask_flag(mb_pm: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns `(used_rust, clean_pick_masks)` with `HS.RUST_MASK_BIT` cleared from col 0."""
+        """Returns `(used_rust, clean_pick_masks)` with `HS.RUST_MASK_BIT` cleared branchlessly (zero sync)."""
         used_rust = (mb_pm[:, 0].long() & HS.RUST_MASK_BIT) != 0
-        if not bool(used_rust.any().item()):
-            return used_rust, mb_pm
         pm_clean = mb_pm.clone()
         pm_clean[:, 0] = (pm_clean[:, 0].long() & ~HS.RUST_MASK_BIT).to(mb_pm.dtype)
         return used_rust, pm_clean
@@ -896,9 +1301,6 @@ class Policy(nn.Module):
         pm_all = self.part(x, "play_masks")
         rmask = (pm_all.gather(1, pm_ht_c[:, None, None].expand(-1, 1, MAX_HAND)).squeeze(1) > 0.5) & is_play_v[:, None]
         mask_avail = is_play_v & rmask.any(dim=1)
-        if not bool(mask_avail.any().item()):
-            return mask_avail, torch.zeros(bsz, dtype=torch.float32, device=dev), rmask
-
         ro = glob_h[:, 0].float()
         verb_emb = self.sel_verb(v_c).float()
         rmask_f = rmask.float()
@@ -947,10 +1349,11 @@ class Policy(nn.Module):
         *,
         amp: bool = False,
         pick_fn=None,
+        pick_roll_nomask=None,
         greedy: bool = False,
         record: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Decodes `(picks, lp_pk, sel_spec, pick_masks)` using `rust_mask` gate with `pick_cards` fallback."""
+        """Decodes `(picks, lp_pk, sel_spec, pick_masks)` using `rust_mask` gate with split compiled `pick_roll_nomask` + eager masked fallback."""
         pick_fn = pick_fn or self.pick_cards
         dev = x.device
         use_amp = bool(amp and dev.type == "cuda")
@@ -971,63 +1374,67 @@ class Policy(nn.Module):
         pk = torch.full((bsz, 5), -1, dtype=torch.long, device=dev)
         lp_ptr = torch.zeros(bsz, dtype=torch.float32, device=dev)
         pm_ = torch.full((bsz, 5), HS.STOP_BIT if record else 0, dtype=torch.int32, device=dev)
-        n_need = int(need_ptr.sum().item())
-        if n_need > 0:
-            if n_need < bsz:
-                ptr_idx = torch.nonzero(need_ptr, as_tuple=False).squeeze(1)
-                tgt_sub = self.sel_ht[vi.index_select(0, ptr_idx).clamp(min=0)]
-                hctx_sub_np = None if hctx_np is None else np.asarray(hctx_np)[ptr_idx.cpu().numpy()]
-                msk = (
-                    HS.HandMasker(hctx_t.index_select(0, ptr_idx), tgt_sub, boss=True, ctx_host=hctx_sub_np)
-                    if bool((tgt_sub >= 0).any().item())
-                    else None
-                )
-                hi_sub = (
-                    hand_info[0].index_select(0, ptr_idx),
-                    hand_info[1].index_select(0, ptr_idx),
-                )
+
+        def _run_subset(sub_idx: torch.Tensor, *, use_mask: bool) -> None:
+            if sub_idx.numel() == 0:
+                return
+            hi_sub = (hand_info[0].index_select(0, sub_idx), hand_info[1].index_select(0, sub_idx))
+            if not use_mask and pick_roll_nomask is not None:
+                with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+                    pk_out = pick_roll_nomask(
+                        hand_h.index_select(0, sub_idx),
+                        glob_h.index_select(0, sub_idx),
+                        vi.index_select(0, sub_idx),
+                        lo_.index_select(0, sub_idx),
+                        hi_.index_select(0, sub_idx),
+                        el_.index_select(0, sub_idx),
+                        hi_sub[0],
+                        hi_sub[1],
+                        joker_h.index_select(0, sub_idx),
+                        greedy=greedy,
+                        record=record,
+                    )
+            else:
+                tgt_sub = self.sel_ht[vi.index_select(0, sub_idx).clamp(min=0)]
+                if use_mask:
+                    hctx_sub_np = None if hctx_np is None else np.asarray(hctx_np)[sub_idx.cpu().numpy()]
+                    msk = HS.HandMasker(hctx_t.index_select(0, sub_idx), tgt_sub, boss=True, ctx_host=hctx_sub_np)
+                else:
+                    msk = None
                 with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
                     pk_out = pick_fn(
-                        hand_h.index_select(0, ptr_idx).float(),
-                        glob_h.index_select(0, ptr_idx).float(),
-                        vi.index_select(0, ptr_idx),
-                        lo_.index_select(0, ptr_idx),
-                        hi_.index_select(0, ptr_idx),
-                        el_.index_select(0, ptr_idx),
+                        hand_h.index_select(0, sub_idx),
+                        glob_h.index_select(0, sub_idx),
+                        vi.index_select(0, sub_idx),
+                        lo_.index_select(0, sub_idx),
+                        hi_.index_select(0, sub_idx),
+                        el_.index_select(0, sub_idx),
                         hand_info=hi_sub,
                         masker=msk,
                         record=record,
-                        joker_h=joker_h.index_select(0, ptr_idx).float(),
+                        joker_h=joker_h.index_select(0, sub_idx),
                         greedy=greedy,
                     )
-                if record:
-                    pk_s, lp_s, _, pm_s = pk_out
-                    pm_.index_copy_(0, ptr_idx, pm_s)
-                else:
-                    pk_s, lp_s, _ = pk_out
-                pk.index_copy_(0, ptr_idx, pk_s)
-                lp_ptr.index_copy_(0, ptr_idx, lp_s.float())
+            if record:
+                pk_s, lp_s, _, pm_s = pk_out
+                pm_.index_copy_(0, sub_idx, pm_s)
             else:
-                tgt = self.sel_ht[vi.clamp(min=0)]
-                msk = HS.HandMasker(hctx_t, tgt, boss=True, ctx_host=hctx_np) if bool((tgt >= 0).any().item()) else None
-                with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
-                    pk_out = pick_fn(
-                        hand_h.float(),
-                        glob_h.float(),
-                        vi,
-                        lo_,
-                        hi_,
-                        el_,
-                        hand_info=hand_info,
-                        masker=msk,
-                        record=record,
-                        joker_h=joker_h.float(),
-                        greedy=greedy,
-                    )
-                if record:
-                    pk, lp_ptr, _, pm_ = pk_out
-                else:
-                    pk, lp_ptr, _ = pk_out
+                pk_s, lp_s, _ = pk_out
+            pk.index_copy_(0, sub_idx, pk_s)
+            lp_ptr.index_copy_(0, sub_idx, lp_s.float())
+
+        if pick_roll_nomask is not None:
+            # Fast split: compile-accelerated no-mask path handles ~75-85% of picks; HandMasker only touches declared hands.
+            has_tgt = self.sel_ht[vi.clamp(min=0)] >= 0
+            idx_nm = torch.nonzero(need_ptr & ~has_tgt, as_tuple=False).squeeze(1)
+            idx_mk = torch.nonzero(need_ptr & has_tgt, as_tuple=False).squeeze(1)
+            _run_subset(idx_nm, use_mask=False)
+            _run_subset(idx_mk, use_mask=True)
+        else:
+            ptr_idx = torch.nonzero(need_ptr, as_tuple=False).squeeze(1)
+            if ptr_idx.numel() > 0:
+                tgt_sub = self.sel_ht[vi.index_select(0, ptr_idx).clamp(min=0)]
+                _run_subset(ptr_idx, use_mask=bool((tgt_sub >= 0).any().item()))
 
         if bool(use_rust.any().item()):
             rust_pk = self._rmask_to_picks(rmask, hctx_t=hctx_t, x=x)
@@ -1054,6 +1461,7 @@ class Policy(nn.Module):
         hctx_np=None,
         amp: bool = False,
         pick_fn=None,
+        pick_roll_nomask=None,
         greedy: bool = False,
         action_temp: torch.Tensor | float = 1.0,
         return_behav_lp: bool = False,
@@ -1092,6 +1500,7 @@ class Policy(nn.Module):
             out[5],
             amp=amp,
             pick_fn=pick_fn,
+            pick_roll_nomask=pick_roll_nomask,
             greedy=greedy,
             record=True,
         )
@@ -1165,6 +1574,7 @@ class Policy(nn.Module):
         return_extras: bool = False,
         ent_mask: torch.Tensor | None = None,
         return_fold_logits: bool = False,
+        set_invariant: bool = False,
     ):
         """Teacher-forced `(logp, value, summed entropy)` (or plus `(v_logits, aux_preds)` when `return_extras=True`)."""
         pick_fn = pick_fn or self.pick_cards
@@ -1198,6 +1608,7 @@ class Policy(nn.Module):
                 hand_info=out[4],
                 pmask=pm_clean,
                 joker_h=out[5].float(),
+                set_invariant=set_invariant,
             )
         lp_gate = torch.where(
             mask_avail,

@@ -108,7 +108,7 @@ def build_scraped_start_pool(
     if max_runs is not None:
         tfiles = tfiles[: int(max_runs)]
 
-    sig = [(p.name, int(p.stat().st_mtime_ns), int(p.stat().st_size)) for p in tfiles]
+    sig = [[p.name, int(p.stat().st_mtime_ns), int(p.stat().st_size)] for p in tfiles]
     pool = StartPool()
     metas: list[dict[str, Any]] = []
 

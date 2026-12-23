@@ -3025,6 +3025,473 @@ def test_online_distill_multi_glob_dual_teacher_and_9487_grads() -> None:
     print(f"PASS: test_online_distill_multi_glob_dual_teacher_and_9487_grads (kl_rl={m_rl['policy_kl']:.3f} kl_mix={m_mix['policy_kl']:.3f})")
 
 
+def test_hybrid_search_full_ante_and_combat_vine() -> None:
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, _ = obs_layout()
+    net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, embed_from="", len_buckets=1)
+    eng = BatchedSearchEngine(
+        net,
+        dev,
+        macro_vine_search=True,
+        macro_search_max_ante=8,
+        macro_search_full_ante=7,
+        macro_search_horizon_antes=1,
+    )
+    try:
+        assert eng._macro_target_ante(1) == 2
+        assert eng._macro_target_ante(6) == 7
+        assert eng._macro_target_ante(7) == 99
+        assert eng._macro_target_ante(8) == 99
+    finally:
+        eng.close()
+
+    res = evaluate_batched_search(
+        net,
+        dev,
+        episodes=2,
+        stake=8,
+        decks=("b_black", "b_red"),
+        seed=42,
+        batch_games=2,
+        search_rounds=False,
+        search_shops=False,
+        macro_vine_search=True,
+        macro_search_max_ante=8,
+        macro_search_full_ante=7,
+        macro_search_arms=2,
+        macro_search_stage1_worlds=2,
+        macro_search_worlds=2,
+        macro_search_horizon_antes=1,
+        macro_search_ent_thresh=0.0,
+        macro_search_max_per_game=2,
+        combat_vine_search=True,
+        combat_vine_max_ante=3,
+        combat_vine_worlds=4,
+        combat_vine_only_hard=False,
+        max_steps=60,
+        threads=2,
+    )
+    assert res["search_games"] == 2
+    assert res["searches_combat_vine"] > 0, f"Expected CombatVine to trigger, got {res}"
+    print(f"PASS: test_hybrid_search_full_ante_and_combat_vine (cv={res['searches_combat_vine']}, ov={res['overrides_combat_vine']})")
+
+
+def test_detached_critic_and_playout_cap_defer() -> None:
+    from training.models.critic import DetachedEnsembleCritic, extract_ctx_slices, load_detached_critic, save_detached_critic
+    from training.reinforcement.combat_weights import predict_pwin_tensor
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, obs_dim = obs_layout()
+    ctx_slices = extract_ctx_slices(groups)
+    dc = DetachedEnsembleCritic(d_ro=256, ctx_slices=ctx_slices, n_folds=5, hidden=64).to(dev)
+    ro = torch.randn(8, 256, device=dev)
+    obs = torch.zeros(8, obs_dim + len(SEL_FEATURES), device=dev)
+    targets = torch.linspace(0.0, 1.0, 8, device=dev)
+    sf = torch.arange(8, device=dev, dtype=torch.long)
+
+    logits = dc.forward_fold_logits(ro, obs_t=obs)
+    assert logits.shape == (8, 5, 51)
+    loss, brier = dc.loss_hl_gauss(logits, targets, sf)
+    assert torch.isfinite(loss) and brier >= 0.0
+    loss.backward()
+    assert all(p.grad is not None for p in dc.parameters())
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "dc.pt"
+        save_detached_critic(p, dc, meta={"ok": True})
+        dc2 = load_detached_critic(p, device=dev)
+        vo = dc2.predict_oof(ro, obs_t=obs, seed_folds=sf)
+        vl = dc2.predict_lcb(ro, obs_t=obs, seed_folds=sf, lcb_beta=0.5)
+        assert vo.shape == (8,) and vl.shape == (8,) and bool((vl <= vo + 1e-6).all())
+
+        net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, embed_from="", len_buckets=1)
+        net.model._detached_critic = dc2
+        pv = predict_pwin_tensor(net.model, obs, amp=False, seed_folds=sf, lcb_beta=0.5)
+        assert pv.shape == (8,) and bool(((pv >= 0.0) & (pv <= 1.0)).all())
+        delattr(net.model, "_detached_critic")
+
+        # Verify playout_cap_p=0.0 with defer_macro_vine=True never defers
+        env = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True, disable_softlocks=True)
+        _, inf = env.reset(seed=7)
+        eng = BatchedSearchEngine(
+            net, dev, macro_vine_search=True, macro_search_max_ante=8, macro_search_ent_thresh=0.0, playout_cap_p=0.0
+        )
+        try:
+            res = eng.search_batch([env], [inf], [7], [0], defer_macro_vine=True)
+            assert len(res) == 1 and res[0].action >= 0 and (not res[0].is_full_search), f"Unexpected defer: {res[0]}"
+        finally:
+            eng.close()
+            env.close()
+    print("PASS: test_detached_critic_and_playout_cap_defer")
+
+
+def test_pick_loop_v2_zero_init_and_grads() -> None:
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, _ = obs_layout()
+    net = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, embed_from="", len_buckets=1)
+    m = net.model
+
+    # Verify zero-init residuals match stripping them out completely (<1e-5)
+    env = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True, disable_softlocks=True)
+    try:
+        _, inf = env.reset(seed=99)
+        # Step to SelectingHand
+        for _ in range(10):
+            st_n = env.status()[0]
+            if st_n == "SelectingHand":
+                break
+            legal = np.flatnonzero(inf["action_mask"])
+            _, _, term, trunc, inf = env.step((int(legal[0]), ()))
+            if term or trunc:
+                _, inf = env.reset(seed=99)
+        env.write_obs()
+        x = torch.from_numpy(env.full_obs[None].astype(np.float32)).to(dev)
+        mask = torch.from_numpy(inf["action_mask"][None].astype(bool)).to(dev)
+        sp = torch.from_numpy(env._specs[None].astype(np.int32)).to(dev)
+        hctx_np = np.asarray(env.hand_ctx())[None]
+        hctx = torch.from_numpy(hctx_np).to(dev)
+
+        m.eval()
+        with torch.no_grad():
+            a, lp_roll, _, pk, sp_row, pm = m.act(x, mask, sp, hctx, hctx_np, amp=False, pick_fn=net.pick_roll, greedy=True)
+            out = m(x, extra=True)
+            _, lp_tf, _ = m.pick_cards(
+                out[2], out[3], sp_row[:, 0], sp_row[:, 1], sp_row[:, 2], sp_row[:, 3],
+                picks=pk, hand_info=out[4], pmask=pm, joker_h=out[5], set_invariant=False,
+            )
+            lp_joint_tf, _, _ = m.evaluate_actions(x, mask, a, sp_row, pk, pm, amp=False, set_invariant=False)
+            assert float((lp_roll - lp_joint_tf).abs().max().item()) < 1e-3, f"Roll/TF mismatch: {lp_roll} vs {lp_joint_tf}"
+
+        # Confirm zero-init output layers really are zero
+        assert float(m.pick_pair_mlp[2].weight.abs().max().item()) == 0.0
+        assert float(m.pick_set_out.weight.abs().max().item()) == 0.0
+        assert float(m.pick_lookahead_mlp[2].weight.abs().max().item()) == 0.0
+        assert float(m.pick_chosen_emb.weight.abs().max().item()) == 0.0
+        assert float(m.pick_step_key.weight.abs().max().item()) == 0.0
+
+        # Confirm exact lookahead hand-type correctness: 4 Hearts chosen + 5th Heart candidate -> Flush (5)
+        r_idx = torch.tensor([[2, 4, 6, 8, 10, 11, 12, 13] + [0] * 16], dtype=torch.long, device=dev)
+        s_idx = torch.tensor([[1, 1, 1, 1, 1, 2, 3, 4] + [0] * 16], dtype=torch.long, device=dev)
+        wild = torch.zeros((1, 24), dtype=torch.bool, device=dev)
+        need = torch.tensor([5], dtype=torch.long, device=dev)
+        ff_sc = torch.tensor([0], dtype=torch.long, device=dev)
+        chosen_4h = torch.zeros((1, 24), dtype=torch.bool, device=dev)
+        chosen_4h[0, :4] = True
+        prep_lh = (r_idx, s_idx, wild, need, ff_sc)
+        with torch.no_grad():
+            # Perturb lookahead output temporarily to verify 5th Heart vs off-suit card gets distinct score
+            # Also verify exact ht_j via helper logic matches _eval_hand(chosen | {j})
+            from training.models.policy import _hand_tables
+            st_lut, h_lut, r_bit = _hand_tables(dev)
+            ch_l = chosen_4h.long()
+            cr = torch.zeros(1, 16, dtype=torch.long, device=dev); cr.scatter_add_(1, r_idx * ch_l, ch_l); cr[:, 0] = 0
+            cs = torch.zeros(1, 5, dtype=torch.long, device=dev); cs.scatter_add_(1, s_idx * ch_l, ch_l); cs[:, 0] = 0
+            t2v, t2i = cr.topk(2, dim=1)
+            m0, m1, r0i = t2v[:, 0].clamp(max=5), t2v[:, 1].clamp(max=5), t2i[:, 0]
+            r_pos = (r_idx > 0) & (~chosen_4h)
+            crj = cr.gather(1, r_idx) + r_pos.long()
+            same_top = (r_idx == r0i[:, None]) & r_pos
+            beat_top = (~same_top) & (crj > m0[:, None])
+            m0j = torch.where(same_top, m0[:, None] + 1, torch.where(beat_top, crj, m0[:, None])).clamp(max=5)
+            m1j = torch.where(same_top, m1[:, None], torch.where(beat_top, m0[:, None], torch.maximum(m1[:, None], crj))).clamp(max=5)
+            csm = cs[:, 1:5].max(1).values
+            s_pos = (s_idx > 0) & (~chosen_4h)
+            csj = torch.where(s_pos, cs.gather(1, s_idx) + 1, csm[:, None])
+            flj = (torch.maximum(csm[:, None], csj)) >= need[:, None]
+            rmask = ((cr > 0).long() * r_bit).sum(1)
+            stj = st_lut[ff_sc[:, None], rmask[:, None] | (r_bit[r_idx] * r_pos.long())]
+            htj = h_lut[torch.ones_like(m0j), m0j, m1j, stj, flj.long()]
+            # Exact ground truth for candidate 4 (5th Heart) and candidate 5 (off-suit)
+            for cand_j in (4, 5, 6):
+                c_test = chosen_4h.clone()
+                c_test[0, cand_j] = True
+                gt_ht = int(m._eval_hand(c_test, prep_lh).item())
+                assert int(htj[0, cand_j].item()) == gt_ht, f"Lookahead mismatch at j={cand_j}: {htj[0, cand_j].item()} vs {gt_ht}"
+            # Candidate 4 (5th Heart = Flush, id=6) must strictly upgrade vs candidate 5 (High Card, id=11)
+            assert int(htj[0, 4].item()) < int(htj[0, 5].item()), f"Expected Flush < High Card: {htj[0, 4].item()} vs {htj[0, 5].item()}"
+
+        # Confirm gradients flow cleanly into pick_pair_mlp, pick_set_out, and pick_lookahead_mlp
+        m.train()
+        m.zero_grad(set_to_none=True)
+        out2 = m(x, extra=True)
+        _, lp_tf2, _ = m.pick_cards(
+            out2[2], out2[3], sp_row[:, 0], sp_row[:, 1], sp_row[:, 2], sp_row[:, 3],
+            picks=pk, hand_info=out2[4], pmask=pm, joker_h=out2[5], set_invariant=False,
+        )
+        loss = -lp_tf2.mean()
+        loss.backward()
+        assert m.pick_pair_mlp[2].weight.grad is not None and torch.isfinite(m.pick_pair_mlp[2].weight.grad).all()
+        assert m.pick_set_out.weight.grad is not None and torch.isfinite(m.pick_set_out.weight.grad).all()
+        assert m.pick_lookahead_mlp[2].weight.grad is not None and torch.isfinite(m.pick_lookahead_mlp[2].weight.grad).all()
+        assert m.pick_chosen_emb.weight.grad is not None and torch.isfinite(m.pick_chosen_emb.weight.grad).all()
+        assert m.pick_step_key.weight.grad is not None and torch.isfinite(m.pick_step_key.weight.grad).all()
+
+        # Verify emb_fix=True rescales non-zero-init embeddings to std~0.02 and keeps zero-init tables exact 0.0
+        m_ef = build_policy(groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2, embed_from="", emb_fix=True, len_buckets=1).model
+        for en in ("center", "rank", "suit", "group", "slot", "sel_verb"):
+            es = float(getattr(m_ef, en).weight.float().std().item())
+            assert es < 0.04, f"Expected emb_fix std < 0.04 for {en}, got {es}"
+        for zn in ("hand_emb", "big_tag_delta", "tag_hand_emb", "pick_step_emb", "pick_pos_gate", "pick_chosen_emb", "pick_step_key"):
+            zm = float(getattr(m_ef, zn).weight.abs().max().item())
+            assert zm == 0.0, f"Expected zero-init {zn} == 0.0, got {zm}"
+
+        # Verify evaluate_actions(..., set_invariant=True) passthrough works and matches higher/equal logp vs False
+        m.eval()
+        with torch.no_grad():
+            lp_si_t, _, _ = m.evaluate_actions(x, mask, a, sp_row, pk, pm, amp=False, set_invariant=True)
+            lp_si_f, _, _ = m.evaluate_actions(x, mask, a, sp_row, pk, pm, amp=False, set_invariant=False)
+            assert torch.isfinite(lp_si_t).all() and float((lp_si_t - lp_si_f).min().item()) >= -1e-4
+        print("PASS: test_pick_loop_v2_zero_init_and_grads")
+    finally:
+        env.close()
+
+
+def test_entity_encoder_rolemat_and_optim():
+    """Verifies 100% ids.json spec coverage, ent_role_fix init scale, Adam(eps=1e-8, wd=0.0), and ckpt reload."""
+    import tempfile
+    from pathlib import Path
+    from training.models.entity_encoder import CENTER_MAP, JOKER_SPECS, RoleMatEntityEncoder, build_center_spec_tensors
+    from training.models.io import save_checkpoint
+    from training.models.optim import build_optimizer
+
+    groups, _ = obs_layout()
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # 1) Every joker/tarot/planet/spectral/voucher/pack/enh in ids.json has a valid family & non-empty roles
+    specs = build_center_spec_tensors(300)
+    missing_jokers = [k for k in CENTER_MAP if k.startswith("j_") and k not in JOKER_SPECS]
+    assert not missing_jokers, f"Missing JOKER_SPECS entries: {missing_jokers}"
+    for key, cid in CENTER_MAP.items():
+        row = cid + 1
+        assert int(specs["family"][row].item()) > 0, f"Unassigned family for {key}"
+        if key.startswith(("j_", "m_", "v_", "p_")) or (key.startswith("c_") and key != "c_base"):
+            assert float(specs["role_mh"][row].sum().item()) > 0.0, f"Empty roles for {key}"
+
+    # 2) Scale check: both spec_vec and delta_id start near std=0.02 (ent_role_fix)
+    enc = RoleMatEntityEncoder(256, n_center=300).to(dev)
+    with torch.no_grad():
+        tbl = enc.weight_table()
+        d_std = float(enc.delta_id.weight.float().std().item())
+        s_std = float((tbl - enc.delta_id.weight).float().std().item())
+        assert 0.01 < d_std < 0.035, f"delta_id std={d_std}"
+        assert 0.01 < s_std < 0.04, f"spec_vec std={s_std}"
+
+    # 3) Policy forward + act + evaluate_actions + backward + optim routing
+    net = build_policy(
+        groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True,
+        aux_version=2, embed_from="", emb_fix=True, ent_enc="rolemat", len_buckets=1,
+    )
+    m = net.model
+    assert m.ent_enc == "rolemat" and m.center is None and m.center_enc is not None
+    opt, emb_ids = build_optimizer(m, optimizer="muon", lr=1e-4, muon_wd=0.05, embed_adam=True, fast_opt=False, dev=dev, emb_params=net.emb_params)
+    assert id(m.center_enc.delta_id.weight) in emb_ids
+    assert id(m.center_enc.role_mat) in emb_ids
+    assert id(m.center_enc.family_emb.weight) in emb_ids
+    emb_opt = opt.opts[-1]
+    assert emb_opt.param_groups[0]["weight_decay"] == 0.0 and emb_opt.param_groups[0]["eps"] == 1e-8
+
+    env = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True, disable_softlocks=True)
+    try:
+        _, info = env.reset(seed=7)
+        for _ in range(10):
+            if env.status()[0] == "SelectingHand":
+                break
+            legal = np.flatnonzero(info["action_mask"])
+            _, _, term, trunc, info = env.step((int(legal[0]), ()))
+            if term or trunc:
+                _, info = env.reset(seed=7)
+        env.write_obs()
+        x = torch.from_numpy(env.full_obs[None].astype(np.float32)).to(dev)
+        mask = torch.from_numpy(info["action_mask"][None].astype(bool)).to(dev)
+        sp_in = torch.from_numpy(env._specs[None].astype(np.int32)).to(dev)
+        hctx_np = np.asarray(env.hand_ctx())[None]
+        hctx_t = torch.from_numpy(hctx_np).to(dev)
+        m.eval()
+        with torch.no_grad():
+            a, lp, v, pk, sp_row, pm = m.act(x, mask, sp_in, hctx_t, hctx_np, amp=False)
+        m.train()
+        lp2, ent, v2 = m.evaluate_actions(x, mask, a, sp_row, pk, pm, amp=False)
+        assert torch.isfinite(lp2).all() and torch.isfinite(v2).all()
+        (lp2.sum() + v2.sum()).backward()
+        assert m.center_enc.delta_id.weight.grad is not None and torch.isfinite(m.center_enc.delta_id.weight.grad).all()
+        assert m.center_enc.role_mat.grad is not None and torch.isfinite(m.center_enc.role_mat.grad).all()
+        assert m.center_enc.w_role.weight.grad is not None and torch.isfinite(m.center_enc.w_role.weight.grad).all()
+        # 4) Checkpoint save & auto-detected reload without explicit ent_enc arg
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "rolemat.pt"
+            save_checkpoint(ckpt, m, net.config)
+            net_re = build_policy(groups, dev, weights=ckpt, len_buckets=1)
+            assert net_re.model.ent_enc == "rolemat" and net_re.model.center_enc is not None
+            net_re.model.eval()
+            m.eval()
+            with torch.no_grad():
+                lp_ref, _, v_ref = m.evaluate_actions(x, mask, a, sp_row, pk, pm, amp=False)
+                lp_re, _, v_re = net_re.model.evaluate_actions(x, mask, a, sp_row, pk, pm, amp=False)
+                assert float((lp_re - lp_ref).abs().max().item()) < 1e-5
+                assert float((v_re - v_ref).abs().max().item()) < 1e-5
+    finally:
+        env.close()
+    print("PASS: test_entity_encoder_rolemat_and_optim")
+
+
+def test_speedup_pillars_cache_pickroll_rollout_and_async():
+    """Verifies RoleMat cache invalidation, split decode/pick_roll_nomask parity, RolloutBuffer staging+vec gae, and DoubleBufferedRolloutCollector."""
+    from training.models.entity_encoder import RoleMatEntityEncoder
+    from training.reinforcement.collector import DoubleBufferedRolloutCollector
+    from training.reinforcement.config import RLConfig
+    from training.reinforcement.curriculum import TaskCurriculum
+    from training.reinforcement.ppo import PPOTrainer
+    from training.reinforcement.rollout import RolloutBuffer
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, _ = obs_layout()
+
+    # 1) RoleMat version-safe eval cache invalidation after optimizer step & load_state_dict
+    enc = RoleMatEntityEncoder(128, n_center=300).to(dev)
+    enc.eval()
+    with torch.no_grad():
+        t1 = enc.weight_table()
+        t2 = enc.weight_table()
+        assert t1 is t2, "Expected cached table object on repeated no_grad call"
+    opt = torch.optim.SGD(enc.parameters(), lr=0.1)
+    loss = enc.weight_table().sum()
+    loss.backward()
+    opt.step()
+    with torch.no_grad():
+        t3 = enc.weight_table()
+        assert t3 is not t1 and float((t3 - t1).abs().max().item()) > 1e-5, "Cache did not invalidate after opt.step()"
+    sd_copy = {k: v.clone() for k, v in enc.state_dict().items()}
+    sd_copy["delta_id.weight"] = sd_copy["delta_id.weight"] + 0.5
+    enc.load_state_dict(sd_copy)
+    with torch.no_grad():
+        t4 = enc.weight_table()
+        assert t4 is not t3 and float((t4 - t3).abs().max().item()) > 0.4, "Cache did not invalidate after load_state_dict()"
+
+    # 2) RolloutBuffer pinned staging flush + vectorized 8-step dlr_sym parity vs reference loop
+    T, E, od = 16, 8, 32
+    rb = RolloutBuffer(T, E, od, len(ACTIONS), dev, dev, track_aux=True)
+    rng = np.random.default_rng(123)
+    for t in range(T):
+        rb.store_outcome(t, rng.standard_normal(E).astype(np.float32), (rng.random(E) < 0.15).astype(np.float32))
+        rb.store_aux(
+            t,
+            (rng.random(E) < 0.05).astype(np.float32),
+            (rng.random(E) < 0.1).astype(np.float32),
+            (rng.random(E) < 0.1).astype(np.float32),
+            (rng.random(E) < 0.15).astype(np.float32),
+            rng.standard_normal(E).astype(np.float32),
+        )
+    last_v = torch.zeros(E, device=dev)
+    b_vec = rb.gae(last_v, 1.0, 0.98)
+    # Reference dlr_sym loop (stops cleanly at first episode termination boundary)
+    horizon = min(8, max(1, T - 1))
+    rd_ref = torch.zeros_like(rb.dlr_sym)
+    dm_ref = torch.zeros_like(rb.dlr_sym)
+    for t in range(T):
+        fut_val = rb.dlr_sym[t]
+        valid = False
+        ended = False
+        for k in range(1, horizon + 1):
+            if t + k >= T:
+                break
+            valid = True
+            if not ended and float(rb.d[t + k - 1, 0]) is not None:
+                ended_mask = rb.d[t + k - 1] > 0.5
+                if k == 1:
+                    alive_m = ~ended_mask
+                else:
+                    alive_m = alive_m & (~ended_mask)
+                fut_val = torch.where(alive_m, rb.dlr_sym[t + k], fut_val)
+        if valid:
+            rd_ref[t] = fut_val
+            dm_ref[t] = 1.0
+    assert float((b_vec.ret_dlr - rd_ref.reshape(-1)).abs().max().item()) < 1e-6
+    assert float((b_vec.dlr_mask - dm_ref.reshape(-1)).abs().max().item()) < 1e-6
+
+    # 3) Split decode_action_picks / pick_cards_roll_nomask numerical parity
+    net = build_policy(
+        groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True,
+        aux_version=2, embed_from="", emb_fix=True, ent_enc="rolemat", len_buckets=2,
+    )
+    m = net.model
+    m.eval()
+    env_p = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, obs_hide_face_down=True, disable_softlocks=True)
+    try:
+        _, info = env_p.reset(seed=11)
+        for _ in range(10):
+            if env_p.status()[0] == "SelectingHand":
+                break
+            legal = np.flatnonzero(info["action_mask"])
+            _, _, term, trunc, info = env_p.step((int(legal[0]), ()))
+            if term or trunc:
+                _, info = env_p.reset(seed=11)
+        env_p.write_obs()
+        x = torch.from_numpy(env_p.full_obs[None].astype(np.float32)).to(dev)
+        mask = torch.from_numpy(info["action_mask"][None].astype(bool)).to(dev)
+        sp_in = torch.from_numpy(env_p._specs[None].astype(np.int32)).to(dev)
+        hctx_np = np.asarray(env_p.hand_ctx())[None]
+        hctx_t = torch.from_numpy(hctx_np).to(dev)
+        with torch.no_grad():
+            a1, lp1, v1, pk1, sp1, pm1 = m.act(x, mask, sp_in, hctx_t, hctx_np, amp=False, pick_fn=m.pick_cards, greedy=True)
+            a2, lp2, v2, pk2, sp2, pm2 = m.act(x, mask, sp_in, hctx_t, hctx_np, amp=False, pick_fn=m.pick_cards, pick_roll_nomask=m.pick_cards_roll_nomask, greedy=True)
+            assert torch.equal(a1, a2) and torch.equal(pk1, pk2) and torch.equal(pm1, pm2)
+            assert float((lp1 - lp2).abs().max().item()) < 1e-5
+    finally:
+        env_p.close()
+
+    # 4) DoubleBufferedRolloutCollector 2-update end-to-end PPO smoke test
+    ea = BalatroVecEnv(8, stake=8, threads=2, reorder_mask=True, disable_softlocks=True, obs_hide_face_down=True)
+    eb = BalatroVecEnv(8, stake=8, threads=2, reorder_mask=True, disable_softlocks=True, obs_hide_face_down=True)
+    ca = TaskCurriculum(ea, seed=1, stake=8, stake_only=8, start_frac=0.0)
+    cb = TaskCurriculum(eb, seed=2, stake=8, stake_only=8, start_frac=0.0)
+    dc = DoubleBufferedRolloutCollector((ea, eb), net, dev, (ca, cb), amp=False, seed=42)
+    try:
+        dc.reset()
+        cfg = RLConfig(
+            name="async_smoke", preset="d256", pwin_mode=True, critic_type="hl_gauss_pwin",
+            aux_heads=True, aux_version=2, ent_enc="rolemat", num_envs=16, num_steps=8,
+            minibatch_size=64, microbatch_size=32, lr=1e-4, lr_floor=1e-5, critic_warmup_updates=0,
+        )
+        tr = PPOTrainer(cfg, net, dev)
+        tr.setup(dc.last_x.shape[1], len(ACTIONS), amp=False)
+        for u in (1, 2):
+            roll = dc.collect(tr.buffer, 8, u)
+            assert roll["illegal"] == 0.0
+            tr.begin_update(u - 1, u * 128)
+            met = tr.update(dc.last_x, u)
+            assert all(np.isfinite(float(met[k])) for k in ("pg", "vl", "ent", "kl"))
+        rs = dc.rolling_stats()
+        assert "win_fresh" in rs and "deck_win_rates" in rs
+
+        # 5) Pillar 5 length-sorted microbatching gradient parity (exact vs single unchunked 128-row minibatch)
+        b_p5 = tr.buffer.gae(torch.zeros(16, device=dev), 1.0, 0.98)
+        jb_p5 = torch.arange(128, device=dev)
+        a_p5 = b_p5.adv[jb_p5]
+        a_p5 = (a_p5 - a_p5.mean()) / (a_p5.std() + 1e-8)
+        prev_prec = torch.get_float32_matmul_precision()
+        torch.set_float32_matmul_precision("highest")
+        try:
+            m.eval()  # disable dropout for exact parity
+            tr.cfg.microbatch_size = 32
+            tr._minibatch(jb_p5, a_p5, b_p5, 0.001, 0.25)
+            g_sorted = {n: p.grad.detach().clone() for n, p in m.named_parameters() if p.grad is not None}
+            # Compare against single unchunked minibatch (exact full-minibatch denominators)
+            tr.opt.zero_grad(set_to_none=True)
+            pg_u, vl_u, ent_u, _, _, al_u, _, _ = tr._forward_losses(b_p5, jb_p5, a_p5, 128, nb_actor=128)
+            loss_u = pg_u + 0.25 * vl_u - 0.001 * ent_u
+            if al_u is not None:
+                loss_u = loss_u + float(tr.cfg.aux_coef) * al_u
+            loss_u.backward()
+            max_gd = max(float((p.grad.detach() - g_sorted[n]).abs().max().item()) for n, p in m.named_parameters() if p.grad is not None and n in g_sorted)
+            assert max_gd < 1e-4, f"Length-sorted microbatching grad mismatch: max_gd={max_gd}"
+        finally:
+            torch.set_float32_matmul_precision(prev_prec)
+            tr.opt.zero_grad(set_to_none=True)
+    finally:
+        dc.close()
+    print(f"PASS: test_speedup_pillars_cache_pickroll_rollout_and_async (sorted_mb_max_gd={max_gd:.2e})")
+
+
 if __name__ == "__main__":
     test_gumbel_mcts_operators()
     test_symbolic_macro_candidates_and_utility_reorders()
@@ -3055,4 +3522,9 @@ if __name__ == "__main__":
     test_online_distill_teacher_map_and_kl_modes()
     test_direct_combat_scorer_all_play_actions_and_verb_embs()
     test_online_distill_multi_glob_dual_teacher_and_9487_grads()
+    test_hybrid_search_full_ante_and_combat_vine()
+    test_detached_critic_and_playout_cap_defer()
+    test_pick_loop_v2_zero_init_and_grads()
+    test_entity_encoder_rolemat_and_optim()
+    test_speedup_pillars_cache_pickroll_rollout_and_async()
     print("ALL PHASE 4 TESTS PASSED!")

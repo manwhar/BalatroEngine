@@ -153,6 +153,8 @@ class AuxiliaryHeads(nn.Module):
         *,
         ret_surv: torch.Tensor | None = None,
         cur_ante: torch.Tensor | None = None,
+        dlr_denom: float | None = None,
+        surv_denom: float | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Computes combined auxiliary loss and scalar logging breakdown."""
         logit_win, logit_ante, pred_dlr = preds[0], preds[1], preds[2]
@@ -172,7 +174,10 @@ class AuxiliaryHeads(nn.Module):
         else:
             win_bce = win_vec.mean()
             ante_bce = ante_vec.mean()
-            dlr_l1 = (dlr_vec * mask_f).sum() / mask_f.sum().clamp(min=1.0)
+            if dlr_denom is not None:
+                dlr_l1 = (dlr_vec * mask_f).sum() / max(1e-6, float(dlr_denom))
+            else:
+                dlr_l1 = (dlr_vec * mask_f).sum() / mask_f.sum().clamp(min=1.0)
         total = win_bce + ante_bce + 0.25 * dlr_l1
         metrics = {
             "aux_win_bce": float(win_bce.detach().item()),
@@ -189,7 +194,10 @@ class AuxiliaryHeads(nn.Module):
             surv_vec = F.binary_cross_entropy_with_logits(
                 surv_logits.float(), ret_surv.float().clamp(0.0, 1.0), reduction="none"
             )
-            surv_bce = (surv_vec * active).sum() / active.sum().clamp(min=1.0)
+            if weights is None and surv_denom is not None:
+                surv_bce = (surv_vec * active).sum() / max(1e-6, float(surv_denom))
+            else:
+                surv_bce = (surv_vec * active).sum() / active.sum().clamp(min=1.0)
             total = total + 0.30 * surv_bce
             metrics["aux_surv_bce"] = float(surv_bce.detach().item())
         return total, metrics
@@ -340,5 +348,218 @@ class CrossFittedCriticEnsemble(nn.Module):
             v_oof = self.aggregate_oof(self.values_from_logits(fold_logits), seed_folds).clamp(0.0, 1.0)
             oof_brier = float(((v_oof - targets.float()) ** 2).mean().item())
         return loss_t, oof_brier
+
+
+DETACHED_CTX_GROUPS: tuple[str, ...] = (
+    "scalars",
+    "counts",
+    "macro_ctx",
+    "tactical_ctx",
+    "shop_cap_ctx",
+    "shop_econ_ctx",
+    "run_history_ctx",
+)
+
+
+def extract_ctx_slices(groups: list[tuple[str, int, int, int]]) -> list[tuple[str, int, int]]:
+    """Returns `(name, start, length)` slices for `DETACHED_CTX_GROUPS` from `obs_layout()`."""
+    by_name = {str(g[0]): (int(g[1]), int(g[2]) * int(g[3])) for g in groups}
+    return [(k, by_name[k][0], by_name[k][1]) for k in DETACHED_CTX_GROUPS if k in by_name]
+
+
+class DetachedEnsembleCritic(nn.Module):
+    """Standalone E-fold LayerNorm+SiLU HL-Gauss critic operating on `ro.detach()` + raw macro scalars.
+
+    Eliminates the in-sample `ro_base` leak in `CrossFittedCriticEnsemble` and gives explicit
+    access to uncompressed economy, deck-stat, blind, and run-history context vectors.
+    """
+
+    def __init__(
+        self,
+        d_ro: int,
+        ctx_slices: list[tuple[str, int, int]],
+        *,
+        n_folds: int = 5,
+        hidden: int = 256,
+        dropout: float = 0.10,
+        critic_type: str = "hl_gauss_pwin",
+    ) -> None:
+        super().__init__()
+        self.d_ro = int(d_ro)
+        self.ctx_slices = [(str(n), int(s), int(w)) for n, s, w in ctx_slices]
+        self.d_ctx = sum(w for _, _, w in self.ctx_slices)
+        self.n_folds = max(2, int(n_folds))
+        self.hidden = int(hidden)
+        self.dropout = float(dropout)
+        self.critic_type = str(critic_type)
+        d_in = self.d_ro + self.d_ctx
+        self.ro_norm = nn.LayerNorm(self.d_ro)
+        self.ctx_norm = nn.LayerNorm(self.d_ctx) if self.d_ctx > 0 else nn.Identity()
+
+        proto_head = make_hl_gauss_head(self.hidden, critic_type=self.critic_type)
+        self.n_bins = int(proto_head.n_bins)
+        self.v_min = float(proto_head.v_min)
+        self.v_max = float(proto_head.v_max)
+        self.sigma = float(proto_head.sigma)
+        self.register_buffer("edges", proto_head.edges.clone(), persistent=False)
+        self.register_buffer("centers", proto_head.centers.clone(), persistent=False)
+        self.register_buffer("bin_values", proto_head.bin_values.clone(), persistent=False)
+
+        self.folds = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Linear(d_in, self.hidden),
+                    nn.LayerNorm(self.hidden),
+                    nn.SiLU(),
+                    nn.Dropout(self.dropout),
+                    nn.Linear(self.hidden, self.hidden),
+                    nn.LayerNorm(self.hidden),
+                    nn.SiLU(),
+                    nn.Dropout(self.dropout),
+                    nn.Linear(self.hidden, self.n_bins),
+                )
+                for _ in range(self.n_folds)
+            ]
+        )
+
+    def extract_ctx(self, obs_t: torch.Tensor) -> torch.Tensor:
+        if self.d_ctx == 0:
+            return obs_t.new_zeros((obs_t.shape[0], 0), dtype=torch.float32)
+        parts = [obs_t[:, s : s + w].float() for _, s, w in self.ctx_slices]
+        return symlog(torch.cat(parts, dim=-1).clamp(-1e6, 1e6))
+
+    def _build_features(self, ro: torch.Tensor, obs_t: torch.Tensor | None = None, ctx: torch.Tensor | None = None) -> torch.Tensor:
+        r_f = self.ro_norm(ro.detach().float())
+        if self.d_ctx == 0:
+            return r_f
+        if ctx is None:
+            assert obs_t is not None, "Either obs_t or pre-extracted ctx must be provided."
+            ctx = self.extract_ctx(obs_t)
+        return torch.cat([r_f, self.ctx_norm(ctx.float())], dim=-1)
+
+    def forward_fold_logits(
+        self, ro: torch.Tensor, obs_t: torch.Tensor | None = None, ctx: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Returns `(B, E, n_bins)` logits across all independent ensemble folds."""
+        feat = self._build_features(ro, obs_t=obs_t, ctx=ctx)
+        return torch.stack([head(feat) for head in self.folds], dim=1)
+
+    def values_from_logits(self, fold_logits: torch.Tensor) -> torch.Tensor:
+        probs = F.softmax(fold_logits.float(), dim=-1)
+        bv = self.bin_values.to(device=fold_logits.device, dtype=torch.float32)
+        return (probs * bv[None, None, :]).sum(dim=-1)
+
+    def target_probs(self, targets: torch.Tensor) -> torch.Tensor:
+        y = targets.float().clamp(self.v_min, self.v_max)
+        edges = self.edges.to(device=y.device, dtype=torch.float32)
+        denom = math.sqrt(2.0) * self.sigma
+        cdf = 0.5 * (1.0 + torch.erf((edges[None, :] - y[:, None]) / denom))
+        probs = (cdf[:, 1:] - cdf[:, :-1]).clamp(min=0.0)
+        return probs / probs.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+
+    def _oof_mask(self, bsz: int, device: torch.device, seed_folds: torch.Tensor | None) -> torch.Tensor:
+        if seed_folds is None or self.n_folds < 2:
+            return torch.ones((bsz, self.n_folds), device=device, dtype=torch.float32)
+        e_idx = torch.arange(self.n_folds, device=device, dtype=seed_folds.dtype)
+        oof = (seed_folds[:, None] % self.n_folds) != e_idx[None, :]
+        oof = torch.where(seed_folds[:, None] < 0, torch.ones_like(oof), oof)
+        return oof.float()
+
+    @torch.no_grad()
+    def predict_oof(
+        self,
+        ro: torch.Tensor,
+        obs_t: torch.Tensor | None = None,
+        *,
+        ctx: torch.Tensor | None = None,
+        seed_folds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        vals = self.values_from_logits(self.forward_fold_logits(ro, obs_t=obs_t, ctx=ctx))
+        w = self._oof_mask(vals.shape[0], vals.device, seed_folds)
+        return (vals * w).sum(dim=1) / w.sum(dim=1).clamp(min=1.0)
+
+    @torch.no_grad()
+    def predict_lcb(
+        self,
+        ro: torch.Tensor,
+        obs_t: torch.Tensor | None = None,
+        *,
+        ctx: torch.Tensor | None = None,
+        seed_folds: torch.Tensor | None = None,
+        lcb_beta: float = 0.5,
+    ) -> torch.Tensor:
+        vals = self.values_from_logits(self.forward_fold_logits(ro, obs_t=obs_t, ctx=ctx)).float()
+        w = self._oof_mask(vals.shape[0], vals.device, seed_folds)
+        cnt = w.sum(dim=1, keepdim=True).clamp(min=1.0)
+        mu = (vals * w).sum(dim=1, keepdim=True) / cnt
+        var = (((vals - mu) ** 2) * w).sum(dim=1, keepdim=True) / cnt
+        mu_s = mu.squeeze(1)
+        std = var.clamp(min=0.0).sqrt().squeeze(1)
+        beta = float(lcb_beta)
+        return (mu_s - beta * std).clamp(0.0, 1.0) if beta != 0.0 else mu_s.clamp(0.0, 1.0)
+
+    def loss_hl_gauss(
+        self,
+        fold_logits: torch.Tensor,
+        targets: torch.Tensor,
+        seed_folds: torch.Tensor,
+        weights: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, float]:
+        tgt_probs = self.target_probs(targets.float())
+        log_p = F.log_softmax(fold_logits.float(), dim=-1)
+        ce_be = -(tgt_probs[:, None, :] * log_p).sum(dim=-1)
+        oof_f = self._oof_mask(fold_logits.shape[0], fold_logits.device, seed_folds)
+        per_sample = (ce_be * oof_f).sum(dim=1) / oof_f.sum(dim=1).clamp(min=1.0)
+        if weights is not None:
+            w = weights.float()
+            loss_t = (per_sample * w).sum() / w.sum().clamp(min=1e-6)
+        else:
+            loss_t = per_sample.mean()
+        with torch.no_grad():
+            vals = self.values_from_logits(fold_logits)
+            v_oof = ((vals * oof_f).sum(dim=1) / oof_f.sum(dim=1).clamp(min=1.0)).clamp(0.0, 1.0)
+            oof_brier = float(((v_oof - targets.float()) ** 2).mean().item())
+        return loss_t, oof_brier
+
+
+def save_detached_critic(path: str | Path, critic: DetachedEnsembleCritic, meta: dict | None = None) -> None:
+    from pathlib import Path as _Path
+
+    p = _Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "kind": "detached_ensemble_critic",
+            "config": {
+                "d_ro": critic.d_ro,
+                "ctx_slices": critic.ctx_slices,
+                "n_folds": critic.n_folds,
+                "hidden": critic.hidden,
+                "dropout": critic.dropout,
+                "critic_type": critic.critic_type,
+            },
+            "state_dict": critic.state_dict(),
+            "meta": dict(meta or {}),
+        },
+        p,
+    )
+
+
+def load_detached_critic(path: str | Path, device: torch.device | str = "cpu") -> DetachedEnsembleCritic:
+    ck = torch.load(path, map_location=device, weights_only=False)
+    cfg = ck["config"]
+    critic = DetachedEnsembleCritic(
+        d_ro=int(cfg["d_ro"]),
+        ctx_slices=list(cfg["ctx_slices"]),
+        n_folds=int(cfg["n_folds"]),
+        hidden=int(cfg["hidden"]),
+        dropout=float(cfg.get("dropout", 0.10)),
+        critic_type=str(cfg.get("critic_type", "hl_gauss_pwin")),
+    ).to(device)
+    critic.load_state_dict(ck["state_dict"])
+    critic.eval()
+    critic.requires_grad_(False)
+    return critic
+
 
 

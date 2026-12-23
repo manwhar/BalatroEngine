@@ -79,10 +79,27 @@ def predict_pwin_tensor(
     seed_folds: torch.Tensor | None = None,
     critic_fold_models: Sequence[Any] | None = None,
     lcb_beta: float = 0.0,
+    detached_critic: Any | None = None,
 ) -> torch.Tensor:
     """Evaluates `[0, 1]` `P(win)` cleanly across scalar, HL-Gauss, and P(win)-critic / OOF / LCB models."""
     use_amp = bool(amp and obs_t.device.type == "cuda")
     beta = float(lcb_beta)
+    eff_dc = detached_critic if detached_critic is not None else getattr(model, "_detached_critic", None)
+    if eff_dc is not None:
+        dc_blend = float(getattr(model, "_detached_critic_blend", 1.0))
+        has_folds = getattr(model, "critic_folds", None) is not None
+        with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
+            out = model(obs_t, extra=True, return_folds=(dc_blend < 1.0 and has_folds))
+            ro = out[3][:, 0].float()
+            dc_v = eff_dc.predict_lcb(ro, obs_t, seed_folds=seed_folds, lcb_beta=beta)
+            if dc_blend < 1.0:
+                if has_folds and len(out) > 6 and out[6] is not None:
+                    vf = model.critic_folds.values_from_logits(out[6])
+                    base_v = model.critic_folds.aggregate_lcb(vf, seed_folds, lcb_beta=beta)
+                else:
+                    base_v = out[1].float()
+                return (dc_blend * dc_v + (1.0 - dc_blend) * base_v.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        return dc_v.clamp(0.0, 1.0)
     if critic_fold_models:
         if len(critic_fold_models) == 1:
             fm0 = critic_fold_models[0]

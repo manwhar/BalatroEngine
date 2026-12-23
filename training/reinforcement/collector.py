@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 from pathlib import Path
@@ -87,7 +88,12 @@ class RolloutCollector:
         full_combat: bool = False,
         combat_weights_estimator=None,
         mask_solver_actor: bool = True,
+        fast_guard: bool = False,
+        macro_temp: float = 1.0,
+        crn_dapo: bool = False,
+        dapo_drop_zero_frac: float = 0.0,
     ) -> None:
+        del fast_guard, macro_temp, crn_dapo, dapo_drop_zero_frac
         self.env = env
         self.net = net
         self.dev = dev
@@ -230,17 +236,17 @@ class RolloutCollector:
         hd_info = gmap.get("hand")
         tags_info = gmap.get("tags")
 
+        prn = getattr(self.net, "pick_roll_nomask", None)
         for t in range(T):
-            finite_ok = finite_ok & torch.isfinite(x).all()
             a, lp, v, pk, sp, pm = model.act(
-                x, mask, spec_t, hctx_t, hctx_np, amp=self.amp, pick_fn=self.net.pick_roll
+                x, mask, spec_t, hctx_t, hctx_np, amp=self.amp, pick_fn=self.net.pick_roll, pick_roll_nomask=prn
             )
 
             # Optional tag-targeted SKIP_BLIND exploration on Ante 1-3 strong tags (and Ante 4-7 with Double Tags)
             pre_mask_np = self.info["action_mask"]
             pre_obs_np = self.env.obs_buffer
-            has_bp_bs = np.zeros(len(pre_obs_np), dtype=bool)
-            if jk_info is not None:
+            has_bp_bs = None
+            if self.toggle_cost > 0.0 and jk_info is not None:
                 jk_off, jk_r, jk_c = jk_info
                 j_blk = pre_obs_np[:, jk_off : jk_off + jk_r * jk_c].reshape(len(pre_obs_np), jk_r, jk_c)
                 j_cids = np.rint(j_blk[:, :, 1]).astype(np.int32)
@@ -331,10 +337,10 @@ class RolloutCollector:
             apk = torch.cat([a[:, None], pk], dim=1).cpu().numpy()
             a_np = apk[:, 0]
             pk_np = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
-            exec_a_np = np.ascontiguousarray(a_np, dtype=np.int32)
-            exec_pk_np = pk_np.copy()
-            actor_mask_np = np.ones(len(a_np), dtype=bool)
             if self.combat_solver:
+                exec_a_np = np.ascontiguousarray(a_np, dtype=np.int32)
+                exec_pk_np = pk_np.copy()
+                actor_mask_np = np.ones(len(a_np), dtype=bool)
                 w_np = (
                     self.combat_weights_estimator.get_weights(pre_obs_np, self.o["selection"], x)
                     if self.combat_weights_estimator is not None
@@ -356,12 +362,19 @@ class RolloutCollector:
                         actor_mask_np = (~overrode) & (~(st_sel & is_combat_act))
                     else:
                         actor_mask_np = ~overrode
-            actor_active_steps += int(actor_mask_np.sum())
+                actor_active_steps += int(actor_mask_np.sum())
+                am_t = torch.from_numpy(actor_mask_np).to(self.dev, non_blocking=True)
+            else:
+                exec_a_np = np.ascontiguousarray(a_np, dtype=np.int32)
+                exec_pk_np = pk_np
+                actor_active_steps += len(a_np)
+                am_t = None
 
-            is_pool_t = torch.from_numpy(self.curriculum.cur_is_pool_mask).to(self.dev, non_blocking=True)
-            ante_t = torch.from_numpy(self.cur_ante).to(self.dev, non_blocking=True)
-            am_t = torch.from_numpy(actor_mask_np).to(self.dev, non_blocking=True) if self.combat_solver else None
-            buf.store_step(t, x, mask, a, lp, v, pk, sp, pm, is_pool_t, ante_t, behav_lp=behav_lp, actor_mask=am_t)
+            buf.store_step(
+                t, x, mask, a, lp, v, pk, sp, pm,
+                self.curriculum.cur_is_pool_mask, self.cur_ante,
+                behav_lp=behav_lp, actor_mask=am_t,
+            )
 
             if bs_can_skip.any():
                 skip_blinds += int((exec_a_np == _SKIP_BLIND_ID).sum())
@@ -429,7 +442,7 @@ class RolloutCollector:
                 ).astype(np.float32)
             if self.toggle_cost > 0.0:
                 is_ro = (a_np == _REORDER_JOKERS_ID)
-                if "reorder_unneeded" in info:
+                if "reorder_unneeded" in info and has_bp_bs is not None:
                     ro_unneeded = info["reorder_unneeded"].astype(bool)
                     # Exempt genuine (moved & meaningful) Blueprint/Brainstorm swaps from toggle_cost
                     charge_ro = is_ro & (~(has_bp_bs & (~ro_unneeded)))
@@ -477,7 +490,9 @@ class RolloutCollector:
             x, mask, spec_t, hctx_t, hctx_np = self.inputs = self._build_inputs(o, info)
             self.o, self.info = o, info
 
-        if not bool((finite_ok & torch.isfinite(x).all()).item()):
+        buf.flush_outcomes_to_gpu()
+        # Single end-of-rollout non-finite check (avoids 64 GPU->CPU syncs inside the inner loop).
+        if not bool((torch.isfinite(buf.x).all() & torch.isfinite(x).all()).item()):
             for t in range(T):
                 if not bool(torch.isfinite(buf.x[t]).all().item()):
                     self._raise_nonfinite(buf.x[t], update)
@@ -501,4 +516,386 @@ class RolloutCollector:
             "skip_rate": float(skip_blinds / skip_opps) if skip_opps > 0 else 0.0,
             "solver_override_share": float(solver_overrides / denom),
             "actor_active_share": float(actor_active_steps / denom),
+        }
+
+
+class DoubleBufferedRolloutCollector:
+    """Overlaps CPU Rust `env.step()` on half A with GPU `model.act()` on half B (100% exact on-policy).
+
+    Uses two `E // 2` `BalatroVecEnv` halves and a single-worker `ThreadPoolExecutor(max_workers=1)` so
+    the two Rust pools never contend for CPU threads while overlapping completely with GPU inference.
+    """
+
+    def __init__(
+        self,
+        envs: tuple[BalatroVecEnv, BalatroVecEnv],
+        net,
+        dev: torch.device,
+        curricula: tuple[TaskCurriculum, TaskCurriculum],
+        *,
+        amp: bool = True,
+        seed: int = 0,
+        log_dir: Path | None = None,
+        dynamic_reward_shaping: bool = False,
+        reward_blind: float = 1.0,
+        reward_win: float = 1.0,
+        reward_lose: float = 0.0,
+        toggle_cost: float = 0.0,
+        unneeded_reorder_penalty: float = 0.0,
+        lethal_generic_play_penalty: float = 0.0,
+        skip_explore_prob: float = 0.0,
+    ) -> None:
+        self.envs = envs
+        self.curricula = curricula
+        self.net = net
+        self.dev = dev
+        self.amp = bool(amp and dev.type == "cuda")
+        self.log_dir = log_dir
+        self.dynamic_reward_shaping = bool(dynamic_reward_shaping)
+        self.reward_blind = float(reward_blind)
+        self.reward_win = float(reward_win)
+        self.reward_lose = float(reward_lose)
+        self.toggle_cost = float(toggle_cost)
+        self.unneeded_reorder_penalty = float(unneeded_reorder_penalty)
+        self.lethal_generic_play_penalty = float(lethal_generic_play_penalty)
+        self.skip_explore_prob = float(skip_explore_prob)
+        self.n_half = envs[0].n
+        assert envs[1].n == self.n_half
+        self.slices = (slice(0, self.n_half), slice(self.n_half, 2 * self.n_half))
+        self.seed_rngs = (
+            np.random.default_rng(int(seed) + 999_983),
+            np.random.default_rng(int(seed) + 1_999_983),
+        )
+        self._gmap: dict[str, tuple[int, int, int]] = dict(getattr(net.model, "g", {}))
+
+        # Bind pinned staging buffers directly to each env half
+        self._pins: list[tuple[torch.Tensor, ...]] = []
+        if dev.type == "cuda":
+            for env in envs:
+                op = torch.zeros(env._obs.shape, dtype=torch.float32, pin_memory=True)
+                sp = torch.zeros(env._sel.shape, dtype=torch.float32, pin_memory=True)
+                mp = torch.zeros(env._masks.shape, dtype=torch.uint8, pin_memory=True)
+                spp = torch.zeros(env._specs.shape, dtype=torch.int32, pin_memory=True)
+                hp = torch.zeros(env._hctx.shape, dtype=torch.int32, pin_memory=True)
+                env._obs = op.numpy()
+                env._sel = sp.numpy()
+                env._masks = mp.numpy()
+                env._specs = spp.numpy()
+                env._hctx = hp.numpy()
+                self._pins.append((op, sp, mp, spp, hp))
+
+        self.prev_round = [np.zeros(self.n_half, dtype=np.int32) for _ in range(2)]
+        self.cur_ante = [np.ones(self.n_half, dtype=np.int32) for _ in range(2)]
+        self.ep_won_seen = [np.zeros(self.n_half, dtype=bool) for _ in range(2)]
+        self.ep_blinds = [np.zeros(self.n_half, dtype=np.int32) for _ in range(2)]
+        self.ep_ret = [np.zeros(self.n_half, dtype=np.float32) for _ in range(2)]
+        self.completed_blinds: list[int] = []
+        self.completed_returns: list[float] = []
+        self.os: list[dict[str, np.ndarray]] = [{}, {}]
+        self.infos: list[dict[str, Any]] = [{}, {}]
+        self.inputs: list[tuple[Any, ...]] = [(), ()]
+        self._last_x: torch.Tensor | None = None
+        self._exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="balatro_env")
+
+    def close(self) -> None:
+        self._exec.shutdown(wait=True)
+        for env in self.envs:
+            try:
+                env.close()
+            except Exception:
+                pass
+
+    def _build_inputs(self, h: int, o: dict[str, np.ndarray], info: dict[str, Any]) -> tuple[Any, ...]:
+        env = self.envs[h]
+        if self._pins:
+            op, sp, mp, spp, hp = self._pins[h]
+            b = op.to(self.dev, non_blocking=True)
+            sel = sp.to(self.dev, non_blocking=True)
+            mask = mp.to(self.dev, non_blocking=True).bool()
+            spec_t = spp.to(self.dev, non_blocking=True).long()
+            hctx_t = hp.to(self.dev, non_blocking=True)
+            hctx_np = env._hctx
+        else:
+            b = torch.from_numpy(env.obs_buffer).to(self.dev, non_blocking=True)
+            sel = torch.from_numpy(o["selection"]).to(self.dev, non_blocking=True)
+            mask = torch.from_numpy(info["action_mask"]).to(self.dev, non_blocking=True).bool()
+            spec_t = torch.from_numpy(env._specs).to(self.dev, non_blocking=True).long()
+            hctx_t = torch.from_numpy(env._hctx).to(self.dev, non_blocking=True)
+            hctx_np = env._hctx
+        return torch.cat([b, sel], dim=1), mask, spec_t, hctx_t, hctx_np
+
+    def reset(self) -> None:
+        for h in range(2):
+            self.curricula[h].start()
+            seeds = self.curricula[h].random_seeds(self.seed_rngs[h])
+            o, info = self.envs[h].reset(seeds=seeds)
+            self.cur_ante[h][:] = np.array([m.start_ante for m in self.curricula[h].cur], dtype=np.int32)
+            self.curricula[h].after_reset()
+            self.prev_round[h].fill(0)
+            self.ep_won_seen[h].fill(False)
+            self.ep_blinds[h].fill(0)
+            self.ep_ret[h].fill(0.0)
+            self.os[h], self.infos[h] = o, info
+            self.inputs[h] = self._build_inputs(h, o, info)
+        self._last_x = torch.cat([self.inputs[0][0], self.inputs[1][0]], dim=0)
+
+    @property
+    def last_x(self) -> torch.Tensor:
+        if self._last_x is None:
+            self._last_x = torch.cat([self.inputs[0][0], self.inputs[1][0]], dim=0)
+        return self._last_x
+
+    def set_reward_blind(self, value: float) -> None:
+        self.reward_blind = float(value)
+
+    def set_start_frac(self, value: float) -> None:
+        for cur in self.curricula:
+            cur.set_start_frac(value)
+
+    def rolling_stats(self) -> dict[str, Any]:
+        from collections import deque
+        from .config import STAKE_NAMES
+
+        c0, c1 = self.curricula
+        fresh = list(c0.fresh_recent) + list(c1.fresh_recent)
+        pool = list(c0.pool_recent) + list(c1.pool_recent)
+        nf = len(fresh)
+        np_ = len(pool)
+        fw = sum(w for w, _, _, _ in fresh)
+        fa = sum(a for _, a, _, _ in fresh)
+        gold = [(w, a) for w, a, _, st in fresh if st == 8]
+        ng = len(gold)
+        pw = sum(w for w, _, _ in pool)
+        pa = sum(a for _, a, _ in pool)
+        pgain = sum(max(0, a - sa) for _, a, sa in pool)
+        tot_f = c0.total_fresh_games + c1.total_fresh_games
+        tot_p = c0.total_pool_games + c1.total_pool_games
+        deck_wr: dict[str, float] = {}
+        for d in c0.deck_recent:
+            vals = list(c0.deck_recent[d]) + list(c1.deck_recent[d])
+            if vals:
+                deck_wr[d] = sum(vals) / len(vals)
+        stake_wr = {}
+        stake_shares = {}
+        for s in range(1, 9):
+            sv = list(c0.stake_recent[s]) + list(c1.stake_recent[s])
+            if sv:
+                stake_wr[STAKE_NAMES[s - 1]] = sum(sv) / len(sv)
+            stake_shares[STAKE_NAMES[s - 1]] = (c0.stake_games_total[s] + c1.stake_games_total[s]) / max(1, tot_f)
+        tot_rec = nf + np_
+        return {
+            "win_fresh": (fw / nf) if nf > 0 else float("nan"),
+            "win_fresh_gold": (sum(w for w, _ in gold) / ng) if ng > 0 else float("nan"),
+            "ante_fresh": (fa / nf) if nf > 0 else float("nan"),
+            "ante_fresh_gold": (sum(a for _, a in gold) / ng) if ng > 0 else float("nan"),
+            "win_pool": (pw / np_) if np_ > 0 else float("nan"),
+            "ante_pool": (pa / np_) if np_ > 0 else float("nan"),
+            "ante_gain_pool": (pgain / np_) if np_ > 0 else float("nan"),
+            "start_share": (np_ / tot_rec) if tot_rec > 0 else float(c0.start_frac),
+            "fresh_games_total": tot_f,
+            "pool_games_total": tot_p,
+            "deck_win_rates": deck_wr,
+            "stake_win_rates": stake_wr,
+            "stake_shares": stake_shares,
+        }
+
+    def collect(self, buf: RolloutBuffer, T: int, update: int) -> dict[str, float]:
+        model = self.net.model
+        model.eval()
+        prn = getattr(self.net, "pick_roll_nomask", None)
+
+        illegal = dead_ends = softlocks = reorder_unneeded = 0
+        lethal_generic_misses = skip_blinds = skip_opps = blinds_step = games = 0
+        act_play = act_disc = act_shop = act_jmove = total_actions = 0
+        self.completed_blinds.clear()
+        self.completed_returns.clear()
+
+        gmap = self._gmap
+        tc_off = gmap["tactical_ctx"][0] if "tactical_ctx" in gmap else -1
+        pp_info = gmap.get("play_preview")
+        sc_off = gmap["scalars"][0] if "scalars" in gmap else -1
+        jk_info = gmap.get("jokers")
+        hd_info = gmap.get("hand")
+
+        futs: list[Any] = [None, None]
+        pending_meta: list[tuple[int, np.ndarray, np.ndarray | None, np.ndarray | None] | None] = [None, None]
+
+        def _finish_half(h: int) -> None:
+            nonlocal illegal, dead_ends, softlocks, reorder_unneeded, blinds_step, games
+            fut = futs[h]
+            if fut is None:
+                return
+            o, r, term, trunc, info = fut.result()
+            futs[h] = None
+            pm_h = pending_meta[h]
+            assert pm_h is not None
+            t_prev, a_np_prev, has_bp_prev, lethal_prev = pm_h
+            pending_meta[h] = None
+
+            done = term | trunc
+            illegal += int(info["illegal"].sum())
+            dead_ends += int(info["dead_end"].sum())
+            softlocks += int(info["softlocks_avoided"].sum())
+            if "reorder_unneeded" in info:
+                reorder_unneeded += int(info["reorder_unneeded"].sum())
+            now_won = (info["won"].astype(bool) | (info["ante"] > 8)) & (~self.ep_won_seen[h])
+            if self.dynamic_reward_shaping:
+                now_lost = done & (~info["won"].astype(bool)) & (~self.ep_won_seen[h])
+                r = (
+                    r * np.float32(self.reward_blind)
+                    + now_won.astype(np.float32) * np.float32(self.reward_win)
+                    + now_lost.astype(np.float32) * np.float32(self.reward_lose)
+                ).astype(np.float32)
+            if self.toggle_cost > 0.0:
+                is_ro = a_np_prev == _REORDER_JOKERS_ID
+                if "reorder_unneeded" in info and has_bp_prev is not None:
+                    ro_unneeded = info["reorder_unneeded"].astype(bool)
+                    charge_ro = is_ro & (~(has_bp_prev & (~ro_unneeded)))
+                else:
+                    charge_ro = is_ro
+                r = (r - np.float32(self.toggle_cost) * charge_ro.astype(np.float32)).astype(np.float32)
+            if self.unneeded_reorder_penalty > 0.0 and "reorder_unneeded" in info:
+                r = (r - np.float32(self.unneeded_reorder_penalty) * info["reorder_unneeded"].astype(np.float32)).astype(np.float32)
+            if lethal_prev is not None:
+                r = (r - np.float32(self.lethal_generic_play_penalty) * lethal_prev).astype(np.float32)
+
+            delta_b = np.maximum(0, info["round"] - self.prev_round[h])
+            blinds_step += int(delta_b.sum())
+            self.ep_blinds[h] += delta_b
+            self.ep_ret[h] += r
+            self.prev_round[h] = np.where(done, 0, info["round"])
+            done_idx = np.flatnonzero(done)
+            for i in done_idx:
+                won = bool(info["won"][i])
+                end_ante = int(info["ante"][i])
+                self.curricula[h].game_over(i, won, end_ante)
+                self.completed_blinds.append(int(self.ep_blinds[h][i]))
+                self.completed_returns.append(float(self.ep_ret[h][i]))
+                self.ep_blinds[h][i] = 0
+                self.ep_ret[h][i] = 0.0
+
+            sl = self.slices[h]
+            buf.stage_outcome_slice(t_prev, sl, r, done.astype(np.float32))
+            if buf.track_aux:
+                done_win = done | now_won
+                ante_up = ((~done) & (info["ante"] > self.cur_ante[h])) | now_won
+                done_ante = done | ante_up
+                dlr_f = info["dollars"].astype(np.float32)
+                dlr_sym = np.sign(dlr_f) * np.log1p(np.abs(dlr_f))
+                buf.stage_aux_slice(t_prev, sl, now_won.astype(np.float32), done_win.astype(np.float32), ante_up.astype(np.float32), done_ante.astype(np.float32), dlr_sym)
+            self.ep_won_seen[h] = np.where(done, False, self.ep_won_seen[h] | now_won)
+            games += len(done_idx)
+            next_antes = np.maximum(1, info["ante"].astype(np.int32))
+            for i in done_idx:
+                next_antes[i] = self.curricula[h].cur[i].start_ante
+            self.cur_ante[h][:] = next_antes
+            self.os[h], self.infos[h] = o, info
+            self.inputs[h] = self._build_inputs(h, o, info)
+
+        try:
+            for t in range(T):
+                for h in range(2):
+                    _finish_half(h)
+                    x, mask, spec_t, hctx_t, hctx_np = self.inputs[h]
+                    a, lp, v, pk, sp, pm = model.act(
+                        x, mask, spec_t, hctx_t, hctx_np, amp=self.amp, pick_fn=self.net.pick_roll, pick_roll_nomask=prn
+                    )
+                    pre_mask_np = self.infos[h]["action_mask"]
+                    pre_obs_np = self.envs[h].obs_buffer
+                    has_bp_bs = None
+                    if self.toggle_cost > 0.0 and jk_info is not None:
+                        jk_off, jk_r, jk_c = jk_info
+                        j_blk = pre_obs_np[:, jk_off : jk_off + jk_r * jk_c].reshape(len(pre_obs_np), jk_r, jk_c)
+                        j_cids = np.rint(j_blk[:, :, 1]).astype(np.int32)
+                        j_alive = (j_blk[:, :, 0] > 0.5) & (j_blk[:, :, 6] < 0.5)
+                        has_bp_bs = (j_alive & ((j_cids == _BP_CID) | (j_cids == _BS_CID))).any(axis=1)
+
+                    bs_can_skip = pre_mask_np[:, _SKIP_BLIND_ID] & pre_mask_np[:, _SELECT_BLIND_ID]
+                    if bs_can_skip.any():
+                        skip_opps += int(bs_can_skip.sum())
+
+                    apk = torch.cat([a[:, None], pk], dim=1).cpu().numpy()
+                    a_np = np.ascontiguousarray(apk[:, 0], dtype=np.int32)
+                    pk_np = np.ascontiguousarray(apk[:, 1:], dtype=np.int32)
+                    if bs_can_skip.any():
+                        skip_blinds += int((a_np == _SKIP_BLIND_ID).sum())
+
+                    lethal_pen_mask = None
+                    if self.lethal_generic_play_penalty > 0.0 and tc_off >= 0 and pp_info is not None:
+                        suspect = (a_np == _PLAY_ID) & (pre_obs_np[:, tc_off] > 0.5)
+                        if suspect.any():
+                            pp_off, pp_r, pp_c = pp_info
+                            lethal_pen_mask = np.zeros(len(a_np), dtype=np.float32)
+                            for i in np.flatnonzero(suspect):
+                                row = pre_obs_np[i]
+                                pp = row[pp_off : pp_off + pp_r * pp_c].reshape(pp_r, pp_c)
+                                if any(pp[ht, 3] > 0.5 and bool(pre_mask_np[i, _PLAY_HAND_IDS[ht]]) for ht in range(12)):
+                                    lethal_pen_mask[i] = 1.0
+                                    lethal_generic_misses += 1
+
+                    # Store GPU slice (stream-ordered; obs_pin[h] transfer completed during apk.cpu() sync above)
+                    sl = self.slices[h]
+                    buf.x[t, sl].copy_(x if buf.buf_dev == x.device else x.to(buf.buf_dev, non_blocking=True))
+                    buf.m[t, sl] = mask
+                    buf.a[t, sl] = a
+                    buf.lp[t, sl] = lp
+                    buf.behav_lp[t, sl] = lp
+                    buf.v[t, sl] = v
+                    buf.pk[t, sl] = pk
+                    buf.sp[t, sl] = sp
+                    buf.pm[t, sl] = pm
+                    buf.actor_mask[t, sl].fill_(True)
+                    buf.stage_step_meta_slice(t, sl, self.curricula[h].cur_is_pool_mask, self.cur_ante[h])
+
+                    total_actions += len(a_np)
+                    cats = np.bincount(_ACTION_CAT[a_np], minlength=5)
+                    act_play += int(cats[1])
+                    act_disc += int(cats[2])
+                    act_jmove += int(cats[3])
+                    act_shop += int(cats[4])
+
+                    rseeds = self.curricula[h].random_seeds(self.seed_rngs[h])
+                    pending_meta[h] = (t, a_np, has_bp_bs, lethal_pen_mask)
+                    futs[h] = self._exec.submit(self.envs[h].step, a_np, pk_np, reset_seeds=rseeds)
+
+            # Drain final step of both halves
+            _finish_half(0)
+            _finish_half(1)
+        except Exception:
+            for h in range(2):
+                if futs[h] is not None:
+                    try:
+                        futs[h].result()
+                    except Exception:
+                        pass
+            raise
+
+        self._last_x = torch.cat([self.inputs[0][0], self.inputs[1][0]], dim=0)
+        buf.flush_outcomes_to_gpu()
+        if not bool((torch.isfinite(buf.x).all() & torch.isfinite(self._last_x).all()).item()):
+            for t in range(T):
+                if not bool(torch.isfinite(buf.x[t]).all().item()):
+                    bad = ~np.isfinite(buf.x[t].detach().cpu().numpy())
+                    rows = np.flatnonzero(bad.any(1))
+                    raise RuntimeError(f"Non-finite obs features at update {update}: env={int(rows[0]) if rows.size else -1}")
+            raise RuntimeError(f"Non-finite final obs features at update {update}")
+
+        denom = max(1, total_actions)
+        return {
+            "illegal": float(illegal),
+            "dead_ends": float(dead_ends),
+            "softlocks": float(softlocks),
+            "blinds": float(blinds_step),
+            "games": float(games),
+            "blinds_per_game": float(np.mean(self.completed_blinds)) if self.completed_blinds else float("nan"),
+            "mean_ep_return": float(np.mean(self.completed_returns)) if self.completed_returns else float("nan"),
+            "act_play_share": act_play / denom,
+            "act_disc_share": act_disc / denom,
+            "act_shop_share": act_shop / denom,
+            "act_jmove_share": act_jmove / denom,
+            "reorder_unneeded_share": reorder_unneeded / denom,
+            "lethal_generic_misses": float(lethal_generic_misses),
+            "skip_rate": float(skip_blinds / skip_opps) if skip_opps > 0 else 0.0,
+            "solver_override_share": 0.0,
+            "actor_active_share": 1.0,
         }

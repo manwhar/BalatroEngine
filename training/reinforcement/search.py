@@ -365,6 +365,7 @@ class BatchedSearchEngine:
         macro_explore_prob: float = 0.0,
         macro_vine_search: bool = False,
         macro_search_max_ante: int = 5,
+        macro_search_full_ante: int = 0,
         macro_search_arms: int = 4,
         macro_search_stage1_worlds: int = 8,
         macro_search_worlds: int = 24,
@@ -432,6 +433,7 @@ class BatchedSearchEngine:
         self.macro_explore_prob = float(np.clip(macro_explore_prob, 0.0, 0.5))
         self.macro_vine_search = bool(macro_vine_search)
         self.macro_search_max_ante = max(1, int(macro_search_max_ante))
+        self.macro_search_full_ante = max(0, int(macro_search_full_ante))
         self.macro_search_arms = max(2, int(macro_search_arms))
         self.macro_search_stage1_worlds = max(2, int(macro_search_stage1_worlds))
         self.macro_search_worlds = max(self.macro_search_stage1_worlds, int(macro_search_worlds))
@@ -2060,6 +2062,23 @@ class BatchedSearchEngine:
                     and self._macro_searches_per_game.get(gid_i, 0) >= self.macro_search_max_per_game
                 ):
                     mode = None
+                elif self.playout_cap_p < 1.0 and float(self.rng.random()) >= self.playout_cap_p:
+                    mode = None
+                    if self.macro_explore_prob > 0.0 and int(mask_np[i].sum()) > 1 and float(self.rng.random()) < self.macro_explore_prob:
+                        legal_ex = [int(a) for a in np.flatnonzero(mask_np[i]) if int(a) != ga and int(a) != _REORDER_ID]
+                        if legal_ex:
+                            if st_name == "BlindSelect" and _SKIP_BLIND_ID in legal_ex:
+                                alt_a = _SKIP_BLIND_ID
+                            else:
+                                p_ex = np.maximum(0.0, probs_np[i, legal_ex].astype(np.float64))
+                                if float(p_ex.sum()) > 0.0:
+                                    p_ex = 0.5 * (p_ex / float(p_ex.sum())) + 0.5 / len(legal_ex)
+                                    alt_a = int(self.rng.choice(legal_ex, p=p_ex))
+                                else:
+                                    alt_a = int(self.rng.choice(legal_ex))
+                            ga = alt_a
+                            greedy_a_np[i] = alt_a
+                            g_pk_np[i] = -1
                 elif defer_macro_vine:
                     results[i] = SearchResult(
                         action=-1,
@@ -2078,26 +2097,6 @@ class BatchedSearchEngine:
                 else:
                     self._last_macro_search_round[gid_i] = rnd_key
                     self._macro_searches_per_game[gid_i] = self._macro_searches_per_game.get(gid_i, 0) + 1
-
-            if mode == "macro_vine" and self.playout_cap_p < 1.0:
-                if float(self.rng.random()) >= self.playout_cap_p:
-                    mode = None
-                    if self.macro_explore_prob > 0.0 and int(mask_np[i].sum()) > 1 and float(self.rng.random()) < self.macro_explore_prob:
-                        legal_ex = [int(a) for a in np.flatnonzero(mask_np[i]) if int(a) != ga and int(a) != _REORDER_ID]
-                        if legal_ex:
-                            if st_name == "BlindSelect" and _SKIP_BLIND_ID in legal_ex:
-                                alt_a = _SKIP_BLIND_ID
-                            else:
-                                p_ex = np.maximum(0.0, probs_np[i, legal_ex].astype(np.float64))
-                                if float(p_ex.sum()) > 0.0:
-                                    p_ex = 0.5 * (p_ex / float(p_ex.sum())) + 0.5 / len(legal_ex)
-                                    alt_a = int(self.rng.choice(legal_ex, p=p_ex))
-                                else:
-                                    alt_a = int(self.rng.choice(legal_ex))
-                            ga = alt_a
-                            greedy_a_np[i] = alt_a
-                            if alt_a in {int(v) for v in spec_np[i, 0] if int(v) >= 0} if False else True:
-                                g_pk_np[i] = -1
 
             if mode is None:
                 p_vec = np.where(mask_np[i], probs_np[i], 0.0).astype(np.float32)
@@ -3447,6 +3446,13 @@ class BatchedSearchEngine:
             return root_cands, cand_seqs_list
         return root_cands
 
+    def _macro_target_ante(self, start_ante: int) -> int:
+        if self.macro_search_horizon_antes <= 0 or (
+            self.macro_search_full_ante > 0 and int(start_ante) >= self.macro_search_full_ante
+        ):
+            return 99
+        return int(start_ante) + self.macro_search_horizon_antes
+
     def _finalize_macro_vine_job(self, job: _MacroVineJob) -> SearchResult:
         cands = job.cands
         if not cands:
@@ -3517,6 +3523,8 @@ class BatchedSearchEngine:
             job.lp_row,
             float(cand_q[greedy_ci]) if greedy_ci < len(cand_q) else float(job.pwin_val),
             c_scale=self.c_scale,
+            chosen_action=(int(chosen.action) if overrode else -1),
+            greedy_action=int(job.ga),
         )
         pos_kl = job.mask_row & (pi_imp > 1e-12)
         kl_val = (
@@ -3549,7 +3557,7 @@ class BatchedSearchEngine:
             cand_count=len(cands),
             worlds_evaluated=sum(cand_n),
             top3_str=_format_top3(job.probs_row, job.mask_row),
-            note=f"macro_sh(H={self.macro_search_horizon_antes},A={len(cands)},W={w1}->{self.macro_search_worlds},{margin_info}) q={cand_q[best_ci]:.3f} (v={job.pwin_val:.3f})",
+            note=f"macro_sh(H={'full' if job.tgt_ante >= 99 else self.macro_search_horizon_antes},A={len(cands)},W={w1}->{self.macro_search_worlds},{margin_info}) q={cand_q[best_ci]:.3f} (v={job.pwin_val:.3f})",
             kl_prior=kl_val,
             distill_action=int(chosen.action),
             distill_picks=list(chosen.picks),
@@ -3660,7 +3668,7 @@ class BatchedSearchEngine:
                 else:
                     greedy_ci = next((ci for ci, c in enumerate(cands) if c.action == ga), 0) if cands else 0
                 start_ante = int(st_list[k][1])
-                tgt_ante = (start_ante + self.macro_search_horizon_antes) if self.macro_search_horizon_antes > 0 else 99
+                tgt_ante = self._macro_target_ante(start_ante)
 
                 self._mv_next_job_id += 1
                 jid = self._mv_next_job_id
@@ -3726,7 +3734,7 @@ class BatchedSearchEngine:
             self._mv_last_act = np.full(cap, -1, dtype=np.int32)
         vec = self._mv_vec
         w1 = min(self.macro_search_stage1_worlds, self.macro_search_worlds)
-        max_vine_steps = 450 if self.macro_search_horizon_antes == 0 else (140 * self.macro_search_horizon_antes)
+        hor_steps = 140 * max(1, self.macro_search_horizon_antes)
 
         completed: list[tuple[int, SearchResult]] = []
         pending_leaves: list[tuple[int, int, int, int, np.ndarray, np.ndarray]] = []
@@ -3947,7 +3955,10 @@ class BatchedSearchEngine:
                 self.total_rollout_steps += len(active_slots)
                 o, _, term, trunc, info = vec.step(a_np, pk_np)
                 sc_off_v = self._sc_off
-                statuses = vec.game_statuses() if (self.macro_search_horizon_antes > 0 and sc_off_v is None) else None
+                need_statuses = sc_off_v is None and any(
+                    m is not None and int(m[3]) < 99 for m in self._mv_slot_meta
+                )
+                statuses = vec.game_statuses() if need_statuses else None
                 obs_buf = vec.obs_buffer
 
                 for i in active_slots:
@@ -3955,6 +3966,7 @@ class BatchedSearchEngine:
                     assert sm is not None
                     sm[5] += 1
                     jid, ci_t, w_t, tgt_a, gid_t, steps_t = int(sm[0]), int(sm[1]), int(sm[2]), int(sm[3]), int(sm[4]), int(sm[5])
+                    max_vine_steps_t = 450 if tgt_a >= 99 else hor_steps
                     is_done = bool(term[i] or trunc[i])
                     if is_done:
                         won = bool(info["won"][i])
@@ -3963,7 +3975,7 @@ class BatchedSearchEngine:
                         self._mv_free_slots.append(i)
                         _on_world_done(jid, ci_t, w_t, 1.0 if won else 0.0)
                         continue
-                    if self.macro_search_horizon_antes > 0:
+                    if tgt_a < 99:
                         if sc_off_v is not None:
                             st_idx_i = int(np.argmax(obs_buf[i, sc_off_v : sc_off_v + 10]))
                             ante_s = int(round(float(obs_buf[i, sc_off_v + 10])))
@@ -3986,12 +3998,12 @@ class BatchedSearchEngine:
                             self._mv_free_slots.append(i)
                             _on_world_done(jid, ci_t, w_t, 0.0)
                             continue
-                        if (ante_s >= tgt_a and is_shop_s) or steps_t >= max_vine_steps:
+                        if (ante_s >= tgt_a and is_shop_s) or steps_t >= max_vine_steps_t:
                             pending_leaves.append((jid, ci_t, w_t, gid_t, obs_buf[i].copy(), o["selection"][i].copy()))
                             self._mv_slot_meta[i] = None
                             self._mv_last_act[i] = -1
                             self._mv_free_slots.append(i)
-                    elif steps_t >= max_vine_steps:
+                    elif steps_t >= max_vine_steps_t:
                         pending_leaves.append((jid, ci_t, w_t, gid_t, obs_buf[i].copy(), o["selection"][i].copy()))
                         self._mv_slot_meta[i] = None
                         self._mv_last_act[i] = -1
@@ -4124,7 +4136,7 @@ class BatchedSearchEngine:
             stage1_tasks: list[tuple[int, int, int, int, int, int, int]] = []
             for k, gi in enumerate(macro_gi):
                 start_ante = int(st_list[gi][1])
-                tgt_ante = (start_ante + self.macro_search_horizon_antes) if self.macro_search_horizon_antes > 0 else 99
+                tgt_ante = self._macro_target_ante(start_ante)
                 gid_i = int(game_ids[gi])
                 did_i = int(decision_ids[gi])
                 for ci in range(len(root_cands[k])):
@@ -4135,7 +4147,7 @@ class BatchedSearchEngine:
             if stage1_tasks:
                 vec = self._ensure_vec(max(min(self.max_workers, len(stage1_tasks)), 64))
                 cap = vec.n
-                max_vine_steps = 450 if self.macro_search_horizon_antes == 0 else (140 * self.macro_search_horizon_antes)
+                hor_steps = 140 * max(1, self.macro_search_horizon_antes)
 
                 def _eval_vine_tasks(tasks_list: list[tuple[int, int, int, int, int, int, int]]) -> None:
                     if not tasks_list:
@@ -4270,6 +4282,7 @@ class BatchedSearchEngine:
                             assert sm is not None
                             sm[5] += 1
                             k_t, ci_t, w_t, tgt_a, gid_t, steps_t = int(sm[0]), int(sm[1]), int(sm[2]), int(sm[3]), int(sm[4]), int(sm[5])
+                            max_vine_steps_t = 450 if tgt_a >= 99 else hor_steps
                             is_done = bool(term[i] or trunc[i])
                             if is_done:
                                 won = bool(info["won"][i])
@@ -4277,27 +4290,32 @@ class BatchedSearchEngine:
                                 slot_meta[i] = None
                                 free_slots.append(i)
                                 continue
-                            if sc_off_v is not None:
-                                st_idx_i = int(np.argmax(obs_buf[i, sc_off_v : sc_off_v + 10]))
-                                ante_s = int(round(float(obs_buf[i, sc_off_v + 10])))
-                                rwon_s = bool(obs_buf[i, sc_off_v + 45] > 0.5)
-                                term_s = st_idx_i == 9
-                                is_shop_s = st_idx_i == 3
-                            else:
-                                assert statuses is not None
-                                st_s, ante_s, _, _, _, rwon_s, term_s = statuses[i]
-                                is_shop_s = st_s == "Shop"
-                            if rwon_s or ante_s > 8:
-                                q_worlds[k_t][ci_t][w_t] = 1.0
-                                slot_meta[i] = None
-                                free_slots.append(i)
-                                continue
-                            if term_s:
-                                q_worlds[k_t][ci_t][w_t] = 0.0
-                                slot_meta[i] = None
-                                free_slots.append(i)
-                                continue
-                            if (ante_s >= tgt_a and is_shop_s) or steps_t >= max_vine_steps:
+                            if tgt_a < 99:
+                                if sc_off_v is not None:
+                                    st_idx_i = int(np.argmax(obs_buf[i, sc_off_v : sc_off_v + 10]))
+                                    ante_s = int(round(float(obs_buf[i, sc_off_v + 10])))
+                                    rwon_s = bool(obs_buf[i, sc_off_v + 45] > 0.5)
+                                    term_s = st_idx_i == 9
+                                    is_shop_s = st_idx_i == 3
+                                else:
+                                    assert statuses is not None
+                                    st_s, ante_s, _, _, _, rwon_s, term_s = statuses[i]
+                                    is_shop_s = st_s == "Shop"
+                                if rwon_s or ante_s > 8:
+                                    q_worlds[k_t][ci_t][w_t] = 1.0
+                                    slot_meta[i] = None
+                                    free_slots.append(i)
+                                    continue
+                                if term_s:
+                                    q_worlds[k_t][ci_t][w_t] = 0.0
+                                    slot_meta[i] = None
+                                    free_slots.append(i)
+                                    continue
+                                if (ante_s >= tgt_a and is_shop_s) or steps_t >= max_vine_steps_t:
+                                    pending_leaves.append((k_t, ci_t, w_t, gid_t, obs_buf[i].copy(), o["selection"][i].copy()))
+                                    slot_meta[i] = None
+                                    free_slots.append(i)
+                            elif steps_t >= max_vine_steps_t:
                                 pending_leaves.append((k_t, ci_t, w_t, gid_t, obs_buf[i].copy(), o["selection"][i].copy()))
                                 slot_meta[i] = None
                                 free_slots.append(i)
@@ -4326,7 +4344,7 @@ class BatchedSearchEngine:
                         if q1[best_rival_ci] < q1[greedy_ci] - 0.02:
                             continue
                         start_ante = int(st_list[gi][1])
-                        tgt_ante = (start_ante + self.macro_search_horizon_antes) if self.macro_search_horizon_antes > 0 else 99
+                        tgt_ante = self._macro_target_ante(start_ante)
                         gid_i = int(game_ids[gi])
                         did_i = int(decision_ids[gi])
                         for ci in (greedy_ci, best_rival_ci):
@@ -4428,7 +4446,7 @@ class BatchedSearchEngine:
                         cand_count=len(cands),
                         worlds_evaluated=total_evals,
                         top3_str=_format_top3(probs_np[gi], mask_np[gi]),
-                        note=f"macro_sh(H={self.macro_search_horizon_antes},A={len(cands)},W={w1}->{self.macro_search_worlds},{margin_info}) q={cand_q[best_ci]:.3f} (v={pwin_np[gi]:.3f})",
+                        note=f"macro_sh(H={'full' if self._macro_target_ante(int(st_list[gi][1])) >= 99 else self.macro_search_horizon_antes},A={len(cands)},W={w1}->{self.macro_search_worlds},{margin_info}) q={cand_q[best_ci]:.3f} (v={pwin_np[gi]:.3f})",
                         kl_prior=kl_val,
                         distill_action=int(chosen.action),
                         distill_picks=list(chosen.picks),
@@ -5082,6 +5100,7 @@ def evaluate_batched_search(
     combat_model: Any | None = None,
     macro_vine_search: bool = False,
     macro_search_max_ante: int = 5,
+    macro_search_full_ante: int = 0,
     macro_search_arms: int = 4,
     macro_search_stage1_worlds: int = 8,
     macro_search_worlds: int = 24,
@@ -5095,6 +5114,13 @@ def evaluate_batched_search(
     macro_seq_depth: int = 3,
     macro_early_blind_ante: int = 0,
     proposer_model: Any | None = None,
+    combat_vine_search: bool = False,
+    combat_vine_max_ante: int = 3,
+    combat_vine_worlds: int = 16,
+    combat_vine_only_hard: bool = True,
+    combat_vine_min_margin: float = 0.025,
+    combat_vine_se_mult: float = 1.5,
+    root_recorder: Any | None = None,
 ) -> dict[str, Any]:
     """High-throughput multiplexed search benchmark over `episodes` full games (15 decks balanced)."""
     t0 = time.perf_counter()
@@ -5149,6 +5175,7 @@ def evaluate_batched_search(
         combat_model=combat_model,
         macro_vine_search=macro_vine_search,
         macro_search_max_ante=macro_search_max_ante,
+        macro_search_full_ante=macro_search_full_ante,
         macro_search_arms=macro_search_arms,
         macro_search_stage1_worlds=macro_search_stage1_worlds,
         macro_search_worlds=macro_search_worlds,
@@ -5212,7 +5239,21 @@ def evaluate_batched_search(
         generic_play_lethal_misses = 0
         done_games = 0
         wins_live = 0
+        cv_searches = 0
+        cv_overrides = 0
+        cv_vec: BalatroVecEnv | None = None
+        cv_cfg = None
+        cv_rng = np.random.default_rng(int(seed) + 919_331)
+        if combat_vine_search:
+            from .combat_vine import CombatVineConfig, evaluate_combat_probes_crn
+            cv_cfg = CombatVineConfig(
+                max_ante=max(1, int(combat_vine_max_ante)),
+                k_worlds=max(2, int(combat_vine_worlds)),
+                min_margin=float(combat_vine_min_margin),
+                se_mult=float(combat_vine_se_mult),
+            )
         tc_off = eng.gmap["tactical_ctx"][0] if "tactical_ctx" in eng.gmap else -1
+        sc_off = eng.gmap["scalars"][0] if "scalars" in eng.gmap else -1
         pbar = tqdm(total=episodes, desc=f"Eval Search (S{stake})", unit="game", dynamic_ncols=True)
 
         def _step_slot(s: int, sres: SearchResult) -> bool:
@@ -5229,6 +5270,19 @@ def evaluate_batched_search(
                 rerolls_tot += 1
             elif sres.action == _REORDER_ID:
                 reorders_tot += 1
+            if root_recorder is not None:
+                st_pre = envs[s].status()[0]
+                if (
+                    sres.used_search
+                    and sres.is_full_search
+                    and sres.cand_actions is not None
+                    and sres.cand_valid is not None
+                    and int(np.asarray(sres.cand_valid).sum()) >= 2
+                    and (st_pre in ("BlindSelect", "Shop") or st_pre.endswith("Pack"))
+                ):
+                    root_recorder.record_macro_root(game_ids[s], envs[s].full_obs, pre_mask, sres, ep_decks[s])
+                elif st_pre == "SelectingHand" and not sres.note.startswith("combat_vine("):
+                    root_recorder.maybe_record_combat_anchor(game_ids[s], envs[s].full_obs, pre_mask)
             _, _, term, trunc, inf = envs[s].step((sres.action, sres.picks))
             if pre_lethal and sres.action == _PLAY_ID and int(inf.get("blinds", 0)) == 0:
                 generic_play_lethal_misses += 1
@@ -5240,6 +5294,8 @@ def evaluate_batched_search(
             if term or trunc:
                 done_games += 1
                 won_f = bool(inf.get("won", False))
+                if root_recorder is not None:
+                    root_recorder.finish_game(game_ids[s], 1.0 if won_f else 0.0)
                 if won_f:
                     wins_live += 1
                 dk = ep_decks[s]
@@ -5269,23 +5325,122 @@ def evaluate_batched_search(
             while running_slots or parked_slots or eng.has_pending_macro_vine():
                 prev_done = done_games
                 if running_slots:
-                    sres_list = eng.search_batch(
-                        [envs[s] for s in running_slots],
-                        [infos[s] for s in running_slots],
-                        [game_ids[s] for s in running_slots],
-                        [dec_ids[s] for s in running_slots],
-                        defer_macro_vine=bool(macro_vine_search),
-                    )
+                    cv_slots: list[int] = []
+                    non_cv_slots: list[int] = running_slots
+                    if combat_vine_search and cv_cfg is not None:
+                        cv_slots = []
+                        non_cv_slots = []
+                        for s in running_slots:
+                            st_s, ante_s, _, _, _, rwon_s, term_s = envs[s].status()
+                            if (
+                                st_s == "SelectingHand"
+                                and not term_s
+                                and not rwon_s
+                                and int(ante_s) <= int(combat_vine_max_ante)
+                                and int(infos[s]["action_mask"].sum()) > 1
+                            ):
+                                obs_s = envs[s].obs_buffer
+                                lethal_s = bool(tc_off >= 0 and float(obs_s[tc_off]) > 0.5)
+                                hands_s = float(obs_s[sc_off + 13]) if sc_off >= 0 else 4.0
+                                if (not lethal_s) and (
+                                    (not combat_vine_only_hard)
+                                    or hands_s <= 2.5
+                                    or ep_decks[s] in ("b_black", "b_nebula")
+                                ):
+                                    cv_slots.append(s)
+                                    continue
+                            non_cv_slots.append(s)
                     next_running: list[int] = []
                     newly_parked: list[int] = []
-                    for s, sres in zip(running_slots, sres_list):
-                        if sres.action < 0:
-                            if macro_vine_search:
-                                newly_parked.append(s)
-                            else:
-                                parked_slots.append(s)
-                        elif _step_slot(s, sres):
-                            next_running.append(s)
+                    if cv_slots and cv_cfg is not None:
+                        if cv_vec is None:
+                            cv_n = min(1024, max(128, n_conc * 8))
+                            cv_vec = BalatroVecEnv(
+                                cv_n,
+                                deck=DECKS[0],
+                                stake=stake,
+                                max_steps=max_steps,
+                                endless_ante=8,
+                                threads=min(threads, cv_n),
+                                seed_start=int(seed) + 717_001,
+                                reorder_mask=reorder_mask,
+                                obs_hide_face_down=True,
+                                disable_softlocks=True,
+                            )
+                            cv_vec.reset(seeds=cv_rng.integers(1, 2**31 - 1, size=cv_n, dtype=np.uint64))
+                        cv_meta = [(int(seed) + game_ids[s], int(envs[s].status()[1]), ep_decks[s]) for s in cv_slots]
+                        prev_cv_b = getattr(net.model, "len_buckets", None)
+                        try:
+                            if hasattr(net.model, "len_buckets"):
+                                net.model.len_buckets = 1
+                            cv_probes = evaluate_combat_probes_crn(
+                                [envs[s] for s in cv_slots],
+                                cv_meta,
+                                net,
+                                device,
+                                branch_vec=cv_vec,
+                                cfg=cv_cfg,
+                                rng=cv_rng,
+                                amp=bool(amp and device.type == "cuda"),
+                            )
+                        finally:
+                            if prev_cv_b is not None:
+                                net.model.len_buckets = prev_cv_b
+                        cv_by_slot: dict[int, Any] = {}
+                        if len(cv_probes) == len(cv_slots):
+                            for s_c, pr in zip(cv_slots, cv_probes):
+                                cv_by_slot[s_c] = pr
+                        else:
+                            # Some slots had <2 deduplicated arms; fall back to normal search_batch for them.
+                            p_obs_idx = 0
+                            for s_c in cv_slots:
+                                envs[s_c].write_obs()
+                                if p_obs_idx < len(cv_probes) and np.array_equal(
+                                    cv_probes[p_obs_idx].root_obs[: envs[s_c].obs_buffer.shape[0]],
+                                    envs[s_c].obs_buffer.astype(np.float32),
+                                ):
+                                    cv_by_slot[s_c] = cv_probes[p_obs_idx]
+                                    p_obs_idx += 1
+                                else:
+                                    non_cv_slots.append(s_c)
+                        for s_c, pr in cv_by_slot.items():
+                            cv_searches += 1
+                            if pr.override:
+                                cv_overrides += 1
+                            if root_recorder is not None:
+                                root_recorder.record_combat_probe(game_ids[s_c], pr)
+                            pks_c = [int(p) for p in pr.best_picks if int(p) >= 0]
+                            sres_c = SearchResult(
+                                action=int(pr.best_action),
+                                picks=pks_c,
+                                sel_spec=pr.best_spec.copy(),
+                                pick_masks=pr.best_pick_mask.copy(),
+                                pi_improved=np.zeros((1,), dtype=np.float32),
+                                q_root=float(pr.q_means[pr.best_idx]),
+                                v_prior=float(pr.q_means[0]),
+                                conf=1.0,
+                                used_search=True,
+                                overrode_greedy=bool(pr.override),
+                                note=f"combat_vine(K={cv_cfg.k_worlds},d={pr.margin:+.3f},se={pr.se_diff:.3f})",
+                            )
+                            if _step_slot(s_c, sres_c):
+                                next_running.append(s_c)
+                    if non_cv_slots:
+                        sres_list = eng.search_batch(
+                            [envs[s] for s in non_cv_slots],
+                            [infos[s] for s in non_cv_slots],
+                            [game_ids[s] for s in non_cv_slots],
+                            [dec_ids[s] for s in non_cv_slots],
+                            defer_macro_vine=bool(macro_vine_search),
+                        )
+                        for s, sres in zip(non_cv_slots, sres_list):
+                            if sres.action < 0:
+                                if macro_vine_search:
+                                    newly_parked.append(s)
+                                else:
+                                    parked_slots.append(s)
+                            elif _step_slot(s, sres):
+                                next_running.append(s)
                     running_slots = next_running
                     if newly_parked:
                         imm = eng.submit_macro_vine_batch(
@@ -5330,6 +5485,8 @@ def evaluate_batched_search(
         finally:
             pbar.close()
     finally:
+        if cv_vec is not None:
+            cv_vec.close()
         for ev in envs:
             ev.close()
         eng.close()
@@ -5357,7 +5514,9 @@ def evaluate_batched_search(
         "search_blinds": blinds_sum / max(1, games),
         "search_games": games,
         "search_per_deck": per_deck,
-        "searches_round": eng.round_searches,
+        "searches_round": eng.round_searches + cv_searches,
+        "searches_combat_vine": cv_searches,
+        "overrides_combat_vine": cv_overrides,
         "searches_shop": eng.shop_searches,
         "searches_shop_beam": eng.shop_beam_searches,
         "shop_beam_nodes": eng.shop_beam_nodes,
@@ -5371,7 +5530,7 @@ def evaluate_batched_search(
         "reorders_per_game": reorders_tot / max(1, games),
         "generic_play_lethal_misses": generic_play_lethal_misses,
         "gate_passes": eng.gate_skips,
-        "overrides_round": eng.overrides,
+        "overrides_round": eng.overrides + cv_overrides,
         "searches_endgame": eng.shop_searches,
         "overrides_endgame": 0,
         "elapsed_sec": time.perf_counter() - t0,
@@ -5428,6 +5587,7 @@ def evaluate_with_search(
     combat_model: Any | None = None,
     macro_vine_search: bool = False,
     macro_search_max_ante: int = 5,
+    macro_search_full_ante: int = 0,
     macro_search_arms: int = 4,
     macro_search_stage1_worlds: int = 8,
     macro_search_worlds: int = 24,
@@ -5441,9 +5601,16 @@ def evaluate_with_search(
     macro_seq_depth: int = 3,
     macro_early_blind_ante: int = 0,
     proposer_model: Any | None = None,
+    combat_vine_search: bool = False,
+    combat_vine_max_ante: int = 3,
+    combat_vine_worlds: int = 16,
+    combat_vine_only_hard: bool = True,
+    combat_vine_min_margin: float = 0.025,
+    combat_vine_se_mult: float = 1.5,
+    root_recorder: Any | None = None,
 ) -> dict[str, Any]:
     """Benchmarks lookahead search across `episodes` full games (dispatches batched Gumbel/Shop/Beam/MacroVine when requested)."""
-    if shop_beam or shop_search or batched or macro_vine_search:
+    if shop_beam or shop_search or batched or macro_vine_search or combat_vine_search:
         return evaluate_batched_search(
             net,
             device,
@@ -5490,6 +5657,7 @@ def evaluate_with_search(
             combat_model=combat_model,
             macro_vine_search=macro_vine_search,
             macro_search_max_ante=macro_search_max_ante,
+            macro_search_full_ante=macro_search_full_ante,
             macro_search_arms=macro_search_arms,
             macro_search_stage1_worlds=macro_search_stage1_worlds,
             macro_search_worlds=macro_search_worlds,
@@ -5503,6 +5671,12 @@ def evaluate_with_search(
             macro_seq_depth=macro_seq_depth,
             macro_early_blind_ante=macro_early_blind_ante,
             proposer_model=proposer_model,
+            combat_vine_search=combat_vine_search,
+            combat_vine_max_ante=combat_vine_max_ante,
+            combat_vine_worlds=combat_vine_worlds,
+            combat_vine_only_hard=combat_vine_only_hard,
+            combat_vine_min_margin=combat_vine_min_margin,
+            combat_vine_se_mult=combat_vine_se_mult,
         )
 
     t0 = time.perf_counter()

@@ -980,12 +980,15 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--search-prior-mix", type=float, default=0.005, help="Uniform smoothing floor mixed into prior log-probs during search.")
     p.add_argument("--no-risk-gate", action="store_true", help="Disable unanimous-clear risk gate on round search.")
     p.add_argument("--critic-fold-weights", default="", help="Optional comma-separated cross-fitted fold checkpoints.")
+    p.add_argument("--critic-weights", default="", help="Optional standalone DetachedEnsembleCritic checkpoint (.pt) for search leaf evaluation.")
+    p.add_argument("--critic-blend", type=float, default=1.0, help="Blend weight on DetachedEnsembleCritic vs backbone critic (1.0 = pure detached, 0.5 = 50/50 blend).")
     p.add_argument("--critic-lcb-beta", type=float, default=0.0, help="LCB beta (mu - beta * std) for ensemble/fold critics.")
     p.add_argument("--combat-weights-path", default="", help="Optional decoupled frozen combat model checkpoint for SelectingHand.")
     p.add_argument("--combat-ante-max", type=int, default=0, help="When >0 with --combat-weights-path, route SelectingHand to combat model only on Ante <= N.")
     p.add_argument("--search-m", type=int, default=16, help="Gumbel Top-K macro-action budget per state.")
     p.add_argument("--macro-vine-search", action="store_true", help="Enable Step E +H-Ante / Full-Run CRN Macro Search on pivotal Ante <= max_ante macro steps.")
     p.add_argument("--macro-search-max-ante", type=int, default=5)
+    p.add_argument("--macro-search-full-ante", type=int, default=0, help="When >0, force H=0 full win/loss rollouts for Macro-Vine jobs starting at Ante >= N.")
     p.add_argument("--macro-search-arms", type=int, default=4)
     p.add_argument("--macro-search-stage1-worlds", type=int, default=8, help="Stage 1 CRN worlds before Sequential Halving pruning.")
     p.add_argument("--macro-search-worlds", type=int, default=24, help="Total CRN worlds per surviving finalist (Stage 1 + Stage 2).")
@@ -999,6 +1002,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--macro-seq-depth", type=int, default=3, help="Max intra-shop lookahead sequence depth when --macro-shop-seq is enabled (1..4).")
     p.add_argument("--macro-early-blind-ante", type=int, default=0, help="When >0, also trigger macro search on Ante <= N early shops/BlindSelect skips even below ent_thresh.")
     p.add_argument("--proposer-weights", default="", help="Optional BU-aligned policy checkpoint to propose top-2 macro candidate arms.")
+    p.add_argument("--combat-vine-search", action="store_true", help="Enable selectively gated CombatVine CRN round search inside batched eval.")
+    p.add_argument("--combat-vine-max-ante", type=int, default=3)
+    p.add_argument("--combat-vine-worlds", type=int, default=16)
+    p.add_argument("--combat-vine-only-hard", action="store_true", help="Restrict CombatVine to hands_left<=2 or hard decks (b_black, b_nebula).")
+    p.add_argument("--combat-vine-min-margin", type=float, default=0.025)
+    p.add_argument("--combat-vine-se-mult", type=float, default=1.5)
     p.add_argument("--compile", action="store_true", help="Compile policy trunk/pick heads with torch.compile (recommended for 300g+ search runs).")
     p.add_argument("--search-batched", action="store_true", help="Multiplex games concurrently via BatchedSearchEngine.")
     p.add_argument("--search-batch-games", type=int, default=128)
@@ -1109,7 +1118,7 @@ def main(argv: list[str] | None = None) -> None:
             f"win={res['sampled_win']:.2%} [95% CI {slo:.2%}..{shi:.2%}] "
             f"mean_ante={res['sampled_ante']:.2f} blinds={res['sampled_blinds']:.2f}"
         )
-    if args.search or args.search_shop or args.shop_beam or args.search_batched or args.macro_vine_search:
+    if args.search or args.search_shop or args.shop_beam or args.search_batched or args.macro_vine_search or args.combat_vine_search:
         from .search import detect_critic_is_pwin, evaluate_with_search
 
         fold_models: list[Any] | None = None
@@ -1121,6 +1130,14 @@ def main(argv: list[str] | None = None) -> None:
                     fm = build_policy(groups, dev, weights=fp, len_buckets=4).model
                     fm.eval()
                     fold_models.append(fm)
+
+        if args.critic_weights:
+            from training.models.critic import load_detached_critic
+            dc = load_detached_critic(args.critic_weights, device=dev)
+            net.model._detached_critic = dc
+            net.model._detached_critic_blend = float(args.critic_blend)
+            net.model._detached_critic_lcb_beta = float(args.critic_lcb_beta)
+            print(f"[Critic] Loaded DetachedEnsembleCritic ({dc.n_folds} folds, h={dc.hidden}, d_ctx={dc.d_ctx}, blend={args.critic_blend:.2f}) from {args.critic_weights}", flush=True)
 
         proposer_model = None
         if args.proposer_weights:
@@ -1175,6 +1192,7 @@ def main(argv: list[str] | None = None) -> None:
             combat_model=(combat_net.model if combat_net is not None else None),
             macro_vine_search=bool(args.macro_vine_search),
             macro_search_max_ante=int(args.macro_search_max_ante),
+            macro_search_full_ante=int(args.macro_search_full_ante),
             macro_search_arms=int(args.macro_search_arms),
             macro_search_stage1_worlds=int(args.macro_search_stage1_worlds),
             macro_search_worlds=int(args.macro_search_worlds),
@@ -1188,6 +1206,12 @@ def main(argv: list[str] | None = None) -> None:
             macro_seq_depth=int(args.macro_seq_depth),
             macro_early_blind_ante=int(args.macro_early_blind_ante),
             proposer_model=proposer_model,
+            combat_vine_search=bool(args.combat_vine_search),
+            combat_vine_max_ante=int(args.combat_vine_max_ante),
+            combat_vine_worlds=int(args.combat_vine_worlds),
+            combat_vine_only_hard=bool(args.combat_vine_only_hard),
+            combat_vine_min_margin=float(args.combat_vine_min_margin),
+            combat_vine_se_mult=float(args.combat_vine_se_mult),
         )
         slo2, shi2 = sres["search_ci"]
         spg = sres["elapsed_sec"] / max(1, sres["search_games"])

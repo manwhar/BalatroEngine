@@ -172,6 +172,9 @@ def _load_bu_legal_macro_snapshots(limit: int, seed: int) -> list[dict[str, Any]
 def run_benchmark(
     *,
     weights: str,
+    critic_weights: str = "",
+    compare_base: bool = False,
+    lcb_beta: float = 0.5,
     num_states: int = 200,
     worlds: int = 16,
     seed: int = 77_000,
@@ -183,6 +186,8 @@ def run_benchmark(
 ) -> dict[str, Any]:
     dev = torch.device(device_str)
     amp = bool(dev.type == "cuda")
+    torch.manual_seed(seed)
+    np.random.seed(seed)
     rng = np.random.default_rng(seed)
 
     base_env = BalatroEnv(reorder_mask=True)
@@ -193,6 +198,11 @@ def run_benchmark(
     net = build_policy(groups, dev, weights=weights, len_buckets=4, compile_model=False)
     model = net.model
     model.eval()
+    detached_critic = None
+    if critic_weights:
+        from training.models.critic import load_detached_critic
+        detached_critic = load_detached_critic(critic_weights, device=dev)
+        print(f"[Critic] Benchmarking DetachedEnsembleCritic ({detached_critic.n_folds} folds, h={detached_critic.hidden}) from {critic_weights}", flush=True)
 
     n_bu_target = num_states // 4 if include_bu else 0
     bu_items = _load_bu_legal_macro_snapshots(n_bu_target, seed)
@@ -286,19 +296,28 @@ def run_benchmark(
     v_hat = np.empty(n_eval, dtype=np.float32)
     v_oof = np.empty(n_eval, dtype=np.float32)
     v_lcb = np.empty(n_eval, dtype=np.float32)
-    has_folds = getattr(model, "critic_folds", None) is not None
+    has_folds = (detached_critic is not None) or (getattr(model, "critic_folds", None) is not None)
     with torch.no_grad():
         for i0 in range(0, n_eval, 256):
             xb = torch.from_numpy(x_eval[i0 : i0 + 256]).to(dev)
-            with torch.autocast("cuda", torch.bfloat16, enabled=amp):
-                _, vv = model(xb, extra=False)
-            v_hat[i0 : i0 + 256] = vv.float().cpu().numpy()
-            if has_folds:
-                v_oof[i0 : i0 + 256] = model.predict_value_oof(xb, amp=amp).float().cpu().numpy()
-                v_lcb[i0 : i0 + 256] = model.predict_value_lcb(xb, lcb_beta=0.5, amp=amp).float().cpu().numpy()
+            if detached_critic is not None:
+                with torch.autocast("cuda", torch.bfloat16, enabled=amp):
+                    ro_b = model(xb, extra=True)[3][:, 0].float()
+                vo = detached_critic.predict_oof(ro_b, xb).float().cpu().numpy()
+                vl = detached_critic.predict_lcb(ro_b, xb, lcb_beta=lcb_beta).float().cpu().numpy()
+                v_hat[i0 : i0 + 256] = vo
+                v_oof[i0 : i0 + 256] = vo
+                v_lcb[i0 : i0 + 256] = vl
             else:
-                v_oof[i0 : i0 + 256] = v_hat[i0 : i0 + 256]
-                v_lcb[i0 : i0 + 256] = v_hat[i0 : i0 + 256]
+                with torch.autocast("cuda", torch.bfloat16, enabled=amp):
+                    _, vv = model(xb, extra=False)
+                v_hat[i0 : i0 + 256] = vv.float().cpu().numpy()
+                if has_folds:
+                    v_oof[i0 : i0 + 256] = model.predict_value_oof(xb, amp=amp).float().cpu().numpy()
+                    v_lcb[i0 : i0 + 256] = model.predict_value_lcb(xb, lcb_beta=lcb_beta, amp=amp).float().cpu().numpy()
+                else:
+                    v_oof[i0 : i0 + 256] = v_hat[i0 : i0 + 256]
+                    v_lcb[i0 : i0 + 256] = v_hat[i0 : i0 + 256]
 
     # Expand all states x `worlds` CRN seeds (using SAME seed vector for each state & counterfactual pair!)
     crn_seeds = [int(rng.integers(1, 2**31 - 1)) for _ in range(worlds)]
@@ -415,6 +434,9 @@ def run_benchmark(
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Multi-rollout CRN critic calibration & ranking benchmark.")
     p.add_argument("--weights", required=True)
+    p.add_argument("--critic-weights", default="", help="Optional standalone DetachedEnsembleCritic checkpoint.")
+    p.add_argument("--compare-base", action="store_true", help="Accepted for explicit paired base comparison (seeds torch+numpy).")
+    p.add_argument("--lcb-beta", type=float, default=0.5)
     p.add_argument("--num-states", type=int, default=200)
     p.add_argument("--worlds", type=int, default=16)
     p.add_argument("--seed", type=int, default=77_000)
@@ -426,6 +448,8 @@ def main(argv: list[str] | None = None) -> None:
     ns = p.parse_args(argv)
     run_benchmark(
         weights=ns.weights,
+        critic_weights=ns.critic_weights,
+        lcb_beta=ns.lcb_beta,
         num_states=ns.num_states,
         worlds=ns.worlds,
         seed=ns.seed,

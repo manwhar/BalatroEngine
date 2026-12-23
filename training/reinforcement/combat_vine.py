@@ -552,10 +552,17 @@ def evaluate_combat_probes_crn(
 
     # Batch evaluate V(post_cashout) on all surviving blind leaves
     if leaf_eval_obs:
+        dc = getattr(model, "_detached_critic", None)
+        dc_beta = float(getattr(model, "_detached_critic_lcb_beta", 0.5))
         val_fn = model.predict_value_oof if hasattr(model, "predict_value_oof") else model.predict_value
         for i0 in range(0, len(leaf_eval_obs), 512):
             bx = torch.from_numpy(np.stack(leaf_eval_obs[i0 : i0 + 512])).to(dev)
-            vals = val_fn(bx, amp=amp).float().clamp(0.0, 1.0).cpu().numpy()
+            if dc is not None:
+                with torch.autocast("cuda", torch.bfloat16, enabled=amp):
+                    ro = model(bx, extra=True)[3][:, 0].float()
+                vals = dc.predict_lcb(ro, bx, lcb_beta=dc_beta).float().clamp(0.0, 1.0).cpu().numpy()
+            else:
+                vals = val_fn(bx, amp=amp).float().clamp(0.0, 1.0).cpu().numpy()
             for j, v_j in enumerate(vals):
                 pi, ai, wi = leaf_eval_loc[i0 + j]
                 returns_per_probe[pi][ai, wi] = float(v_j)
@@ -608,49 +615,99 @@ def combat_vine_loss(
     *,
     anchor: Any | None = None,
     anchor_kl_coef: float = 0.0,
-    ent_coef: float = 0.001,
+    ent_coef: float = 0.0,
+    dpo_beta: float = 0.5,
     override_only: bool = False,
     amp: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Differentiable joint (action_id, picks) behavioral/advantage loss on CombatProbeResults."""
-    rows = [p for p in probes if (p.override or not override_only)]
-    if not rows:
+    """Reference-anchored pairwise DPO + set-invariant KL regularization on CombatProbeResults."""
+    del override_only  # All roots participate in anchor KL; verified override pairs drive DPO.
+    all_rows = list(probes)
+    if not all_rows:
         z = torch.zeros((), device=dev, dtype=torch.float32)
-        return z, {"n_rows": 0.0, "n_overrides": 0.0, "combat_nll": 0.0, "anchor_kl": 0.0}
+        return z, {"n_rows": 0.0, "n_overrides": 0.0, "dpo_loss": 0.0, "dpo_acc": 0.0, "combat_ent": 0.0, "anchor_kl": 0.0}
 
-    xb = torch.from_numpy(np.stack([p.root_obs for p in rows])).to(dev)
-    mb = torch.from_numpy(np.stack([p.root_mask for p in rows])).to(dev)
-    act_t = torch.tensor([p.best_action for p in rows], device=dev, dtype=torch.long)
-    sp_t = torch.from_numpy(np.stack([p.best_spec for p in rows])).to(dev, dtype=torch.long)
-    pk_t = torch.from_numpy(np.stack([p.best_picks for p in rows])).to(dev, dtype=torch.long)
-    pm_t = torch.from_numpy(np.stack([p.best_pick_mask for p in rows])).to(dev, dtype=torch.int32)
+    ov_rows = [p for p in all_rows if p.override and len(p.arms) >= 2 and p.best_idx != 0]
+    loss = torch.zeros((), device=dev, dtype=torch.float32)
+    dpo_loss_val = 0.0
+    dpo_acc_val = 0.0
 
-    wts = np.array(
-        [max(0.25, 1.0 + 5.0 * p.margin) if p.override else 0.5 for p in rows],
-        dtype=np.float32,
-    )
-    wt_t = torch.from_numpy(wts / float(wts.mean())).to(dev)
+    if ov_rows:
+        ox = torch.from_numpy(np.stack([p.root_obs for p in ov_rows])).to(dev)
+        om = torch.from_numpy(np.stack([p.root_mask for p in ov_rows])).to(dev)
+        b_act = torch.tensor([p.best_action for p in ov_rows], device=dev, dtype=torch.long)
+        b_sp = torch.from_numpy(np.stack([p.best_spec for p in ov_rows])).to(dev, dtype=torch.long)
+        b_pk = torch.from_numpy(np.stack([p.best_picks for p in ov_rows])).to(dev, dtype=torch.long)
+        b_pm = torch.from_numpy(np.stack([p.best_pick_mask for p in ov_rows])).to(dev, dtype=torch.int32)
+        g_act = torch.tensor([p.arms[0].action_id for p in ov_rows], device=dev, dtype=torch.long)
+        g_sp = torch.from_numpy(np.stack([p.arms[0].sel_spec for p in ov_rows])).to(dev, dtype=torch.long)
+        g_pk = torch.from_numpy(np.stack([p.arms[0].picks for p in ov_rows])).to(dev, dtype=torch.long)
+        g_pm = torch.from_numpy(np.stack([p.arms[0].pick_mask for p in ov_rows])).to(dev, dtype=torch.int32)
 
-    lp_joint, _, ent_sum = model.evaluate_actions(
-        xb, mb, act_t, sp_t, pk_t, pm_t, amp=amp, pick_fn=net.pick_train, return_extras=False
-    )
-    nll = -(wt_t * lp_joint.float()).mean()
-    ent_mean = ent_sum.float() / float(max(1, len(rows)))
-    loss = nll - float(ent_coef) * ent_mean
+        lp_b_cur, _, _ = model.evaluate_actions(
+            ox, om, b_act, b_sp, b_pk, b_pm, amp=amp, pick_fn=net.pick_train, return_extras=False, set_invariant=True
+        )
+        lp_0_cur, _, _ = model.evaluate_actions(
+            ox, om, g_act, g_sp, g_pk, g_pm, amp=amp, pick_fn=net.pick_train, return_extras=False, set_invariant=True
+        )
+        if anchor is not None:
+            with torch.no_grad():
+                lp_b_ref, _, _ = anchor.model.evaluate_actions(
+                    ox, om, b_act, b_sp, b_pk, b_pm, amp=amp, pick_fn=net.pick_train, return_extras=False, set_invariant=True
+                )
+                lp_0_ref, _, _ = anchor.model.evaluate_actions(
+                    ox, om, g_act, g_sp, g_pk, g_pm, amp=amp, pick_fn=net.pick_train, return_extras=False, set_invariant=True
+                )
+        else:
+            lp_b_ref = lp_b_cur.detach()
+            lp_0_ref = lp_0_cur.detach()
 
+        delta_b = (lp_b_cur.float() - lp_b_ref.float()).clamp(-6.0, 6.0)
+        delta_0 = (lp_0_cur.float() - lp_0_ref.float()).clamp(-6.0, 6.0)
+        dpo_logits = float(dpo_beta) * (delta_b - delta_0)
+        wt_ov = torch.tensor([1.0 + 4.0 * p.margin for p in ov_rows], device=dev, dtype=torch.float32)
+        wt_ov = wt_ov / wt_ov.mean().clamp(min=1e-6)
+        loss_dpo = -(wt_ov * F.logsigmoid(dpo_logits)).mean()
+        loss = loss + loss_dpo
+        dpo_loss_val = float(loss_dpo.detach().item())
+        dpo_acc_val = float((dpo_logits > 0.0).float().mean().item())
+
+    ent_mean_val = 0.0
     akl_val = 0.0
-    if anchor is not None and anchor_kl_coef > 0.0:
+    if (anchor is not None and anchor_kl_coef > 0.0) or ent_coef > 0.0:
+        xb = torch.from_numpy(np.stack([p.root_obs for p in all_rows])).to(dev)
+        mb = torch.from_numpy(np.stack([p.root_mask for p in all_rows])).to(dev)
+        a0_act = torch.tensor([p.arms[0].action_id for p in all_rows], device=dev, dtype=torch.long)
+        a0_sp = torch.from_numpy(np.stack([p.arms[0].sel_spec for p in all_rows])).to(dev, dtype=torch.long)
+        a0_pk = torch.from_numpy(np.stack([p.arms[0].picks for p in all_rows])).to(dev, dtype=torch.long)
+        a0_pm = torch.from_numpy(np.stack([p.arms[0].pick_mask for p in all_rows])).to(dev, dtype=torch.int32)
+
         with torch.autocast("cuda", torch.bfloat16, enabled=amp):
             out = model(xb, extra=True)
-            lp_act, _ = model.action_dist(out[0], out[3], mb)
-        akl, akl_val = anchor.action_kl(xb, mb, lp_act.float(), amp=amp)
-        loss = loss + float(anchor_kl_coef) * akl
+            lp_act, ent_a = model.action_dist(out[0], out[3], mb)
+        lp_a0_cur, _, ent_sum = model.evaluate_actions(
+            xb, mb, a0_act, a0_sp, a0_pk, a0_pm, amp=amp, pick_fn=net.pick_train, return_extras=False, set_invariant=True
+        )
+        ent_mean = ent_sum.float() / float(max(1, len(all_rows)))
+        ent_mean_val = float(ent_mean.detach().item())
+        if ent_coef > 0.0:
+            loss = loss - float(ent_coef) * ent_mean
+        if anchor is not None and anchor_kl_coef > 0.0:
+            akl_a, akl_a_val = anchor.action_kl(xb, mb, lp_act.float(), amp=amp)
+            with torch.no_grad():
+                lp_a0_ref, _, _ = anchor.model.evaluate_actions(
+                    xb, mb, a0_act, a0_sp, a0_pk, a0_pm, amp=amp, pick_fn=net.pick_train, return_extras=False, set_invariant=True
+                )
+            dk = (lp_a0_ref.float() - lp_a0_cur.float()).clamp(-3.0, 3.0)
+            kl_j = (dk.exp() - 1.0 - dk).mean()
+            loss = loss + float(anchor_kl_coef) * (akl_a + kl_j)
+            akl_val = float(0.5 * (akl_a_val + kl_j.detach().item()))
 
-    n_ov = sum(1 for p in probes if p.override)
     return loss, {
-        "n_rows": float(len(rows)),
-        "n_overrides": float(n_ov),
-        "combat_nll": float(nll.item()),
-        "combat_ent": float(ent_mean.item()),
-        "anchor_kl": float(akl_val),
+        "n_rows": float(len(all_rows)),
+        "n_overrides": float(len(ov_rows)),
+        "dpo_loss": dpo_loss_val,
+        "dpo_acc": dpo_acc_val,
+        "combat_ent": ent_mean_val,
+        "anchor_kl": akl_val,
     }

@@ -220,6 +220,7 @@ class RLConfig:
     critic_type: str = "scalar"      # "scalar" | "hl_gauss" | "hl_gauss_pwin"
     critic_folds: int = 0            # >=2 adds E-fold out-of-fold cross-fitted critic heads
     multi_glob_tokens: bool = False  # Upgrade/run 4-token split global stem
+    ent_enc: str = "id"              # "id" | "rolemat" declarative entity encoder
     aux_heads: bool = False
     aux_version: int = 1             # 1 = legacy 3-head; 2 = 3-head + masked 7-Ante survival
     aux_coef: float = 0.25
@@ -301,6 +302,8 @@ class RLConfig:
     bf16: bool = True
     len_buckets: int = 4
     compile_model: bool = False
+    compile_mode: str = "default"
+    async_collect: bool = True
     buf_device: str = ""             # Empty = keep rollout obs on CUDA (fits comfortably in 32GB 5090!)
     pinned_gather: bool = True
     device: str = "cuda"
@@ -419,6 +422,8 @@ class ExItConfig:
     shop_conf_thresh: float = 0.80
     mask_solver_actor: bool = True
     critic_fold_weights: str = ""
+    critic_weights: str = ""
+    critic_blend: float = 1.0
     critic_lcb_beta: float = 0.0
     combat_weights: str = ""
     playout_cap_p: float = 1.0
@@ -496,6 +501,7 @@ class ExItConfig:
     # Stage 3 Macro-Vine SE-Gated Search
     macro_vine_search: bool = False
     macro_search_max_ante: int = 5
+    macro_search_full_ante: int = 0
     macro_search_arms: int = 4
     macro_search_stage1_worlds: int = 8
     macro_search_worlds: int = 32

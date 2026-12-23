@@ -89,6 +89,31 @@ class RolloutBuffer:
             self.d_ante = torch.zeros((self.T, self.E), dtype=torch.float32, device=dev)
             self.dlr_sym = torch.zeros((self.T, self.E), dtype=torch.float32, device=dev)
 
+        # Pinned CPU staging buffers so collect() does zero tiny per-step H2D outcome/aux copies.
+        use_pin = dev.type == "cuda"
+        self._stage_r = torch.zeros((self.T, self.E), dtype=torch.float32, pin_memory=use_pin)
+        self._stage_d = torch.zeros((self.T, self.E), dtype=torch.float32, pin_memory=use_pin)
+        self._stage_is_pool = torch.zeros((self.T, self.E), dtype=torch.bool, pin_memory=use_pin)
+        self._stage_ante = torch.zeros((self.T, self.E), dtype=torch.int32, pin_memory=use_pin)
+        self._stage_r_np = self._stage_r.numpy()
+        self._stage_d_np = self._stage_d.numpy()
+        self._stage_is_pool_np = self._stage_is_pool.numpy()
+        self._stage_ante_np = self._stage_ante.numpy()
+        if self.track_aux:
+            self._stage_r_win = torch.zeros((self.T, self.E), dtype=torch.float32, pin_memory=use_pin)
+            self._stage_d_win = torch.zeros((self.T, self.E), dtype=torch.float32, pin_memory=use_pin)
+            self._stage_r_ante = torch.zeros((self.T, self.E), dtype=torch.float32, pin_memory=use_pin)
+            self._stage_d_ante = torch.zeros((self.T, self.E), dtype=torch.float32, pin_memory=use_pin)
+            self._stage_dlr = torch.zeros((self.T, self.E), dtype=torch.float32, pin_memory=use_pin)
+            self._stage_r_win_np = self._stage_r_win.numpy()
+            self._stage_d_win_np = self._stage_d_win.numpy()
+            self._stage_r_ante_np = self._stage_r_ante.numpy()
+            self._stage_d_ante_np = self._stage_d_ante.numpy()
+            self._stage_dlr_np = self._stage_dlr.numpy()
+        self._outcomes_dirty = False
+        self._aux_dirty = False
+        self._meta_dirty = False
+
     def store_step(
         self,
         t: int,
@@ -114,26 +139,75 @@ class RolloutBuffer:
         self.pk[t] = pk
         self.sp[t] = sp
         self.pm[t] = pm
-        self.is_pool[t] = is_pool
-        self.ante[t] = ante
+        if isinstance(is_pool, torch.Tensor):
+            self.is_pool[t] = is_pool
+        else:
+            self._stage_is_pool_np[t] = is_pool
+            self._meta_dirty = True
+        if isinstance(ante, torch.Tensor):
+            self.ante[t] = ante
+        else:
+            self._stage_ante_np[t] = ante
+            self._meta_dirty = True
         if actor_mask is None:
             self.actor_mask[t].fill_(True)
         else:
             self.actor_mask[t] = actor_mask.bool()
 
-    def store_outcome(self, t: int, r, done) -> None:
-        self.r[t] = torch.from_numpy(r).to(self.dev, non_blocking=True)
-        self.d[t] = torch.from_numpy(done.astype("float32")).to(self.dev, non_blocking=True)
+    def stage_step_meta_slice(self, t: int, sl: slice, is_pool, ante) -> None:
+        """Pure-CPU slice write for double-buffered collectors (flushed once per rollout)."""
+        self._stage_is_pool_np[t, sl] = is_pool
+        self._stage_ante_np[t, sl] = ante
+        self._meta_dirty = True
 
-    def store_aux(self, t: int, won_step, done_win, ante_up, done_ante, dollars_sym) -> None:
-        """Stores per-step auxiliary outcome signals for unbiased bootstrapped targets."""
+    def stage_outcome_slice(self, t: int, sl: slice, r, done) -> None:
+        self._stage_r_np[t, sl] = r
+        self._stage_d_np[t, sl] = done
+        self._outcomes_dirty = True
+
+    def stage_aux_slice(self, t: int, sl: slice, won_step, done_win, ante_up, done_ante, dollars_sym) -> None:
         if not self.track_aux:
             return
-        self.r_win[t] = torch.from_numpy(won_step.astype("float32")).to(self.dev, non_blocking=True)
-        self.d_win[t] = torch.from_numpy(done_win.astype("float32")).to(self.dev, non_blocking=True)
-        self.r_ante[t] = torch.from_numpy(ante_up.astype("float32")).to(self.dev, non_blocking=True)
-        self.d_ante[t] = torch.from_numpy(done_ante.astype("float32")).to(self.dev, non_blocking=True)
-        self.dlr_sym[t] = torch.from_numpy(dollars_sym.astype("float32")).to(self.dev, non_blocking=True)
+        self._stage_r_win_np[t, sl] = won_step
+        self._stage_d_win_np[t, sl] = done_win
+        self._stage_r_ante_np[t, sl] = ante_up
+        self._stage_d_ante_np[t, sl] = done_ante
+        self._stage_dlr_np[t, sl] = dollars_sym
+        self._aux_dirty = True
+
+    def store_outcome(self, t: int, r, done) -> None:
+        self._stage_r_np[t] = r
+        self._stage_d_np[t] = done
+        self._outcomes_dirty = True
+
+    def store_aux(self, t: int, won_step, done_win, ante_up, done_ante, dollars_sym) -> None:
+        """Stages per-step auxiliary outcome signals in pinned RAM (flushed once in `flush_outcomes_to_gpu`)."""
+        if not self.track_aux:
+            return
+        self._stage_r_win_np[t] = won_step
+        self._stage_d_win_np[t] = done_win
+        self._stage_r_ante_np[t] = ante_up
+        self._stage_d_ante_np[t] = done_ante
+        self._stage_dlr_np[t] = dollars_sym
+        self._aux_dirty = True
+
+    def flush_outcomes_to_gpu(self) -> None:
+        """Flushes all staged pinned-CPU outcomes/aux/meta to GPU in single contiguous async copies."""
+        if self._meta_dirty:
+            self.is_pool.copy_(self._stage_is_pool, non_blocking=True)
+            self.ante.copy_(self._stage_ante, non_blocking=True)
+            self._meta_dirty = False
+        if self._outcomes_dirty:
+            self.r.copy_(self._stage_r, non_blocking=True)
+            self.d.copy_(self._stage_d, non_blocking=True)
+            self._outcomes_dirty = False
+        if self.track_aux and self._aux_dirty:
+            self.r_win.copy_(self._stage_r_win, non_blocking=True)
+            self.d_win.copy_(self._stage_d_win, non_blocking=True)
+            self.r_ante.copy_(self._stage_r_ante, non_blocking=True)
+            self.d_ante.copy_(self._stage_d_ante, non_blocking=True)
+            self.dlr_sym.copy_(self._stage_dlr, non_blocking=True)
+            self._aux_dirty = False
 
     def gae(
         self,
@@ -143,6 +217,7 @@ class RolloutBuffer:
         last_aux: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> Batch:
         """Computes GAE advantages & returns (plus unbiased bootstrapped aux targets if tracked)."""
+        self.flush_outcomes_to_gpu()
         T, E = self.T, self.E
         adv = torch.zeros_like(self.r)
         g = torch.zeros(E, device=self.dev)
@@ -168,22 +243,23 @@ class RolloutBuffer:
                 rw[t] = cur_w.clamp(0.0, 1.0)
                 ra[t] = cur_a.clamp(0.0, 1.0)
 
-            # 8-step-ahead (or terminal) symlog(dollars) economy forecast
+            # Vectorized 8-step-ahead (or terminal) symlog(dollars) economy forecast
             horizon = min(8, max(1, T - 1))
-            rd = torch.zeros_like(self.dlr_sym)
+            rd = self.dlr_sym.clone()
             dm = torch.zeros_like(self.dlr_sym)
-            for t in range(T):
-                # Walk up to `horizon` steps forward without crossing episode termination
-                fut_val = self.dlr_sym[t]
-                valid = False
+            if T > 1:
+                dm[: T - 1] = 1.0
+                alive = torch.ones((T, E), dtype=torch.bool, device=self.dev)
                 for k in range(1, horizon + 1):
-                    if t + k >= T:
+                    end_t = T - k
+                    if end_t <= 0:
                         break
-                    fut_val = torch.where(self.d[t + k - 1] > 0.5, fut_val, self.dlr_sym[t + k])
-                    valid = True
-                if valid:
-                    rd[t] = fut_val
-                    dm[t] = 1.0
+                    alive_step = alive[:end_t] & (self.d[k - 1 : k - 1 + end_t] <= 0.5)
+                    rd[:end_t] = torch.where(alive_step, self.dlr_sym[k : k + end_t], rd[:end_t])
+                    alive[:end_t] = alive_step
+                rd = rd * dm
+            else:
+                rd.zero_()
             ret_win = rw.reshape(-1)
             ret_ante = ra.reshape(-1)
             ret_dlr = rd.reshape(-1)

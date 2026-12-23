@@ -41,7 +41,7 @@ def muon_params(model: nn.Module, *, embed_adam: bool = True, emb_params=()):
     """Selects 2D hidden transformer weight matrices suitable for Muon orthogonalized updates."""
     emb_ids = {id(q) for q in emb_params}
     table_ids = {id(m.weight) for m in model.modules() if isinstance(m, nn.Embedding)}
-    heads = ("verb_head.", "glob_head.", "v.", "v_dist.", "aux.", "rust_mask.", "shop_preview.", "shop_econ.")
+    heads = ("verb_head.", "glob_head.", "v.", "v_dist.", "aux.", "rust_mask.", "shop_preview.", "shop_econ.", "center_enc.")
     return [
         p
         for n, p in model.named_parameters()
@@ -69,7 +69,15 @@ def build_optimizer(
 ) -> tuple[Optimizers, set[int]]:
     """Builds `BatchedMuon + fused Adam` (default for `az_run95`) or `Adam`/`AdamW`."""
     device = torch.device(dev)
-    emb_ids = {id(q) for q in emb_params if q.requires_grad}
+    all_emb_ids = (
+        {id(q) for q in emb_params if q.requires_grad}
+        | {id(m.weight) for m in model.modules() if isinstance(m, nn.Embedding) and m.weight.requires_grad}
+        | {
+            id(p)
+            for n, p in model.named_parameters()
+            if p.requires_grad and n.endswith("role_mat")
+        }
+    )
     fast = {"fused": True} if fast_opt and device.type == "cuda" else {"foreach": True} if fast_opt else {}
 
     trainable = [p for p in model.parameters() if p.requires_grad]
@@ -79,28 +87,38 @@ def build_optimizer(
     shop_pv_list = [
         p
         for n, p in model.named_parameters()
-        if p.requires_grad and n.startswith(("shop_preview.", "shop_econ.")) and id(p) not in emb_ids and id(p) not in h_ids
+        if p.requires_grad and n.startswith(("shop_preview.", "shop_econ.")) and id(p) not in all_emb_ids and id(p) not in h_ids
     ]
     sp_ids = {id(p) for p in shop_pv_list}
 
-    rest = [p for p in trainable if id(p) not in emb_ids and id(p) not in h_ids and id(p) not in sp_ids]
+    rest = [p for p in trainable if id(p) not in all_emb_ids and id(p) not in h_ids and id(p) not in sp_ids]
     groups: list[dict] = []
     if rest:
         groups.append({"params": rest, "lr": lr})
     if shop_pv_list:
         groups.append({"params": shop_pv_list, "lr": lr * float(shop_preview_lr_mult), "lr_mult": float(shop_preview_lr_mult)})
-    emb_list = [q for q in emb_params if q.requires_grad]
-    if emb_list:
-        groups.append({"params": emb_list, "lr": lr})
+    seen_emb: set[int] = set()
+    emb_list: list[torch.nn.Parameter] = []
+    for p in trainable:
+        if id(p) in all_emb_ids and id(p) not in seen_emb:
+            seen_emb.add(id(p))
+            emb_list.append(p)
 
     if optimizer == "adamw":
         adam = torch.optim.AdamW(groups, lr=lr, weight_decay=weight_decay, eps=1e-5, **fast)
-        return Optimizers(adam), emb_ids
+        if emb_list:
+            emb_opt = torch.optim.Adam(emb_list, lr=lr, weight_decay=0.0, eps=1e-8, **fast)
+            return Optimizers(adam, emb_opt), all_emb_ids
+        return Optimizers(adam), all_emb_ids
 
     adam = torch.optim.Adam(groups, lr=lr, weight_decay=weight_decay, eps=1e-5, **fast)
-    if not hidden:
-        return Optimizers(adam), emb_ids
-
-    muon_cls = BatchedMuon if fast_opt else torch.optim.Muon
-    muon = muon_cls(hidden, lr=lr, weight_decay=muon_wd, adjust_lr_fn="match_rms_adamw")
-    return Optimizers(muon, adam), emb_ids
+    opts_out: list[torch.optim.Optimizer] = []
+    if hidden:
+        muon_cls = BatchedMuon if fast_opt else torch.optim.Muon
+        muon = muon_cls(hidden, lr=lr, weight_decay=muon_wd, adjust_lr_fn="match_rms_adamw")
+        opts_out.append(muon)
+    if groups:
+        opts_out.append(adam)
+    if emb_list:
+        opts_out.append(torch.optim.Adam(emb_list, lr=lr, weight_decay=0.0, eps=1e-8, **fast))
+    return Optimizers(*opts_out), all_emb_ids

@@ -100,6 +100,11 @@ def configure_compile() -> None:
     import torch._inductor.config as ic
 
     ic.fallback_random = True
+    if hasattr(ic, "shape_padding"):
+        # Prevent pad_mm.is_mm_compute_bound from emitting narrow batch-size range guards across len_buckets.
+        ic.shape_padding = False
+    if hasattr(ic, "assume_32bit_indexing"):
+        ic.assume_32bit_indexing = True
     for k_ in ("capture_scalar_outputs",):
         if hasattr(dc, k_):
             setattr(dc, k_, True)

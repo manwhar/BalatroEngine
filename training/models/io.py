@@ -62,6 +62,8 @@ def model_config(
     multi_glob_tokens: bool = False,
     macro_lora_rank: int = 0,
     combat_arm_dim: int = 0,
+    emb_fix: bool = False,
+    ent_enc: str = "id",
 ) -> dict[str, Any]:
     """Returns canonical model config dict stored alongside checkpoints."""
     base = dict(PRESETS[preset])
@@ -79,6 +81,8 @@ def model_config(
         "multi_glob_tokens": bool(multi_glob_tokens),
         "macro_lora_rank": max(0, int(macro_lora_rank)),
         "combat_arm_dim": max(0, int(combat_arm_dim)),
+        "emb_fix": bool(emb_fix),
+        "ent_enc": str(ent_enc or "id"),
     }
 
 
@@ -97,6 +101,8 @@ def make_policy_from_config(mc: dict[str, Any], groups) -> Policy:
         multi_glob_tokens=bool(mc.get("multi_glob_tokens", False)),
         macro_lora_rank=int(mc.get("macro_lora_rank", 0)),
         combat_arm_dim=int(mc.get("combat_arm_dim", 0)),
+        emb_fix=bool(mc.get("emb_fix", False)),
+        ent_enc=str(mc.get("ent_enc", "id")),
     )
 
 
@@ -139,7 +145,9 @@ def unblock_reroll_boss(model: Policy, target_prob: float = 0.05) -> None:
         model.glob_head.bias[rr_slot].copy_(model.glob_head.bias[sel_slot] + offset)
 
 
-def copy_text_embeddings(model: nn.Module, path: str | Path, dev: torch.device | str) -> list[nn.Parameter]:
+def copy_text_embeddings(
+    model: nn.Module, path: str | Path, dev: torch.device | str, *, emb_fix: bool = False
+) -> list[nn.Parameter]:
     """Loads AnteZero's pretrained text embeddings into matching `nn.Embedding` tables."""
     p = Path(path)
     if not p.exists():
@@ -148,8 +156,13 @@ def copy_text_embeddings(model: nn.Module, path: str | Path, dev: torch.device |
     params: list[nn.Parameter] = []
     with torch.no_grad():
         for name, mod in model.named_modules():
+            if name == "hand_emb":
+                continue
             if isinstance(mod, nn.Embedding) and f"{name}.weight" in sd:
-                mod.weight.copy_(sd[f"{name}.weight"])
+                w = sd[f"{name}.weight"]
+                if emb_fix:
+                    w = w * (0.02 / w.float().std().clamp(min=1e-6))
+                mod.weight.copy_(w)
                 params.append(mod.weight)
     return params
 
@@ -194,6 +207,8 @@ def load_checkpoint(
     multi_glob_tokens: bool | None = None,
     macro_lora_rank: int | None = None,
     combat_arm_dim: int | None = None,
+    emb_fix: bool | None = None,
+    ent_enc: str | None = None,
 ) -> tuple[Policy, dict[str, Any], dict[str, Any]]:
     """Loads `Policy`, model config, and raw checkpoint payload from a `.pt` file or run dir.
 
@@ -246,9 +261,19 @@ def load_checkpoint(
         mc["combat_arm_dim"] = max(0, int(combat_arm_dim))
     else:
         mc.setdefault("combat_arm_dim", src_cad)
+    src_ef = bool(mc.get("emb_fix", False))
+    if emb_fix is not None:
+        mc["emb_fix"] = bool(emb_fix)
+    else:
+        mc.setdefault("emb_fix", src_ef)
+    src_sd = ck["model"]
+    src_ee = str(mc.get("ent_enc") or ("rolemat" if "center_enc.delta_id.weight" in src_sd else "id"))
+    if ent_enc is not None:
+        mc["ent_enc"] = str(ent_enc)
+    else:
+        mc.setdefault("ent_enc", src_ee)
 
     model = make_policy_from_config(mc, groups).to(dev)
-    src_sd = ck["model"]
     dst_sd = model.state_dict()
     to_load: dict[str, torch.Tensor] = {}
     transferred: list[str] = []
@@ -308,9 +333,15 @@ def load_checkpoint(
         "tag_hand_emb.",
         "pick_step_emb.",
         "pick_pos_gate.",
+        "pick_pair_mlp.",
+        "pick_set_",
+        "pick_lookahead_mlp.",
+        "pick_chosen_emb.",
+        "pick_step_key.",
         "verb_lora.",
         "glob_act_lora.",
         "combat_scorer.",
+        "center_enc.",
     )
     bad_missing = [
         k
@@ -339,6 +370,7 @@ class Net:
     pick_train: object
     config: dict[str, Any]
     emb_params: list[nn.Parameter] = field(default_factory=list)
+    pick_roll_nomask: object = None
 
 
 def build_policy(
@@ -357,11 +389,14 @@ def build_policy(
     multi_glob_tokens: bool | None = None,
     macro_lora_rank: int | None = None,
     combat_arm_dim: int | None = None,
+    emb_fix: bool | None = None,
+    ent_enc: str | None = None,
     embed_from: str | Path | None = None,
     weights: str | Path | None = None,
     len_buckets: int = 4,
     len_round: int = 8,
     compile_model: bool = False,
+    compile_mode: str = "default",
 ) -> Net:
     """Builds or loads a `Policy`, configures `len_buckets`, and optionally loads text embeddings."""
     device = torch.device(dev)
@@ -377,11 +412,13 @@ def build_policy(
             multi_glob_tokens=multi_glob_tokens,
             macro_lora_rank=macro_lora_rank,
             combat_arm_dim=combat_arm_dim,
+            emb_fix=emb_fix,
+            ent_enc=ent_enc,
         )
         emb: list[nn.Parameter] = [
             m.weight
             for n, m in model.named_modules()
-            if isinstance(m, nn.Embedding) and n in ("center", "blind", "boss", "tag")
+            if isinstance(m, nn.Embedding) and (n in ("center", "blind", "boss", "tag") or n.startswith("center_enc."))
         ]
     else:
         mc = model_config(
@@ -397,18 +434,20 @@ def build_policy(
             multi_glob_tokens=bool(multi_glob_tokens) if multi_glob_tokens is not None else False,
             macro_lora_rank=int(macro_lora_rank or 0),
             combat_arm_dim=int(combat_arm_dim or 0),
+            emb_fix=bool(emb_fix) if emb_fix is not None else False,
+            ent_enc=str(ent_enc or "id"),
         )
         model = make_policy_from_config(mc, groups).to(device)
         emb_path = embed_from if embed_from is not None else PRESETS[preset]["embed_from"]
         if emb_path and Path(emb_path).exists():
-            emb = copy_text_embeddings(model, emb_path, device)
+            emb = copy_text_embeddings(model, emb_path, device, emb_fix=bool(mc.get("emb_fix", False)))
         else:
             if emb_path:
                 print(f"[Policy] Pretrained text embeddings not found at {emb_path}; using random nn.Embedding init.", flush=True)
             emb = [
                 m.weight
                 for n, m in model.named_modules()
-                if isinstance(m, nn.Embedding) and n in ("center", "blind", "boss", "tag")
+                if isinstance(m, nn.Embedding) and (n in ("center", "blind", "boss", "tag") or n.startswith("center_enc."))
             ]
 
     model.len_buckets = max(1, int(len_buckets))
@@ -419,7 +458,15 @@ def build_policy(
     if compile_model:
         if SP.toolchain_problem() and os.name == "nt":
             # Fallback to eager PyTorch on Windows without Triton rather than spamming errors.
-            return Net(model=model, pick_roll=model.pick_cards, pick_train=model.pick_cards, config=mc, emb_params=emb)
+            return Net(
+                model=model,
+                pick_roll=model.pick_cards,
+                pick_train=model.pick_cards,
+                config=mc,
+                emb_params=emb,
+                pick_roll_nomask=model.pick_cards_roll_nomask,
+            )
+        SP.COMPILE_MODE["mode"] = str(compile_mode or "default")
         SP.configure_compile()
         model.rows_fn = {
             False: SP.CompiledSite("fwd_roll", model._rows),
@@ -431,6 +478,14 @@ def build_policy(
             pick_train=SP.CompiledSite("pick_train", model.pick_cards),
             config=mc,
             emb_params=emb,
+            pick_roll_nomask=SP.CompiledSite("pick_roll", model.pick_cards_roll_nomask),
         )
 
-    return Net(model=model, pick_roll=model.pick_cards, pick_train=model.pick_cards, config=mc, emb_params=emb)
+    return Net(
+        model=model,
+        pick_roll=model.pick_cards,
+        pick_train=model.pick_cards,
+        config=mc,
+        emb_params=emb,
+        pick_roll_nomask=model.pick_cards_roll_nomask,
+    )
