@@ -602,12 +602,6 @@ class PPOTrainer:
         am_full = getattr(b, "actor_mask", None)
         nb_actor = max(1, int(am_full[jb].sum().item())) if am_full is not None else nb
         cs = c.microbatch_size or nb
-        if nb > cs and b.x.device.type == self.dev.type:
-            # Pillar 5: exact length-sorted microbatching slashes padding FLOPs & peak VRAM with identical gradients
-            with torch.no_grad():
-                ord_jb = torch.argsort(self.model.row_lens(b.x[jb]))
-                jb = jb[ord_jb]
-                a_mb = a_mb[ord_jb]
         norms: list[float] = []
         for term in range(3):
             self.opt.zero_grad(set_to_none=True)
@@ -638,12 +632,6 @@ class PPOTrainer:
         am_full = getattr(b, "actor_mask", None)
         nb_actor = max(1, int(am_full[jb].sum().item())) if am_full is not None else nb
         cs = c.microbatch_size or nb
-        if nb > cs and b.x.device.type == self.dev.type:
-            # Pillar 5: exact length-sorted microbatching slashes padding FLOPs & peak VRAM with identical gradients
-            with torch.no_grad():
-                ord_jb = torch.argsort(self.model.row_lens(b.x[jb]))
-                jb = jb[ord_jb]
-                a_mb = a_mb[ord_jb]
         dlr_denom_mb: float | None = None
         surv_denom_mb: float | None = None
         if self.model.aux is not None and b.ret_win is not None and nb > cs:

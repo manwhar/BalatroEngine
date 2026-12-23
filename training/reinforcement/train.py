@@ -158,6 +158,8 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
     curriculum: TaskCurriculum | None = None
     if use_async_collect:
         e_half = cfg.num_envs // 2
+        # Leave CPU headroom for Python/CUDA/HandMasker so Rayon never starves the GPU dispatch thread.
+        async_threads = min(cfg.env_threads, max(4, (os.cpu_count() or 16) - 4))
         env_a = BalatroVecEnv(
             e_half,
             stake=cfg.stake,
@@ -175,7 +177,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             reorder_mask=cfg.reorder_mask,
             disable_softlocks=cfg.disable_softlocks,
             obs_hide_face_down=cfg.obs_hide_face_down,
-            threads=cfg.env_threads,
+            threads=async_threads,
             seed_start=cfg.seed + start_update * cfg.num_envs,
         )
         env_b = BalatroVecEnv(
@@ -195,7 +197,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             reorder_mask=cfg.reorder_mask,
             disable_softlocks=cfg.disable_softlocks,
             obs_hide_face_down=cfg.obs_hide_face_down,
-            threads=cfg.env_threads,
+            threads=async_threads,
             seed_start=cfg.seed + start_update * cfg.num_envs + e_half,
         )
         cur_a = TaskCurriculum(

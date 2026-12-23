@@ -1598,8 +1598,8 @@ class Policy(nn.Module):
 
         with torch.autocast("cuda", torch.bfloat16, enabled=use_amp):
             _, lp_pk, ent_pk = pick_fn(
-                out[2].float(),
-                out[3].float(),
+                out[2],
+                out[3],
                 mb_sp[:, 0],
                 mb_sp[:, 1],
                 hi_pk,
@@ -1607,7 +1607,7 @@ class Policy(nn.Module):
                 picks=mb_pk,
                 hand_info=out[4],
                 pmask=pm_clean,
-                joker_h=out[5].float(),
+                joker_h=out[5],
                 set_invariant=set_invariant,
             )
         lp_gate = torch.where(

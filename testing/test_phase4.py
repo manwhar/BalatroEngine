@@ -3463,7 +3463,7 @@ def test_speedup_pillars_cache_pickroll_rollout_and_async():
         rs = dc.rolling_stats()
         assert "win_fresh" in rs and "deck_win_rates" in rs
 
-        # 5) Pillar 5 length-sorted microbatching gradient parity (exact vs single unchunked 128-row minibatch)
+        # 5) Exact chunked vs unchunked minibatch gradient parity (including AuxiliaryHeads masked denominators)
         b_p5 = tr.buffer.gae(torch.zeros(16, device=dev), 1.0, 0.98)
         jb_p5 = torch.arange(128, device=dev)
         a_p5 = b_p5.adv[jb_p5]
@@ -3474,7 +3474,7 @@ def test_speedup_pillars_cache_pickroll_rollout_and_async():
             m.eval()  # disable dropout for exact parity
             tr.cfg.microbatch_size = 32
             tr._minibatch(jb_p5, a_p5, b_p5, 0.001, 0.25)
-            g_sorted = {n: p.grad.detach().clone() for n, p in m.named_parameters() if p.grad is not None}
+            g_chunked = {n: p.grad.detach().clone() for n, p in m.named_parameters() if p.grad is not None}
             # Compare against single unchunked minibatch (exact full-minibatch denominators)
             tr.opt.zero_grad(set_to_none=True)
             pg_u, vl_u, ent_u, _, _, al_u, _, _ = tr._forward_losses(b_p5, jb_p5, a_p5, 128, nb_actor=128)
@@ -3482,14 +3482,14 @@ def test_speedup_pillars_cache_pickroll_rollout_and_async():
             if al_u is not None:
                 loss_u = loss_u + float(tr.cfg.aux_coef) * al_u
             loss_u.backward()
-            max_gd = max(float((p.grad.detach() - g_sorted[n]).abs().max().item()) for n, p in m.named_parameters() if p.grad is not None and n in g_sorted)
-            assert max_gd < 1e-4, f"Length-sorted microbatching grad mismatch: max_gd={max_gd}"
+            max_gd = max(float((p.grad.detach() - g_chunked[n]).abs().max().item()) for n, p in m.named_parameters() if p.grad is not None and n in g_chunked)
+            assert max_gd < 1e-4, f"Chunked microbatching grad mismatch: max_gd={max_gd}"
         finally:
             torch.set_float32_matmul_precision(prev_prec)
             tr.opt.zero_grad(set_to_none=True)
     finally:
         dc.close()
-    print(f"PASS: test_speedup_pillars_cache_pickroll_rollout_and_async (sorted_mb_max_gd={max_gd:.2e})")
+    print(f"PASS: test_speedup_pillars_cache_pickroll_rollout_and_async (chunked_mb_max_gd={max_gd:.2e})")
 
 
 if __name__ == "__main__":
