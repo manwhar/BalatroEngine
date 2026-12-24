@@ -303,7 +303,8 @@ class RLConfig:
     len_buckets: int = 4
     compile_model: bool = False
     compile_mode: str = "default"
-    async_collect: bool = True
+    async_collect: bool = False
+    allow_resume_mismatch: bool = False
     buf_device: str = ""             # Empty = keep rollout obs on CUDA (fits comfortably in 32GB 5090!)
     pinned_gather: bool = True
     device: str = "cuda"

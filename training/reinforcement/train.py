@@ -133,6 +133,22 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
     if resumed_payload is not None and (metrics_dir / "config.json").exists():
         try:
             prev_cfg = json.loads((metrics_dir / "config.json").read_text(encoding="utf-8"))
+        except Exception:
+            prev_cfg = None
+        if prev_cfg is not None:
+            mismatches: list[str] = []
+            if int(prev_cfg.get("num_steps", cfg.num_steps)) != int(cfg.num_steps):
+                mismatches.append(f"num_steps: saved={prev_cfg.get('num_steps')} vs cli={cfg.num_steps}")
+            if abs(float(prev_cfg.get("gae_lambda", cfg.gae_lambda)) - float(cfg.gae_lambda)) > 1e-6:
+                mismatches.append(f"gae_lambda: saved={prev_cfg.get('gae_lambda')} vs cli={cfg.gae_lambda}")
+            if abs(float(prev_cfg.get("gamma", cfg.gamma)) - float(cfg.gamma)) > 1e-6:
+                mismatches.append(f"gamma: saved={prev_cfg.get('gamma')} vs cli={cfg.gamma}")
+            if mismatches and not getattr(cfg, "allow_resume_mismatch", False):
+                raise ValueError(
+                    f"[PPO] Refusing `--resume` for `{cfg.name}` due to GAE horizon mismatch "
+                    f"({', '.join(mismatches)}). Changing these mid-run alters bootstrap bias and can cause "
+                    f"policy drift. Match the saved flags or pass `--allow-resume-mismatch` to override."
+                )
             if (
                 float(prev_cfg.get("adam_max_grad_norm", prev_cfg.get("max_grad_norm", 0.5))) != float(cfg.adam_max_grad_norm)
                 or float(prev_cfg.get("muon_max_grad_norm", prev_cfg.get("max_grad_norm", 0.5))) != float(cfg.muon_max_grad_norm)
@@ -142,8 +158,6 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                     "prefer a fresh optimizer (`--weights <ckpt>` without `--resume`) to avoid a transient Adam LR spike.",
                     flush=True,
                 )
-        except Exception:
-            pass
 
     dyn_reward = cfg.uses_dynamic_reward_shaping()
     use_async_collect = bool(
@@ -654,6 +668,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--name", default="default", help="Run identifier -> weights/rl_<name> & metrics/rl_<name>.")
     p.add_argument("--weights", default=None, help="Pretrained checkpoint to initialize from (BC or Critic Warmup).")
     p.add_argument("--resume", action="store_true", help="Resume optimizer, schedules, and step counts from `ckpt.pt`.")
+    p.add_argument("--allow-resume-mismatch", action="store_true", help="Allow `--resume` even if `num_steps`, `gae_lambda`, or `gamma` differ from saved config.json.")
     p.add_argument("--preset", choices=sorted(PRESETS.keys()), default="run95")
     p.add_argument("--seed", type=int, default=0)
 
@@ -783,7 +798,8 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--len-buckets", type=int, default=4)
     p.add_argument("--compile", action="store_true", help="Enable torch.compile (Inductor/Triton on Linux/WSL2).")
     p.add_argument("--compile-mode", choices=("default", "max-autotune-no-cudagraphs", "reduce-overhead"), default="default", help="torch.compile mode.")
-    p.add_argument("--no-async-collect", action="store_true", help="Disable double-buffered async CPU/GPU rollout collector.")
+    p.add_argument("--async-collect", action="store_true", help="Enable opt-in double-buffered async CPU/GPU rollout collector (recommended only with T>=64).")
+    p.add_argument("--no-async-collect", action="store_true", help="Disable double-buffered async CPU/GPU rollout collector (now default).")
     p.add_argument("--buf-device", default="", help="Set `cpu` if low on VRAM; empty keeps obs buffer on GPU.")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
 
@@ -988,7 +1004,8 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         len_buckets=ns.len_buckets,
         compile_model=ns.compile,
         compile_mode=str(ns.compile_mode),
-        async_collect=not ns.no_async_collect,
+        async_collect=bool(ns.async_collect and not ns.no_async_collect),
+        allow_resume_mismatch=bool(ns.allow_resume_mismatch),
         buf_device=ns.buf_device,
         device=ns.device,
     )
