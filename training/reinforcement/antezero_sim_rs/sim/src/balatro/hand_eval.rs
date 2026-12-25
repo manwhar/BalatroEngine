@@ -278,6 +278,8 @@ pub(crate) struct CoreCtx {
 	/// The fewest and the most cards the boss lets a play have.
 	pub(crate) lo: usize,
 	pub(crate) hi: usize,
+	/// Bitmask of cards eligible to be picked (`u32::MAX` when unfiltered).
+	pub(crate) elig_mask: u32,
 	/// The hand's cards of each rank: `cnt[0]` of any suit, `cnt[1 + q]` of
 	/// suit `q`.
 	cnt: [[u8; 13]; 5],
@@ -295,6 +297,7 @@ impl Default for CoreCtx {
 			sc: false,
 			lo: 1,
 			hi: 5,
+			elig_mask: u32::MAX,
 			cnt: [[0; 13]; 5],
 			scnt: [0; 4],
 		}
@@ -304,7 +307,14 @@ impl Default for CoreCtx {
 /// The context of the hand being selected in `g`. With `hide`, a face-down
 /// card has no rank and no suit.
 pub(crate) fn core_ctx(g: &Game, hide: bool) -> CoreCtx {
+	core_ctx_filtered(g, hide, u32::MAX, 1, 5)
+}
+
+/// Like [`core_ctx`], additionally restricting pickable cards to `elig` and
+/// card-count bounds to `[lo_f, hi_f]` (intersected with boss limits).
+pub(crate) fn core_ctx_filtered(g: &Game, hide: bool, elig: u32, lo_f: i32, hi_f: i32) -> CoreCtx {
 	let mut x = CoreCtx::default();
+	x.elig_mask = elig;
 	if g.flow.state != State::SelectingHand || g.is_terminal() {
 		return x;
 	}
@@ -312,6 +322,7 @@ pub(crate) fn core_ctx(g: &Game, hide: bool) -> CoreCtx {
 	x.nh = hc.len().min(MAX_HAND);
 	let smeared = g.areas.smeared();
 	for (i, cd) in hc.iter().take(x.nh).enumerate() {
+		let in_elig = ((elig >> i) & 1) != 0;
 		let stone = cd.is_stone() && !cd.vampired;
 		let id = cd.rank.id();
 		x.rank[i] = if !stone && (2..=14).contains(&id) {
@@ -332,6 +343,9 @@ pub(crate) fn core_ctx(g: &Game, hide: bool) -> CoreCtx {
 		if cd.forced.is_locked() {
 			x.forced |= 1u32 << i;
 		}
+		if !in_elig && !cd.forced.is_locked() {
+			continue;
+		}
 		for (q, sc) in x.scnt.iter_mut().enumerate() {
 			*sc += (x.suit[i] >> q) & 1;
 		}
@@ -344,14 +358,25 @@ pub(crate) fn core_ctx(g: &Game, hide: bool) -> CoreCtx {
 	}
 	x.ff = g.areas.has_joker(Joker::FourFingers);
 	x.sc = g.areas.has_joker(Joker::Shortcut);
-	let lo = if g.blind.active(BlindKind::Psychic) {
+	let boss_lo = if g.blind.active(BlindKind::Psychic) {
 		5usize
 	} else {
 		1usize
 	};
-	let hi = 5usize;
+	let lo = boss_lo.max(usize::try_from(lo_f.max(1)).unwrap_or(1));
+	let hi = 5usize.min(usize::try_from(hi_f.max(1)).unwrap_or(5));
 	let forced_cnt = num::index(x.forced.count_ones());
-	if lo.max(forced_cnt).max(1) <= hi.min(x.nh).min(5) {
+	let eff_nh = if elig == u32::MAX {
+		x.nh
+	} else {
+		let hand_m = if x.nh >= 32 {
+			u32::MAX
+		} else {
+			(1u32 << x.nh) - 1
+		};
+		num::index((hand_m & (elig | x.forced)).count_ones())
+	};
+	if lo.max(forced_cnt).max(1) <= hi.min(eff_nh).min(5) {
 		x.lo = lo.max(1);
 		x.hi = hi.min(5);
 	}
@@ -514,7 +539,7 @@ pub(crate) fn core_rule(ctx: &CoreCtx, hand: usize, prefix: u32) -> (u32, bool) 
 	} else {
 		(1u32 << ctx.nh) - 1
 	};
-	let avail = all_hand & !prefix;
+	let avail = (all_hand & ctx.elig_mask) & !prefix;
 	if rem_budget < 0 || ctx.nh == 0 {
 		return (0, false);
 	}

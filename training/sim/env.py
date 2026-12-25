@@ -188,6 +188,7 @@ class BalatroEnv:
         reorder_mask: bool = False,
         reward_deckfix: float = 0.0,
         auto_cashout: bool = False,
+        joker_filters: bool = False,
     ) -> None:
         assert deck in DECKS, f"unknown deck {deck!r}"
         self.deck, self.stake, self.max_steps = deck, int(stake), int(max_steps)
@@ -220,6 +221,8 @@ class BalatroEnv:
             core_kw["reorder_mask"] = True
         elif _supports_kw(antezero_sim.BalatroCoreEnv, "reorder_mask"):
             core_kw["reorder_mask"] = False
+        if bool(joker_filters) and _supports_kw(antezero_sim.BalatroCoreEnv, "joker_filters"):
+            core_kw["joker_filters"] = True
         self._core = antezero_sim.BalatroCoreEnv(**core_kw)
         self._core.set_reward_best_score(bool(reward_best_score))
         self._core.set_reward_deckfix(float(reward_deckfix))
@@ -464,6 +467,7 @@ class BalatroVecEnv:
         reorder_mask: bool = False,
         reward_deckfix: float = 0.0,
         auto_cashout: bool = False,
+        joker_filters: bool = False,
     ) -> None:
         self.n = int(n)
         self.num_envs = self.n
@@ -501,6 +505,8 @@ class BalatroVecEnv:
             vec_kw["reorder_mask"] = False
         if bool(auto_cashout) and _supports_kw(antezero_sim.BalatroCoreVecEnv, "auto_cashout"):
             vec_kw["auto_cashout"] = True
+        if bool(joker_filters) and _supports_kw(antezero_sim.BalatroCoreVecEnv, "joker_filters"):
+            vec_kw["joker_filters"] = True
         self._core = antezero_sim.BalatroCoreVecEnv(**vec_kw)
         self._core.set_reward_best_score(bool(reward_best_score))
         self._core.set_reward_deckfix(float(reward_deckfix))

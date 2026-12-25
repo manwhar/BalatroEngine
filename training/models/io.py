@@ -13,7 +13,7 @@ import torch.nn as nn
 
 from . import hand_select as HS
 from . import speed as SP
-from .policy import Policy, _hand_tables
+from .policy import Policy, VERBS, _hand_tables
 
 WEIGHTS_DIR = Path(__file__).resolve().parent.parent / "weights"
 
@@ -64,6 +64,7 @@ def model_config(
     combat_arm_dim: int = 0,
     emb_fix: bool = False,
     ent_enc: str = "id",
+    joker_filters: bool = False,
 ) -> dict[str, Any]:
     """Returns canonical model config dict stored alongside checkpoints."""
     base = dict(PRESETS[preset])
@@ -83,6 +84,7 @@ def model_config(
         "combat_arm_dim": max(0, int(combat_arm_dim)),
         "emb_fix": bool(emb_fix),
         "ent_enc": str(ent_enc or "id"),
+        "joker_filters": bool(joker_filters),
     }
 
 
@@ -103,6 +105,7 @@ def make_policy_from_config(mc: dict[str, Any], groups) -> Policy:
         combat_arm_dim=int(mc.get("combat_arm_dim", 0)),
         emb_fix=bool(mc.get("emb_fix", False)),
         ent_enc=str(mc.get("ent_enc", "id")),
+        joker_filters=bool(mc.get("joker_filters", False)),
     )
 
 
@@ -209,6 +212,7 @@ def load_checkpoint(
     combat_arm_dim: int | None = None,
     emb_fix: bool | None = None,
     ent_enc: str | None = None,
+    joker_filters: bool | None = None,
 ) -> tuple[Policy, dict[str, Any], dict[str, Any]]:
     """Loads `Policy`, model config, and raw checkpoint payload from a `.pt` file or run dir.
 
@@ -272,6 +276,11 @@ def load_checkpoint(
         mc["ent_enc"] = str(ent_enc)
     else:
         mc.setdefault("ent_enc", src_ee)
+    src_jf = bool(mc.get("joker_filters", False))
+    if joker_filters is not None:
+        mc["joker_filters"] = bool(joker_filters)
+    else:
+        mc.setdefault("joker_filters", src_jf)
 
     model = make_policy_from_config(mc, groups).to(dev)
     dst_sd = model.state_dict()
@@ -351,6 +360,19 @@ def load_checkpoint(
     ]
     if bad_missing:
         raise RuntimeError(f"Unexpected missing keys loading {p}: {bad_missing}")
+    if (not src_jf) and bool(mc.get("joker_filters", False)):
+        jf_v = next(i for i, (pref, _) in enumerate(VERBS) if pref == "JOKER_FRONT_")
+        with torch.no_grad():
+            model.jmove_gate.weight.zero_()
+            model.jmove_gate.bias.fill_(-3.0)
+            model.verb_head.weight[jf_v].zero_()
+            if model.verb_head.bias is not None:
+                model.verb_head.bias[jf_v].zero_()
+        print(
+            f"[Checkpoint] Migrated joker_filters=False -> True on {p.name} "
+            f"(jmove_gate.bias=-3.0, verb_head[{jf_v}]=0)",
+            flush=True,
+        )
     if missing or transferred:
         print(
             f"[Checkpoint] Loaded {p.name} with migration: "
@@ -391,6 +413,7 @@ def build_policy(
     combat_arm_dim: int | None = None,
     emb_fix: bool | None = None,
     ent_enc: str | None = None,
+    joker_filters: bool | None = None,
     embed_from: str | Path | None = None,
     weights: str | Path | None = None,
     len_buckets: int = 4,
@@ -414,6 +437,7 @@ def build_policy(
             combat_arm_dim=combat_arm_dim,
             emb_fix=emb_fix,
             ent_enc=ent_enc,
+            joker_filters=joker_filters,
         )
         emb: list[nn.Parameter] = [
             m.weight
@@ -436,6 +460,7 @@ def build_policy(
             combat_arm_dim=int(combat_arm_dim or 0),
             emb_fix=bool(emb_fix) if emb_fix is not None else False,
             ent_enc=str(ent_enc or "id"),
+            joker_filters=bool(joker_filters) if joker_filters is not None else False,
         )
         model = make_policy_from_config(mc, groups).to(device)
         emb_path = embed_from if embed_from is not None else PRESETS[preset]["embed_from"]

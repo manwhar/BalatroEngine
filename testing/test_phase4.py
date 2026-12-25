@@ -3492,6 +3492,141 @@ def test_speedup_pillars_cache_pickroll_rollout_and_async():
     print(f"PASS: test_speedup_pillars_cache_pickroll_rollout_and_async (chunked_mb_max_gd={max_gd:.2e})")
 
 
+def test_joker_filters_end_to_end_and_migration() -> None:
+    """Verifies joker_filters Rust/Python integration, shift-invariant gate migration, RustMaskGate bypass guard, and compile/grad."""
+    import json
+    import math
+    import os
+    import tempfile
+    from training.models.io import build_policy, load_checkpoint, model_config, save_checkpoint
+    from training.models.policy import VERBS
+    from training.sim.env import ACTION_INDEX, BalatroEnv, obs_layout
+
+    groups, _ = obs_layout()
+    gmap = {name: (off, r, c) for name, off, r, c in groups}
+    jk_off, jk_r, jk_c = gmap["jokers"]
+    pm_off, pm_r, pm_c = gmap["play_masks"]
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # (a) BalatroEnv(joker_filters=True): trigger DNA (j=0) -> col 21 active -> PLAY restricted to 1 card -> clears on PLAY
+    env = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, joker_filters=True, obs_hide_face_down=True)
+    try:
+        env.reset(seed=88)
+        env.step((ACTION_INDEX["SELECT_BLIND"], []))
+        st = json.loads(env.state_json())
+        st["joker_limit"] = 2
+        st["joker_real_limit"] = 2
+        st["jokers"] = [
+            _make_joker_json("j_dna", 9201),
+            _make_joker_json("j_trading", 9202),
+        ]
+        _, inf0 = env.load_state_json(json.dumps(st), auto_advance=False)
+        assert env.status()[0] == "SelectingHand"
+        jf0 = ACTION_INDEX["JOKER_FRONT_0"]
+        jf1 = ACTION_INDEX["JOKER_FRONT_1"]
+        assert bool(inf0["action_mask"][jf0]), "DNA should be triggerable on hand 1"
+        assert bool(inf0["action_mask"][jf1]), "Trading Card should be triggerable on discard 1"
+        jmat0 = env.obs_buffer[jk_off : jk_off + jk_r * jk_c].reshape(jk_r, jk_c)
+        assert jmat0[0, 20] > 0.5 and jmat0[0, 21] < 0.5
+
+        _, _, _, _, inf1 = env.step((jf0, []))
+        assert inf1["illegal"] == 0, "TRIGGER_JOKER must be legal and zero-cost"
+        jmat1 = env.obs_buffer[jk_off : jk_off + jk_r * jk_c].reshape(jk_r, jk_c)
+        assert jmat1[0, 21] > 0.5, "Joker col 21 (is_filter_active) must flip to 1 after triggering"
+        # DNA forces 1-card play and hides DISCARD
+        assert not bool(inf1["action_mask"][ACTION_INDEX["DISCARD"]]), "DNA filter should disallow DISCARD"
+        play_id = ACTION_INDEX["PLAY"]
+        assert bool(inf1["action_mask"][play_id])
+        play_v = env.model_sel_verb_idx if hasattr(env, "model_sel_verb_idx") else 0
+        assert int(inf1["sel_spec"][play_v, 1]) == 1, f"DNA filter should cap play hi=1, got {inf1['sel_spec'][play_v]}"
+
+        # Grab active obs tensor before clearing
+        obs_active = np.concatenate([env.obs_buffer.copy(), env._selbuf.copy()]).astype(np.float32)
+
+        _, _, _, _, inf2 = env.step((play_id, [0]))
+        assert inf2["illegal"] == 0, "Filtered 1-card PLAY must execute cleanly"
+        jmat2 = env.obs_buffer[jk_off : jk_off + jk_r * jk_c].reshape(jk_r, jk_c)
+        assert (jmat2[:, 21] < 0.5).all(), "Active filter must clear after PLAY"
+    finally:
+        env.close()
+
+    # (b) Migration joker_filters=False -> True: exact bias=-3.0, zeroed verb row, shift-invariant P(trigger), greedy preserved
+    with tempfile.TemporaryDirectory() as tmpd:
+        ck_path = Path(tmpd) / "old.pt"
+        net_old = build_policy(groups, "cpu", preset="d256", critic_type="hl_gauss", aux_heads=True, joker_filters=False)
+        mc_old = model_config(preset="d256", critic_type="hl_gauss", aux_heads=True, joker_filters=False)
+        jf_v = next(i for i, (pref, _) in enumerate(VERBS) if pref == "JOKER_FRONT_")
+        with torch.no_grad():
+            net_old.model.jmove_gate.weight.fill_(0.25)
+            net_old.model.jmove_gate.bias.fill_(1.2)
+            net_old.model.verb_head.weight[jf_v].fill_(0.5)
+            if net_old.model.verb_head.bias is not None:
+                net_old.model.verb_head.bias[jf_v].fill_(0.7)
+        save_checkpoint(ck_path, net_old.model, mc_old)
+
+        m_mig, mc_mig, _ = load_checkpoint(ck_path, groups, dev, joker_filters=True)
+        assert bool(mc_mig["joker_filters"]) is True
+        assert bool(m_mig.joker_filters) is True
+        assert abs(float(m_mig.jmove_gate.bias.item()) - (-3.0)) < 1e-6
+        assert float(m_mig.jmove_gate.weight.abs().max().item()) == 0.0
+        assert float(m_mig.verb_head.weight[jf_v].abs().max().item()) == 0.0
+        if m_mig.verb_head.bias is not None:
+            assert float(m_mig.verb_head.bias[jf_v].abs().max().item()) == 0.0
+
+        # Shift-invariant gate test: +10.0 vs -5.0 logit offsets must yield identical P(trigger) ≈ sigmoid(-3.0)
+        m_mig.eval()
+        mask_syn = torch.zeros(2, len(m_mig.actions), dtype=torch.bool, device=dev)
+        mask_syn[:, ACTION_INDEX["PLAY"]] = True
+        mask_syn[:, ACTION_INDEX["DISCARD"]] = True
+        mask_syn[:, ACTION_INDEX["JOKER_FRONT_0"]] = True
+        logits_syn = torch.zeros(2, len(m_mig.actions), device=dev)
+        logits_syn[0, ACTION_INDEX["PLAY"]] = 10.0
+        logits_syn[0, ACTION_INDEX["DISCARD"]] = 8.0
+        logits_syn[1, ACTION_INDEX["PLAY"]] = -5.0
+        logits_syn[1, ACTION_INDEX["DISCARD"]] = -7.0
+        ro_syn = torch.zeros(2, m_mig.d, device=dev)
+        lp_syn, _ = m_mig.action_dist(logits_syn, ro_syn, mask_syn)
+        p_trig = lp_syn[:, ACTION_INDEX["JOKER_FRONT_0"]].exp()
+        expected_p = 1.0 / (1.0 + math.exp(3.0))
+        assert torch.allclose(p_trig, torch.full_like(p_trig, expected_p), atol=1e-4), (
+            f"Shift-invariant P(trigger) mismatch: got {p_trig.tolist()}, expected {expected_p:.5f}"
+        )
+        assert (lp_syn.argmax(dim=1) == ACTION_INDEX["PLAY"]).all(), "Step-0 greedy argmax must remain PLAY"
+
+        # (c) RustMaskGate returns mask_avail=False whenever joker col 21 > 0.5
+        x_act = torch.from_numpy(obs_active).unsqueeze(0).to(dev)
+        x_act[:, pm_off : pm_off + pm_r * pm_c] = 0.0
+        x_act[:, pm_off] = 1.0  # force non-empty play_masks entry for row 0
+        x_act[:, pm_off + pm_c * 11] = 1.0  # generic PLAY hand row (index 11)
+        out_a = m_mig(x_act, extra=True)
+        v_play = torch.zeros(1, dtype=torch.long, device=dev)
+        hi_play = torch.full((1,), 5, dtype=torch.long, device=dev)
+        m_avail_on, _, _ = m_mig._eval_rust_mask_gate(x_act, v_play, hi_play, out_a[2], out_a[3])
+        assert not bool(m_avail_on.item()), "RustMaskGate must be disabled when joker col 21 > 0.5"
+        x_inact = x_act.clone()
+        x_inact[:, jk_off + 21 : jk_off + jk_r * jk_c : jk_c] = 0.0
+        m_avail_off, _, _ = m_mig._eval_rust_mask_gate(x_inact, v_play, hi_play, out_a[2], out_a[3])
+        assert bool(m_avail_off.item()), "RustMaskGate should be available when no joker filter is active"
+
+        # (d) Forward + action_dist + evaluate_actions finite grads (compile if CUDA/Linux)
+        can_compile = dev.type == "cuda" and os.name != "nt"
+        net_run = build_policy(groups, dev, weights=ck_path, joker_filters=True, compile_model=can_compile)
+        net_run.model.train()
+        m_eval = mask_syn[:1].clone()
+        a_eval = torch.tensor([ACTION_INDEX["JOKER_FRONT_0"]], dtype=torch.long, device=dev)
+        sp_eval = torch.tensor([[-1, 0, -1, 0]], dtype=torch.long, device=dev)
+        pk_eval = torch.full((1, 5), -1, dtype=torch.long, device=dev)
+        pm_eval = torch.zeros((1, 5), dtype=torch.int32, device=dev)
+        lp_e, v_e, ent_e = net_run.model.evaluate_actions(x_inact, m_eval, a_eval, sp_eval, pk_eval, pm_eval, amp=can_compile)
+        loss_e = -(lp_e.mean()) + 0.1 * (v_e.pow(2).mean()) - 0.001 * ent_e
+        assert torch.isfinite(loss_e).item()
+        loss_e.backward()
+        assert net_run.model.jmove_gate.bias.grad is not None and torch.isfinite(net_run.model.jmove_gate.bias.grad).all().item()
+        assert net_run.model.jmove_gate.weight.grad is not None and torch.isfinite(net_run.model.jmove_gate.weight.grad).all().item()
+
+    print(f"PASS: test_joker_filters_end_to_end_and_migration (p_trig={p_trig[0].item():.5f}, compile={can_compile})")
+
+
 if __name__ == "__main__":
     test_gumbel_mcts_operators()
     test_symbolic_macro_candidates_and_utility_reorders()
@@ -3527,4 +3662,5 @@ if __name__ == "__main__":
     test_pick_loop_v2_zero_init_and_grads()
     test_entity_encoder_rolemat_and_optim()
     test_speedup_pillars_cache_pickroll_rollout_and_async()
+    test_joker_filters_end_to_end_and_migration()
     print("ALL PHASE 4 TESTS PASSED!")

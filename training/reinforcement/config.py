@@ -179,6 +179,7 @@ class RLConfig:
     money_per_reward: float = 15.0
     pwin_mode: bool = False          # Phase 3 convenience preset (P(win) objective + transition guardrails)
     reorder_mask: bool = True
+    joker_filters: bool = False
     disable_softlocks: bool = True
     obs_hide_face_down: bool = True
 

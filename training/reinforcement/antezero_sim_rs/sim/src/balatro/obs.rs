@@ -475,11 +475,12 @@ pub(super) fn write_obs(
 	out: &mut [f32],
 ) {
 	let mut tmp = Vec::new();
-	write_obs_with_cache(g, hide_face_down, best_score, jokers_reordered, &mut tmp, out);
+	write_obs_with_cache(g, hide_face_down, best_score, jokers_reordered, 0, 0, &mut tmp, out);
 }
 
 pub(super) fn write_obs_with_cache(
 	g: &mut Game, hide_face_down: bool, best_score: Option<f64>, jokers_reordered: bool,
+	joker_triggerable: u32, joker_filter_active: u32,
 	preview_cache: &mut Vec<BuildPreview>, out: &mut [f32],
 ) {
 	g.update_derived();
@@ -504,7 +505,15 @@ pub(super) fn write_obs_with_cache(
 	}
 
 	let mut counts = [0usize; 10];
-	off += write_active_areas(g, &ox, &ox_open, &mut counts, &mut out[off..]);
+	off += write_active_areas(
+		g,
+		&ox,
+		&ox_open,
+		joker_triggerable,
+		joker_filter_active,
+		&mut counts,
+		&mut out[off..],
+	);
 	counts[7] = write_deck(g, &ox, &ox_open, &mut out[off..off + MAX_DECK * CARD_F]);
 	off += MAX_DECK * CARD_F;
 
@@ -609,7 +618,8 @@ fn deck_stats_row<'a>(cards: impl Iterator<Item = &'a PlayingCard>, out: &mut [f
 }
 
 fn write_active_areas(
-	g: &Game, ox: &ObsCtx, ox_open: &ObsCtx, counts: &mut [usize; 10], out: &mut [f32],
+	g: &Game, ox: &ObsCtx, ox_open: &ObsCtx, joker_triggerable: u32, joker_filter_active: u32,
+	counts: &mut [usize; 10], out: &mut [f32],
 ) -> usize {
 	let mut off = 0usize;
 	counts[0] = g.areas.hand.cards.len().min(MAX_HAND);
@@ -625,7 +635,18 @@ fn write_active_areas(
 
 	counts[1] = g.areas.jokers.len().min(MAX_JOKERS);
 	for (i, c) in g.areas.jokers.iter().take(counts[1]).enumerate() {
-		non_playing_card_features(g, c, &mut out[off + i * CARD_F..off + (i + 1) * CARD_F], ox);
+		let slice = &mut out[off + i * CARD_F..off + (i + 1) * CARD_F];
+		non_playing_card_features(g, c, slice, ox);
+		slice[20] = if ((joker_triggerable >> i) & 1) != 0 {
+			1.0
+		} else {
+			0.0
+		};
+		slice[21] = if ((joker_filter_active >> i) & 1) != 0 {
+			1.0
+		} else {
+			0.0
+		};
 	}
 	off += MAX_JOKERS * CARD_F;
 
@@ -792,13 +813,18 @@ pub(super) fn write_hand_ctx(g: &Game, core: &CoreCtx, out: &mut [i32]) {
 		return;
 	}
 	for (i, slot) in out.iter_mut().enumerate().take(core.nh) {
+		let forced_bit = (core.forced >> i) & 1 != 0;
+		let eligible = ((core.elig_mask >> i) & 1) != 0 || forced_bit;
+		if !eligible {
+			continue;
+		}
 		let rank = if core.rank[i] >= 0 {
 			i32::from(core.rank[i]) + 2
 		} else {
 			0
 		};
 		let stone = i32::from(core.rank[i] < 0);
-		let forced = i32::from((core.forced >> i) & 1 != 0);
+		let forced = i32::from(forced_bit);
 		*slot = rank | (i32::from(core.suit[i]) << 4) | (stone << 8) | (forced << 9) | (1 << 10);
 	}
 	out[24] = num::id(core.nh);

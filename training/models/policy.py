@@ -46,6 +46,12 @@ N_CENTER, N_BLIND, N_TAG = 300, 31, 25
 _HAND_TABLES: dict[torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
 
+def _sample_categorical_lp(lp: torch.Tensor) -> torch.Tensor:
+    """Exact sync-free categorical sample from log-probs (zero GPU->CPU syncs, compile-friendly)."""
+    u = torch.empty_like(lp, dtype=torch.float32).exponential_().clamp_min_(1e-12)
+    return (lp.float() - u.log()).argmax(dim=-1)
+
+
 def _hand_tables(dev: torch.device):
     """Per-device LUT evaluating formed poker hand from picked cards in real time."""
     t = _HAND_TABLES.get(dev)
@@ -151,6 +157,7 @@ class Policy(nn.Module):
         combat_arm_dim: int = 0,
         emb_fix: bool = False,
         ent_enc: str = "id",
+        joker_filters: bool = False,
     ):
         super().__init__()
         self.d = d
@@ -164,6 +171,7 @@ class Policy(nn.Module):
         self.combat_arm_dim = max(0, int(combat_arm_dim))
         self.emb_fix = bool(emb_fix)
         self.ent_enc = str(ent_enc or "id")
+        self.joker_filters = bool(joker_filters)
         if self.ent_enc not in ("id", "rolemat"):
             raise ValueError(f"Unknown ent_enc: {self.ent_enc!r} (expected 'id' or 'rolemat')")
         self.prefix_tokens = 7 if self.multi_glob_tokens else 4
@@ -331,6 +339,8 @@ class Policy(nn.Module):
         self.jmove_gate = nn.Linear(d, 1)
         nn.init.zeros_(self.jmove_gate.weight)
         nn.init.zeros_(self.jmove_gate.bias)
+        if self.joker_filters:
+            nn.init.constant_(self.jmove_gate.bias, -3.0)
 
         card_hand = torch.full((N_CENTER + 1,), -1, dtype=torch.long)
         for k, h in PLANET_HANDS.items():
@@ -724,8 +734,16 @@ class Policy(nn.Module):
         m_jm = mask & self.jmove_mask
         m_other = mask & ~self.jmove_mask
         any_jm = m_jm.any(1, keepdim=True)
-        gate_l = self.jmove_gate(ro).float().masked_fill(~any_jm, -1e9)
-        lp_top = F.log_softmax(torch.cat([logits.float().masked_fill(~m_other, -1e9), gate_l], dim=1), -1)
+        other_logits = logits.float().masked_fill(~m_other, -1e9)
+        if self.joker_filters:
+            has_other = m_other.any(1, keepdim=True)
+            safe_other = torch.where(has_other, other_logits, torch.zeros_like(other_logits))
+            lse_other = torch.logsumexp(safe_other, dim=-1, keepdim=True)
+            gate_raw = torch.where(has_other, lse_other + self.jmove_gate(ro).float(), self.jmove_gate(ro).float())
+        else:
+            gate_raw = self.jmove_gate(ro).float()
+        gate_l = gate_raw.masked_fill(~any_jm, -1e9)
+        lp_top = F.log_softmax(torch.cat([other_logits, gate_l], dim=1), -1)
         lp_sub = F.log_softmax(logits.float().masked_fill(~m_jm, -1e9), -1)
         lp_all = torch.where(self.jmove_mask, lp_top[:, -1:] + lp_sub, lp_top[:, :-1]).masked_fill(~mask, -1e9)
         p_top, p_sub = lp_top.exp(), lp_sub.exp()
@@ -1202,7 +1220,7 @@ class Policy(nn.Module):
             masked_lg = lg.masked_fill(~allow, -1e9)
             lp_all = F.log_softmax(masked_lg, dim=-1)
             probs = lp_all.exp()
-            c = masked_lg.argmax(-1) if greedy else torch.multinomial(probs, 1, True).squeeze(1)
+            c = masked_lg.argmax(-1) if greedy else _sample_categorical_lp(lp_all)
             live = ~done
             n_live = n_live + live.float()
             lp_sum = lp_sum + lp_all.gather(1, c[:, None]).squeeze(1) * live
@@ -1300,7 +1318,8 @@ class Policy(nn.Module):
 
         pm_all = self.part(x, "play_masks")
         rmask = (pm_all.gather(1, pm_ht_c[:, None, None].expand(-1, 1, MAX_HAND)).squeeze(1) > 0.5) & is_play_v[:, None]
-        mask_avail = is_play_v & rmask.any(dim=1)
+        filter_active = (self.part(x, "jokers")[..., 21] > 0.5).any(dim=1)
+        mask_avail = is_play_v & rmask.any(dim=1) & ~filter_active
         ro = glob_h[:, 0].float()
         verb_emb = self.sel_verb(v_c).float()
         rmask_f = rmask.float()
@@ -1436,7 +1455,7 @@ class Policy(nn.Module):
                 tgt_sub = self.sel_ht[vi.index_select(0, ptr_idx).clamp(min=0)]
                 _run_subset(ptr_idx, use_mask=bool((tgt_sub >= 0).any().item()))
 
-        if bool(use_rust.any().item()):
+        if self.rust_mask is not None:
             rust_pk = self._rmask_to_picks(rmask, hctx_t=hctx_t, x=x)
             pk = torch.where(use_rust[:, None], rust_pk, pk)
             if record:
@@ -1481,11 +1500,11 @@ class Policy(nn.Module):
             else:
                 t = max(1e-3, float(action_temp))
             mu_lp_a = F.log_softmax((lp_a.float() / t).masked_fill(~mask, -1e9), dim=-1)
-            a = torch.multinomial(mu_lp_a.exp(), 1, True).squeeze(1)
+            a = _sample_categorical_lp(mu_lp_a)
             lp = lp_a.gather(1, a[:, None]).squeeze(1)
             mu_lp = mu_lp_a.gather(1, a[:, None]).squeeze(1).to(lp.dtype)
         else:
-            a = torch.multinomial(lp_a.exp(), 1, True).squeeze(1)
+            a = _sample_categorical_lp(lp_a)
             lp = lp_a.gather(1, a[:, None]).squeeze(1)
             mu_lp = lp
         pk, lp_pk, sp_t, pm_ = self.decode_action_picks(

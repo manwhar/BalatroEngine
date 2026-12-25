@@ -696,6 +696,7 @@ class AsyncCRNCollector:
         act_play = act_disc = act_jmove = act_shop = 0
         solver_overrides = 0
         actor_active_steps = 0
+        prn = getattr(self.net, "pick_roll_nomask", None)
 
         while self._ready_steps < target_steps:
             x, mask, spec_t, hctx_t, hctx_np = self._build_dev_inputs()
@@ -721,10 +722,10 @@ class AsyncCRNCollector:
                         is_mac_a = (pre_obs_np[act_i, sc_off + 0] > 0.5) | (pre_obs_np[act_i, sc_off + 3] > 0.5) | (pre_obs_np[act_i, sc_off + 4 : sc_off + 9].max(axis=1) > 0.5)
                         t_a = torch.where(torch.from_numpy(is_mac_a).to(self.dev), float(self.macro_temp), 1.0)
                         with torch.no_grad():
-                            aa, lpa, va, pka, spa_o, pma, blpa = model.act(xa, ma, spa, hca, hca_np, amp=self.amp, pick_fn=self.net.pick_roll, action_temp=t_a, return_behav_lp=True)
+                            aa, lpa, va, pka, spa_o, pma, blpa = model.act(xa, ma, spa, hca, hca_np, amp=self.amp, pick_fn=self.net.pick_roll, pick_roll_nomask=prn, action_temp=t_a, return_behav_lp=True)
                     else:
                         with torch.no_grad():
-                            aa, lpa, va, pka, spa_o, pma = model.act(xa, ma, spa, hca, hca_np, amp=self.amp, pick_fn=self.net.pick_roll)
+                            aa, lpa, va, pka, spa_o, pma = model.act(xa, ma, spa, hca, hca_np, amp=self.amp, pick_fn=self.net.pick_roll, pick_roll_nomask=prn)
                         blpa = lpa
                     a[idx_a], lp[idx_a], behav_lp[idx_a], v[idx_a] = aa, lpa.float(), blpa.float(), va.float()
                     pk[idx_a], sp[idx_a], pm[idx_a] = pka, spa_o, pma.to(pm.dtype)
@@ -758,6 +759,7 @@ class AsyncCRNCollector:
                         hctx_np,
                         amp=self.amp,
                         pick_fn=self.net.pick_roll,
+                        pick_roll_nomask=prn,
                         action_temp=temp_t,
                         return_behav_lp=True,
                     )
@@ -765,7 +767,7 @@ class AsyncCRNCollector:
             else:
                 with torch.no_grad():
                     a, lp, v, pk, sp, pm = model.act(
-                        x, mask, spec_t, hctx_t, hctx_np, amp=self.amp, pick_fn=self.net.pick_roll
+                        x, mask, spec_t, hctx_t, hctx_np, amp=self.amp, pick_fn=self.net.pick_roll, pick_roll_nomask=prn
                     )
                 behav_lp = lp
                 phase_actor_mask_np = None

@@ -50,7 +50,10 @@ _STRONG_SKIP_TAG_IDS: frozenset[int] = frozenset(
     if k in IDS.get("tag", {})
 )
 
-# Action category LUT: 0=other, 1=play, 2=discard, 3=jmove, 4=shop
+# Action category LUT: 0=other, 1=play, 2=discard, 3=jmove, 4=shop, 5=jfilter (per-collector copy when joker_filters=True)
+_JOKER_FRONT_IDS = np.array(
+    [i for i, a in enumerate(ACTIONS) if a.startswith("JOKER_FRONT_")], dtype=np.int32
+)
 _ACTION_CAT = np.zeros(len(ACTIONS), dtype=np.int32)
 for _aid, _aname in enumerate(ACTIONS):
     if _aname == "PLAY" or _aname.startswith("PLAY_"):
@@ -113,6 +116,9 @@ class RolloutCollector:
         self.full_combat = bool(full_combat)
         self.combat_weights_estimator = combat_weights_estimator
         self.mask_solver_actor = bool(mask_solver_actor)
+        self._action_cat = _ACTION_CAT.copy()
+        if bool(getattr(net.model, "joker_filters", False)):
+            self._action_cat[_JOKER_FRONT_IDS] = 5
         self._gmap: dict[str, tuple[int, int, int]] = dict(getattr(net.model, "g", {}))
 
         self.obs_pin: torch.Tensor | None = None
@@ -217,7 +223,7 @@ class RolloutCollector:
         skip_opps = 0
         blinds_step = 0
         games = 0
-        act_play = act_disc = act_shop = act_jmove = 0
+        act_play = act_disc = act_shop = act_jmove = act_jfilter = 0
         total_actions = 0
         solver_overrides = 0
         actor_active_steps = 0
@@ -414,11 +420,12 @@ class RolloutCollector:
                             lethal_generic_misses += 1
 
             total_actions += len(exec_a_np)
-            cats = np.bincount(_ACTION_CAT[exec_a_np], minlength=5)
+            cats = np.bincount(self._action_cat[exec_a_np], minlength=6)
             act_play += int(cats[1])
             act_disc += int(cats[2])
             act_jmove += int(cats[3])
             act_shop += int(cats[4])
+            act_jfilter += int(cats[5])
 
             rseeds = self.curriculum.random_seeds(self.seed_rng)
             o, r, term, trunc, info = self.env.step(exec_a_np, exec_pk_np, reset_seeds=rseeds)
@@ -511,6 +518,7 @@ class RolloutCollector:
             "act_disc_share": act_disc / denom,
             "act_shop_share": act_shop / denom,
             "act_jmove_share": act_jmove / denom,
+            "act_jfilter_share": act_jfilter / denom,
             "reorder_unneeded_share": reorder_unneeded / denom,
             "lethal_generic_misses": float(lethal_generic_misses),
             "skip_rate": float(skip_blinds / skip_opps) if skip_opps > 0 else 0.0,
@@ -566,6 +574,9 @@ class DoubleBufferedRolloutCollector:
             np.random.default_rng(int(seed) + 999_983),
             np.random.default_rng(int(seed) + 1_999_983),
         )
+        self._action_cat = _ACTION_CAT.copy()
+        if bool(getattr(net.model, "joker_filters", False)):
+            self._action_cat[_JOKER_FRONT_IDS] = 5
         self._gmap: dict[str, tuple[int, int, int]] = dict(getattr(net.model, "g", {}))
 
         # Bind pinned staging buffers directly to each env half
@@ -706,7 +717,7 @@ class DoubleBufferedRolloutCollector:
 
         illegal = dead_ends = softlocks = reorder_unneeded = 0
         lethal_generic_misses = skip_blinds = skip_opps = blinds_step = games = 0
-        act_play = act_disc = act_shop = act_jmove = total_actions = 0
+        act_play = act_disc = act_shop = act_jmove = act_jfilter = total_actions = 0
         self.completed_blinds.clear()
         self.completed_returns.clear()
 
@@ -848,11 +859,12 @@ class DoubleBufferedRolloutCollector:
                     buf.stage_step_meta_slice(t, sl, self.curricula[h].cur_is_pool_mask, self.cur_ante[h])
 
                     total_actions += len(a_np)
-                    cats = np.bincount(_ACTION_CAT[a_np], minlength=5)
+                    cats = np.bincount(self._action_cat[a_np], minlength=6)
                     act_play += int(cats[1])
                     act_disc += int(cats[2])
                     act_jmove += int(cats[3])
                     act_shop += int(cats[4])
+                    act_jfilter += int(cats[5])
 
                     rseeds = self.curricula[h].random_seeds(self.seed_rngs[h])
                     pending_meta[h] = (t, a_np, has_bp_bs, lethal_pen_mask)
@@ -893,6 +905,7 @@ class DoubleBufferedRolloutCollector:
             "act_disc_share": act_disc / denom,
             "act_shop_share": act_shop / denom,
             "act_jmove_share": act_jmove / denom,
+            "act_jfilter_share": act_jfilter / denom,
             "reorder_unneeded_share": reorder_unneeded / denom,
             "lethal_generic_misses": float(lethal_generic_misses),
             "skip_rate": float(skip_blinds / skip_opps) if skip_opps > 0 else 0.0,

@@ -1258,6 +1258,7 @@ mod tests {
 			hide_face_down: true,
 			record: false,
 			auto_cashout: false,
+			joker_filters: false,
 		}
 	}
 

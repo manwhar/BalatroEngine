@@ -41,6 +41,7 @@ fn make_config(
 	reward_money: bool, money_per_reward: f32, reward_chips: f32, reward_blue_seal: f32,
 	reward_skip_deferred: bool, step_cost: f32, toggle_cost: f32, reorder_mask: bool,
 	disable_softlocks: bool, obs_hide_face_down: bool, record: bool, auto_cashout: bool,
+	joker_filters: bool,
 ) -> PyResult<BalConfig> {
 	let (back, stake) = parse_deck(deck, stake)?;
 	if max_steps <= 0 {
@@ -77,6 +78,7 @@ fn make_config(
 		hide_face_down: obs_hide_face_down,
 		record,
 		auto_cashout,
+		joker_filters,
 	})
 }
 
@@ -465,6 +467,7 @@ impl PyBalatroEnv {
 		obs_hide_face_down = false,
 		record = false,
 		auto_cashout = false,
+		joker_filters = false,
 	))]
 	#[expect(
 		clippy::too_many_arguments,
@@ -477,6 +480,7 @@ impl PyBalatroEnv {
 		reward_money: bool, money_per_reward: f32, reward_chips: f32, reward_blue_seal: f32,
 		reward_skip_deferred: bool, step_cost: f32, toggle_cost: f32, reorder_mask: bool,
 		disable_softlocks: bool, obs_hide_face_down: bool, record: bool, auto_cashout: bool,
+		joker_filters: bool,
 	) -> PyResult<PyBalatroEnv> {
 		let cfg = make_config(
 			deck,
@@ -500,6 +504,7 @@ impl PyBalatroEnv {
 			obs_hide_face_down,
 			record,
 			auto_cashout,
+			joker_filters,
 		)?;
 		Ok(PyBalatroEnv {
 			env: BalEnv::new(cfg),
@@ -785,6 +790,7 @@ impl PyBalatroVecEnv {
 		obs_hide_face_down = false,
 		record = false,
 		auto_cashout = false,
+		joker_filters = false,
 	))]
 	#[expect(
 		clippy::too_many_arguments,
@@ -797,7 +803,7 @@ impl PyBalatroVecEnv {
 		reward_lose_partial: bool, reward_money: bool, money_per_reward: f32, reward_chips: f32,
 		reward_blue_seal: f32, reward_skip_deferred: bool, step_cost: f32, toggle_cost: f32,
 		reorder_mask: bool, disable_softlocks: bool, obs_hide_face_down: bool, record: bool,
-		auto_cashout: bool,
+		auto_cashout: bool, joker_filters: bool,
 	) -> PyResult<PyBalatroVecEnv> {
 		if num_envs == 0 {
 			return Err(PyValueError::new_err("num_envs must be > 0"));
@@ -824,6 +830,7 @@ impl PyBalatroVecEnv {
 			obs_hide_face_down,
 			record,
 			auto_cashout,
+			joker_filters,
 		)?;
 		if threads == 0 {
 			return Err(PyValueError::new_err("threads must be > 0"));

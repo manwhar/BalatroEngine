@@ -28,6 +28,8 @@ class AnchorPolicy:
         *,
         len_buckets: int = 4,
         multi_glob_tokens: bool | None = None,
+        compile_model: bool = False,
+        compile_mode: str = "default",
     ) -> None:
         net = build_policy(
             groups,
@@ -35,7 +37,8 @@ class AnchorPolicy:
             weights=weights_path,
             len_buckets=len_buckets,
             multi_glob_tokens=multi_glob_tokens,
-            compile_model=False,
+            compile_model=compile_model,
+            compile_mode=compile_mode,
         )
         self.model = net.model
         self.pick_fn = net.pick_train or net.model.pick_cards

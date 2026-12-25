@@ -13,9 +13,13 @@ def compute_lr(cfg, update: int, steps: int, kl_ctl: dict) -> float:
     if warmup_u > 0 and update < warmup_u:
         base_lr = lr_floor + (lr0 - lr_floor) * float(update + 1) / float(warmup_u)
     elif cfg.lr_schedule == "exp":
-        tau = -cfg.lr_decay_updates / math.log(max(1e-6, lr_floor / max(1e-6, lr0 - lr_floor)))
-        adj_u = max(0, update - warmup_u)
-        base_lr = lr_floor + (lr0 - lr_floor) * math.exp(-adj_u / max(1.0, tau))
+        if lr0 <= lr_floor:
+            base_lr = lr_floor
+        else:
+            ratio = min(0.5, max(1e-6, lr_floor / (lr0 - lr_floor)))
+            tau = -cfg.lr_decay_updates / math.log(ratio)
+            adj_u = max(0, update - warmup_u)
+            base_lr = lr_floor + (lr0 - lr_floor) * math.exp(-adj_u / max(1.0, tau))
     else:
         frac = min(1.0, float(steps) / float(max(1, cfg.total_steps)))
         base_lr = lr_floor + (lr0 - lr_floor) * (1.0 - frac)

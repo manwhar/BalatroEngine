@@ -9,6 +9,7 @@ mod deckfix;
 mod discard_preview;
 mod hand_eval;
 mod ids;
+mod joker_filters;
 mod macro_ctx;
 mod obs;
 mod order_mask;
@@ -21,7 +22,8 @@ use std::sync::Arc;
 
 pub use self::combat_arms::{COMBAT_ARM_F, MAX_COMBAT_ARMS};
 pub use self::deckfix::{DeckMetrics, deck_metrics};
-pub(crate) use self::hand_eval::{CoreCtx, HS_ANY, MAX_HAND, N_HANDS, core_ctx, core_rule};
+pub(crate) use self::hand_eval::{CoreCtx, HS_ANY, MAX_HAND, N_HANDS, core_ctx, core_ctx_filtered, core_rule};
+use self::joker_filters::{FilterMode, combined_active_filter, triggerable_mask};
 use self::hand_eval::{sel_ctx, sel_eval};
 pub use self::hand_eval::{HS_CTX, straight_lut};
 pub use self::ids::{jokers_by_key, vouchers_by_key};
@@ -291,6 +293,8 @@ pub struct BalConfig {
 	/// Auto-press `ACT_CASH_OUT` inside [`BalEnv::auto_advance`] whenever
 	/// `RoundEval` is reached (non-terminal), skipping inter-round cashout steps.
 	pub auto_cashout: bool,
+	/// Enable zero-turn masked joker-trigger filters on unused `ACT_JOKER_FRONT + j` IDs.
+	pub joker_filters: bool,
 }
 
 impl Default for BalConfig {
@@ -319,6 +323,7 @@ impl Default for BalConfig {
 			hide_face_down: false,
 			record: false,
 			auto_cashout: false,
+			joker_filters: false,
 		}
 	}
 }
@@ -409,6 +414,10 @@ pub struct BalEnv {
 	/// The jokers were reordered since the last other action: one reorder
 	/// per decision.
 	jokers_reordered: bool,
+	/// Bitmask of jokers whose filter is active for the next Play/Discard.
+	active_joker_filters: u32,
+	/// Number of joker-filter toggles taken since the last Play/Discard.
+	filter_steps_this_hand: u8,
 	skips_pending: i32,
 	blue_seals: i32,
 	earned: f64,
@@ -501,6 +510,8 @@ impl BalEnv {
 			deck_ent_min: 0.0,
 			deck_round: -1,
 			jokers_reordered: false,
+			active_joker_filters: 0,
+			filter_steps_this_hand: 0,
 			skips_pending: 0,
 			blue_seals: 0,
 			earned: 0.0,
@@ -551,6 +562,8 @@ impl BalEnv {
 		self.steps = 0;
 		self.endless = self.start.is_some() && self.g.run_won() && self.cfg.endless_ante > 8;
 		self.jokers_reordered = false;
+		self.active_joker_filters = 0;
+		self.filter_steps_this_hand = 0;
 		self.win_score = 0.0;
 		self.best_score = 0.0;
 		self.blue_seals = self.count_blue_seals();
@@ -585,6 +598,18 @@ impl BalEnv {
 	}
 
 	fn refresh_core(&mut self) {
+		if self.cfg.joker_filters && self.active_joker_filters != 0 {
+			if let Some(cf) = combined_active_filter(
+				&self.g,
+				self.active_joker_filters,
+				self.cfg.hide_face_down,
+			) && cf.mode == FilterMode::Play
+			{
+				self.core_cache =
+					core_ctx_filtered(&self.g, self.cfg.hide_face_down, cf.elig, cf.lo, cf.hi);
+				return;
+			}
+		}
 		self.core_cache = core_ctx(&self.g, self.cfg.hide_face_down);
 	}
 
@@ -598,6 +623,8 @@ impl BalEnv {
 		self.steps = 0;
 		self.endless = self.g.run_won() && self.cfg.endless_ante > 8;
 		self.jokers_reordered = false;
+		self.active_joker_filters = 0;
+		self.filter_steps_this_hand = 0;
 		self.win_score = 0.0;
 		self.best_score = 0.0;
 		self.blue_seals = self.count_blue_seals();
@@ -817,13 +844,37 @@ impl BalEnv {
 		let st = self.g.flow.state;
 		let nh = self.g.areas.hand.cards.len().min(MAX_HAND);
 		let hand_state = st == State::SelectingHand || st.is_pack();
+		let active_cf = if self.cfg.joker_filters && self.active_joker_filters != 0 {
+			combined_active_filter(&self.g, self.active_joker_filters, self.cfg.hide_face_down)
+		} else {
+			None
+		};
 		if st == State::SelectingHand {
 			let av = if nh > 0 { self.hands_available() } else { 0 };
-			m[ACT_PLAY] = u8::from((av >> HS_ANY) & 1 != 0);
+			let allow_play = active_cf.is_none_or(|cf| cf.mode == FilterMode::Play);
+			let allow_disc = active_cf.is_none_or(|cf| cf.mode == FilterMode::Discard);
+			let ht_mask = active_cf.map_or(u16::MAX, |cf| cf.ht_mask);
+			m[ACT_PLAY] =
+				u8::from(allow_play && ((ht_mask >> HS_ANY) & 1 != 0) && ((av >> HS_ANY) & 1 != 0));
 			for h in 0..N_HANDS - 1 {
-				m[ACT_PLAY_HAND + h] = u8::from((av >> h) & 1 != 0);
+				m[ACT_PLAY_HAND + h] =
+					u8::from(allow_play && ((ht_mask >> h) & 1 != 0) && ((av >> h) & 1 != 0));
 			}
-			m[ACT_DISCARD] = u8::from(nh > 0 && self.g.round.discards_left > 0.0);
+			m[ACT_DISCARD] = u8::from(allow_disc && nh > 0 && self.g.round.discards_left > 0.0);
+			if self.cfg.joker_filters {
+				let tm = triggerable_mask(
+					&self.g,
+					self.active_joker_filters,
+					self.filter_steps_this_hand,
+					self.cfg.hide_face_down,
+				);
+				let nj = self.g.areas.jokers.len().min(MAX_JOKERS);
+				for j in 0..nj {
+					if ((tm >> j) & 1) != 0 {
+						m[ACT_JOKER_FRONT + j] = 1;
+					}
+				}
+			}
 		}
 		if st == State::BlindSelect {
 			m[ACT_SELECT_BLIND] = 1;
@@ -848,32 +899,35 @@ impl BalEnv {
 		if st.is_pack() {
 			self.mask_pack(st, m);
 		}
-		let nj = self.g.areas.jokers.len().min(MAX_JOKERS);
-		for i in 0..nj {
-			m[ACT_SELL_JOKER + i] = u8::from(self.g.check(Action::SellJoker(num::byte(i))).is_ok());
-		}
-		let can_reorder_state =
-			matches!(st, State::SelectingHand | State::Shop | State::BlindSelect) || st.is_pack();
-		m[ACT_REORDER_JOKERS] = u8::from(
-			!self.jokers_reordered
-				&& nj >= 2
-				&& can_reorder_state
-				&& (!self.cfg.reorder_mask || order_may_matter(&self.g)),
-		);
-		for (i, c) in self.g.areas.consumables.iter().take(MAX_CONS).enumerate() {
-			m[ACT_SELL_CONS + i] =
-				u8::from(self.g.check(Action::SellConsumable(num::byte(i))).is_ok());
-			let usable = if hand_state && needs_target(c) {
-				self.target_feasible(c)
-			} else {
-				self.g
-					.check(Action::UseConsumable {
-						index: num::byte(i),
-						targets: CardMask::EMPTY,
-					})
-					.is_ok()
-			};
-			m[ACT_USE_CONS + i] = u8::from(usable);
+		if active_cf.is_none() {
+			let nj = self.g.areas.jokers.len().min(MAX_JOKERS);
+			for i in 0..nj {
+				m[ACT_SELL_JOKER + i] =
+					u8::from(self.g.check(Action::SellJoker(num::byte(i))).is_ok());
+			}
+			let can_reorder_state =
+				matches!(st, State::SelectingHand | State::Shop | State::BlindSelect) || st.is_pack();
+			m[ACT_REORDER_JOKERS] = u8::from(
+				!self.jokers_reordered
+					&& nj >= 2
+					&& can_reorder_state
+					&& (!self.cfg.reorder_mask || order_may_matter(&self.g)),
+			);
+			for (i, c) in self.g.areas.consumables.iter().take(MAX_CONS).enumerate() {
+				m[ACT_SELL_CONS + i] =
+					u8::from(self.g.check(Action::SellConsumable(num::byte(i))).is_ok());
+				let usable = if hand_state && needs_target(c) {
+					self.target_feasible(c)
+				} else {
+					self.g
+						.check(Action::UseConsumable {
+							index: num::byte(i),
+							targets: CardMask::EMPTY,
+						})
+						.is_ok()
+				};
+				m[ACT_USE_CONS + i] = u8::from(usable);
+			}
 		}
 	}
 
@@ -1007,6 +1061,28 @@ impl BalEnv {
 			let (cm, _) = core_rule(&self.core_cache, ht, fbits);
 			eligible = cm;
 		}
+		if self.cfg.joker_filters
+			&& self.active_joker_filters != 0
+			&& (v == SEL_VERB_PLAY || v == SEL_VERB_DISCARD || v >= SEL_VERB_PLAY_HAND)
+			&& let Some(cf) =
+				combined_active_filter(&self.g, self.active_joker_filters, self.cfg.hide_face_down)
+		{
+			if v == SEL_VERB_DISCARD {
+				if cf.mode == FilterMode::Discard {
+					eligible &= cf.elig & !fbits;
+					lo = lo.max(cf.lo);
+					hi = hi.min(cf.hi);
+				} else {
+					return (0, -1, 0);
+				}
+			} else if cf.mode == FilterMode::Play {
+				eligible &= cf.elig & !fbits;
+				lo = lo.max(cf.lo);
+				hi = hi.min(cf.hi);
+			} else {
+				return (0, -1, 0);
+			}
+		}
 		lo = (lo - forced).max(0);
 		let elig_cnt = eligible.count_ones().cast_signed();
 		hi = (hi - forced).min(elig_cnt);
@@ -1091,11 +1167,27 @@ impl BalEnv {
 		&mut self, obs_out: &mut [f32], sel_out: &mut [f32], mask_out: &mut [u8],
 		specs_out: &mut [i32], hctx_out: &mut [i32],
 	) {
+		let (j_trig, j_act) = if self.cfg.joker_filters && self.g.flow.state == State::SelectingHand
+		{
+			(
+				triggerable_mask(
+					&self.g,
+					self.active_joker_filters,
+					self.filter_steps_this_hand,
+					self.cfg.hide_face_down,
+				),
+				self.active_joker_filters,
+			)
+		} else {
+			(0, 0)
+		};
 		write_obs_with_cache(
 			&mut self.g,
 			self.cfg.hide_face_down,
 			self.cfg.reward_best_score.then_some(self.best_score),
 			self.jokers_reordered,
+			j_trig,
+			j_act,
 			&mut self.preview_cache,
 			obs_out,
 		);
@@ -1437,15 +1529,34 @@ impl BalEnv {
 		info.reward -= self.cfg.step_cost;
 		match legal {
 			None => info.illegal = 1,
+			Some((a, None))
+				if self.cfg.joker_filters
+					&& (ACT_JOKER_FRONT..ACT_JOKER_FRONT + MAX_JOKERS).contains(&a) =>
+			{
+				let j = a - ACT_JOKER_FRONT;
+				self.active_joker_filters |= 1u32 << j;
+				self.filter_steps_this_hand = self.filter_steps_this_hand.saturating_add(1);
+				self.refresh_core();
+				info.reward = 0.0;
+				self.finalize_step_info(earned0, softlocks0, &mut info);
+				return info;
+			}
 			Some((ACT_REORDER_JOKERS, Some((_, order)))) => {
 				self.jokers_reordered = true;
+				self.active_joker_filters = 0;
+				self.filter_steps_this_hand = 0;
 				let may_matter = order_may_matter(&self.g);
 				let moved = self.reorder_jokers(order);
 				info.reorder_unneeded = u8::from(!may_matter || !moved);
 				info.reward -= self.cfg.toggle_cost;
 				self.auto_advance(&mut info);
 			}
-			Some((a, sel_order)) => self.step_valid_action(a, sel_order, &mut info),
+			Some((a, sel_order)) => {
+				self.active_joker_filters = 0;
+				self.filter_steps_this_hand = 0;
+				self.refresh_core();
+				self.step_valid_action(a, sel_order, &mut info);
+			}
 		}
 		self.show_forced_cards();
 		self.finalize_step_info(earned0, softlocks0, &mut info);

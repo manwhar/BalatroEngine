@@ -67,6 +67,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         critic_folds=cfg.critic_folds or None,
         multi_glob_tokens=(True if cfg.multi_glob_tokens else None),
         ent_enc=(cfg.ent_enc if cfg.ent_enc != "id" else None),
+        joker_filters=(True if cfg.joker_filters else None),
         weights=init_weights,
         len_buckets=cfg.len_buckets,
         compile_model=cfg.compile_model,
@@ -93,6 +94,8 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             device,
             len_buckets=cfg.len_buckets,
             multi_glob_tokens=(True if cfg.multi_glob_tokens else None),
+            compile_model=cfg.compile_model,
+            compile_mode=cfg.compile_mode,
         )
         if cfg.unblock_skip_prob > 0.0 and resumed_payload is None:
             unblock_skip_blind(anchor.model, cfg.unblock_skip_prob)
@@ -190,6 +193,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             money_per_reward=cfg.money_per_reward,
             reward_best_score=(cfg.reward_mode == "best_score"),
             reorder_mask=cfg.reorder_mask,
+            joker_filters=cfg.joker_filters,
             disable_softlocks=cfg.disable_softlocks,
             obs_hide_face_down=cfg.obs_hide_face_down,
             threads=async_threads,
@@ -210,6 +214,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             money_per_reward=cfg.money_per_reward,
             reward_best_score=(cfg.reward_mode == "best_score"),
             reorder_mask=cfg.reorder_mask,
+            joker_filters=cfg.joker_filters,
             disable_softlocks=cfg.disable_softlocks,
             obs_hide_face_down=cfg.obs_hide_face_down,
             threads=async_threads,
@@ -267,6 +272,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             money_per_reward=cfg.money_per_reward,
             reward_best_score=(cfg.reward_mode == "best_score"),
             reorder_mask=cfg.reorder_mask,
+            joker_filters=cfg.joker_filters,
             disable_softlocks=cfg.disable_softlocks,
             obs_hide_face_down=cfg.obs_hide_face_down,
             threads=cfg.env_threads,
@@ -478,6 +484,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                 "act_disc_share": roll["act_disc_share"],
                 "act_shop_share": roll["act_shop_share"],
                 "act_jmove_share": roll["act_jmove_share"],
+                "act_jfilter_share": roll.get("act_jfilter_share", 0.0),
                 "reorder_unneeded_share": roll["reorder_unneeded_share"],
                 "lethal_generic_misses": roll["lethal_generic_misses"],
                 "skip_rate": roll["skip_rate"],
@@ -513,6 +520,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                     seed=cfg.eval_seed,
                     amp=amp,
                     reorder_mask=cfg.reorder_mask,
+                    joker_filters=cfg.joker_filters,
                     combat_solver=cfg.combat_solver,
                     full_combat=cfg.full_combat,
                     combat_weights=cfg.dynamic_combat_weights,
@@ -790,6 +798,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--share-ent-ctl", action="store_true", help="Also let share_ctl adapt ent_coef.")
     p.add_argument("--share-start", type=int, default=0)
     p.add_argument("--no-reorder-mask", action="store_true", help="Disable static joker reorder masking.")
+    p.add_argument("--joker-filters", action="store_true", help="Enable zero-cost TRIGGER_JOKER play/discard filters.")
     p.add_argument("--save-every", type=int, default=50)
     p.add_argument("--eval-every", type=int, default=100)
     p.add_argument("--eval-episodes", type=int, default=300)
@@ -922,6 +931,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         reward_lose_partial=reward_lose_partial,
         pwin_mode=bool(ns.pwin_mode),
         reorder_mask=not ns.no_reorder_mask,
+        joker_filters=bool(ns.joker_filters),
         total_steps=ns.total_steps,
         epochs=ns.epochs,
         minibatch_size=ns.minibatch_size,

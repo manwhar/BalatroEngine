@@ -66,6 +66,7 @@ def run_eval_episodes(
     seed: int = 100_000,
     amp: bool = True,
     reorder_mask: bool = False,
+    joker_filters: bool | None = None,
     tactical_assist: bool = False,
     combat_solver: bool = False,
     full_combat: bool = False,
@@ -82,6 +83,7 @@ def run_eval_episodes(
     else:
         decks_list = list(decks)
     n_envs = int(num_envs if num_envs is not None else min(max(len(decks_list), episodes), 256))
+    use_jf = bool(getattr(net.model, "joker_filters", False) if joker_filters is None else joker_filters)
     vec = BalatroVecEnv(
         n_envs,
         deck=decks_list[0],
@@ -91,6 +93,7 @@ def run_eval_episodes(
         threads=min(threads, n_envs),
         seed_start=seed,
         reorder_mask=reorder_mask,
+        joker_filters=use_jf,
         obs_hide_face_down=True,
         disable_softlocks=True,
     )
@@ -361,6 +364,7 @@ def evaluate_policy(
     seed: int = 100_000,
     amp: bool = True,
     reorder_mask: bool = False,
+    joker_filters: bool | None = None,
     tactical_assist: bool = False,
     combat_solver: bool = False,
     full_combat: bool = False,
@@ -382,6 +386,7 @@ def evaluate_policy(
         seed=seed,
         amp=amp,
         reorder_mask=reorder_mask,
+        joker_filters=joker_filters,
         tactical_assist=tactical_assist,
         combat_solver=combat_solver,
         full_combat=full_combat,
@@ -442,6 +447,7 @@ def evaluate_all_stakes(
     seed: int = 200_000,
     amp: bool = True,
     reorder_mask: bool = True,
+    joker_filters: bool | None = None,
     tactical_assist: bool = False,
     combat_solver: bool = False,
     full_combat: bool = False,
@@ -462,6 +468,7 @@ def evaluate_all_stakes(
     max_per_combo = max(combo_target.values(), default=1)
     slots_per_combo = 2 if max_per_combo >= 2 else 1
     n_envs = len(combos) * slots_per_combo
+    use_jf = bool(getattr(net.model, "joker_filters", False) if joker_filters is None else joker_filters)
     vec = BalatroVecEnv(
         n_envs,
         deck=DECKS[0],
@@ -471,6 +478,7 @@ def evaluate_all_stakes(
         threads=min(threads, n_envs),
         seed_start=seed,
         reorder_mask=reorder_mask,
+        joker_filters=use_jf,
         obs_hide_face_down=True,
         disable_softlocks=True,
     )
@@ -947,6 +955,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--seed", type=int, default=200_000)
     p.add_argument("--greedy-only", action="store_true")
     p.add_argument("--reorder-mask", action="store_true", help="Mask provably neutral joker reorders.")
+    p.add_argument("--joker-filters", action="store_true", help="Enable zero-cost TRIGGER_JOKER play/discard filters.")
     p.add_argument("--tactical-assist", action="store_true", help="Enable zero-peeking Phase E0 Blueprint swaps and lethal execution guard.")
     p.add_argument("--combat-solver", action="store_true", help="Enable zero-peeking Phase E1.5 Rust combat solver.")
     p.add_argument("--fast-guard", action="store_true", help="Skip Ante <= 2 CRN-24 discard-hedging solver overrides (keeps utility swaps, DNA/Sixth, h==1 lethal/rescue, Trading Disc-1).")
@@ -1019,7 +1028,14 @@ def main(argv: list[str] | None = None) -> None:
 
     dev = torch.device(args.device)
     groups, _ = obs_layout()
-    net = build_policy(groups, dev, weights=args.weights, len_buckets=4, compile_model=bool(args.compile))
+    net = build_policy(
+        groups,
+        dev,
+        weights=args.weights,
+        len_buckets=4,
+        joker_filters=(True if args.joker_filters else None),
+        compile_model=bool(args.compile),
+    )
     combat_net = (
         build_policy(groups, dev, weights=args.combat_weights_path, len_buckets=4, compile_model=bool(args.compile))
         if args.combat_weights_path

@@ -140,12 +140,20 @@ def diagnose_checkpoint(
     stochastic: bool = False,
     tactical_assist: bool = False,
     combat_solver: bool = False,
+    joker_filters: bool = False,
     progress: bool = True,
 ) -> dict[str, Any]:
     dev = torch.device(device_str if (device_str != "cuda" or torch.cuda.is_available()) else "cpu")
     groups, obs_size = obs_layout()
     gmap = {name: (off, r, c) for name, off, r, c in groups}
-    net = build_policy(groups, dev, weights=weights_path, len_buckets=4)
+    net = build_policy(
+        groups,
+        dev,
+        weights=weights_path,
+        len_buckets=4,
+        joker_filters=(True if joker_filters else None),
+    )
+    use_jf = bool(joker_filters or getattr(net.model, "joker_filters", False))
     net.model.eval()
     amp = dev.type == "cuda"
 
@@ -173,6 +181,7 @@ def diagnose_checkpoint(
         threads=min(threads, n_envs),
         seed_start=seed,
         reorder_mask=True,
+        joker_filters=use_jf,
         obs_hide_face_down=True,
         disable_softlocks=True,
     )
@@ -317,6 +326,8 @@ def diagnose_checkpoint(
                 if aid == _REORDER_ID:
                     act_counts["REORDER_JOKERS"] += 1
                     ep_reorders[i] += 1
+                elif use_jf and aname.startswith("JOKER_FRONT_"):
+                    act_counts["TRIGGER_JOKER"] += 1
                 elif aid in _PLAY_ANY_IDS:
                     act_counts["PLAY*"] += 1
                 elif aid == _DISCARD_ID:
@@ -786,6 +797,7 @@ def main() -> None:
     p.add_argument("--stochastic", action="store_true", help="Sample stochastically instead of greedy argmax.")
     p.add_argument("--tactical-assist", action="store_true", help="Enable zero-peeking Phase E0 Blueprint swaps and lethal execution guard.")
     p.add_argument("--combat-solver", action="store_true", help="Enable zero-peeking Phase E1.5 Rust combat solver.")
+    p.add_argument("--joker-filters", action="store_true", help="Enable zero-cost TRIGGER_JOKER play/discard filters.")
     p.add_argument("--out-json", default="")
     args = p.parse_args()
 
@@ -798,6 +810,7 @@ def main() -> None:
         stochastic=args.stochastic,
         tactical_assist=args.tactical_assist,
         combat_solver=args.combat_solver,
+        joker_filters=args.joker_filters,
     )
     print_report(rep)
     if args.out_json:
