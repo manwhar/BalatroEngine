@@ -52,7 +52,9 @@ def default_combo_weights(
             "default": row,
             "b_black": [4.0 * w for w in row],
             "b_nebula": [2.2 * w for w in row],
+            "b_anaglyph": [2.2 * w for w in row],
             "b_plasma": [1.8 * w for w in row],
+            "b_erratic": [1.5 * w for w in row],
         }
     return {"default": row}
 

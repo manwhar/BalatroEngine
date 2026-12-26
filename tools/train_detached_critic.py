@@ -79,7 +79,8 @@ def _batched_rollout_outcomes(
         return outcomes
 
     cap = min(max(1, batch_size), total)
-    vec = BalatroVecEnv(cap, stake=8, threads=threads, reorder_mask=True, endless_ante=8)
+    use_jf = bool(getattr(net.model, "joker_filters", False))
+    vec = BalatroVecEnv(cap, stake=8, threads=threads, reorder_mask=True, joker_filters=use_jf, endless_ante=8)
     pbar = tqdm(total=total, desc=desc, unit="ro", dynamic_ncols=True)
     try:
         model = net.model
@@ -153,7 +154,7 @@ def _batched_rollout_outcomes(
 
 
 def _sample_bu_pool_states(
-    pool_path: Path, n_bu: int, rng: np.random.Generator
+    pool_path: Path, n_bu: int, rng: np.random.Generator, *, joker_filters: bool = False
 ) -> tuple[list[BalatroEnv], np.ndarray, np.ndarray]:
     rows: list[dict[str, Any]] = []
     with pool_path.open("r", encoding="utf-8") as f:
@@ -180,7 +181,7 @@ def _sample_bu_pool_states(
     envs: list[BalatroEnv] = []
     obs_list: list[np.ndarray] = []
     fold_ids: list[int] = []
-    probe = BalatroEnv(reorder_mask=True, obs_hide_face_down=True, disable_softlocks=True)
+    probe = BalatroEnv(reorder_mask=True, joker_filters=bool(joker_filters), obs_hide_face_down=True, disable_softlocks=True)
     try:
         for idx in tqdm(chosen_idx, desc="Load BU Pool", unit="st", dynamic_ncols=True):
             if len(envs) >= n_bu:
@@ -222,7 +223,8 @@ def _collect_mc_and_pairs(
     rng = np.random.default_rng(seed + 4242)
     cap = min(max(32, batch_games), max(32, n_games))
     decks_cycle = list(DECKS) + ["b_black", "b_nebula", "b_anaglyph", "b_plasma"]
-    vec = BalatroVecEnv(cap, stake=8, threads=threads, reorder_mask=True, endless_ante=8)
+    use_jf = bool(getattr(net.model, "joker_filters", False))
+    vec = BalatroVecEnv(cap, stake=8, threads=threads, reorder_mask=True, joker_filters=use_jf, endless_ante=8)
     model = net.model
     model.eval()
 
@@ -355,7 +357,7 @@ def _collect_mc_and_pairs(
                     ep_offpol[si] = (next_gid % 2 == 1)
                     ndk = decks_cycle[next_gid % len(decks_cycle)]
                     vec.set_deck(si, ndk, 8)
-                    ev_r = BalatroEnv(deck=ndk, stake=8, max_steps=650, endless_ante=8, reorder_mask=True, obs_hide_face_down=True, disable_softlocks=True)
+                    ev_r = BalatroEnv(deck=ndk, stake=8, max_steps=650, endless_ante=8, reorder_mask=True, joker_filters=use_jf, obs_hide_face_down=True, disable_softlocks=True)
                     ev_r.reset(seed=int(seed + next_gid))
                     refill_idxs.append(si)
                     refill_envs.append(ev_r)
@@ -468,7 +470,8 @@ def main(argv: list[str] | None = None) -> None:
     else:
         rng = np.random.default_rng(args.seed)
         print(f"[DetachedCritic] Collecting BU Reanalyze ({args.n_bu} x K={args.bu_worlds}) + MC ({args.n_games}g) + Pairs ({args.n_pairs} x K={args.pair_worlds})...", flush=True)
-        bu_envs, bu_obs, bu_sf = _sample_bu_pool_states(Path(args.pool_jsonl), args.n_bu, rng)
+        use_jf = bool(getattr(net.model, "joker_filters", False))
+        bu_envs, bu_obs, bu_sf = _sample_bu_pool_states(Path(args.pool_jsonl), args.n_bu, rng, joker_filters=use_jf)
         bu_roll_envs: list[BalatroEnv] = []
         bu_roll_seeds: list[int] = []
         for ev in bu_envs:

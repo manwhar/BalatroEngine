@@ -296,9 +296,10 @@ class Policy(nn.Module):
             torch.tensor([a.startswith(JOKER_MOVES) for a in self.actions]),
             persistent=False,
         )
+        _ent_excl = ("JOKER_RIGHT_", "JOKER_BACK_") if self.joker_filters else JOKER_MOVES
         self.register_buffer(
             "reorder_ent_mask",
-            torch.tensor([a == "REORDER_JOKERS" or a.startswith(JOKER_MOVES) for a in self.actions]),
+            torch.tensor([a == "REORDER_JOKERS" or a.startswith(_ent_excl) for a in self.actions]),
             persistent=False,
         )
         self.register_buffer(
@@ -752,7 +753,7 @@ class Policy(nn.Module):
         # no-op reorders or dump 50-60% of the shop entropy bonus onto 5-7 SELL_* slots over END_SHOP/REROLL.
         m_non_ro = mask & ~(self.reorder_ent_mask | self.sell_ent_mask)
         has_non_ro = m_non_ro.any(1)
-        lp_nr = F.log_softmax(logits.float().masked_fill(~m_non_ro, -1e9), dim=-1)
+        lp_nr = F.log_softmax(lp_all.masked_fill(~m_non_ro, -1e9), dim=-1)
         ent_nr = -(lp_nr.exp() * lp_nr).sum(-1)
         ent = torch.where(has_non_ro, ent_nr, ent_full)
         return lp_all, ent

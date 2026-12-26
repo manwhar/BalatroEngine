@@ -52,7 +52,8 @@ def _batched_full_rollout_crn(
         return outcomes
 
     cap = min(max(1, batch_size), total)
-    vec = BalatroVecEnv(cap, stake=8, threads=threads, reorder_mask=True, endless_ante=8)
+    use_jf = bool(getattr(net.model, "joker_filters", False))
+    vec = BalatroVecEnv(cap, stake=8, threads=threads, reorder_mask=True, joker_filters=use_jf, endless_ante=8)
     try:
         model = net.model
         model.eval()
@@ -116,7 +117,7 @@ def _batched_full_rollout_crn(
         vec.close()
 
 
-def _load_bu_legal_macro_snapshots(limit: int, seed: int) -> list[dict[str, Any]]:
+def _load_bu_legal_macro_snapshots(limit: int, seed: int, *, joker_filters: bool = False) -> list[dict[str, Any]]:
     """Attempts to harvest up to `limit` clean Ante 1-4 macro snapshots from scraped BU trajectories."""
     tdir = Path("output/prod/trajectories")
     if limit <= 0 or not tdir.exists():
@@ -134,7 +135,7 @@ def _load_bu_legal_macro_snapshots(limit: int, seed: int) -> list[dict[str, Any]
         return []
     pick_files = rng.choice(len(files), size=min(len(files), limit * 2), replace=False)
     out: list[dict[str, Any]] = []
-    probe_env = BalatroEnv(reorder_mask=True)
+    probe_env = BalatroEnv(reorder_mask=True, joker_filters=bool(joker_filters))
     try:
         for fi in pick_files:
             if len(out) >= limit:
@@ -198,6 +199,7 @@ def run_benchmark(
     net = build_policy(groups, dev, weights=weights, len_buckets=4, compile_model=False)
     model = net.model
     model.eval()
+    use_jf = bool(getattr(model, "joker_filters", False))
     detached_critic = None
     if critic_weights:
         from training.models.critic import load_detached_critic
@@ -205,12 +207,12 @@ def run_benchmark(
         print(f"[Critic] Benchmarking DetachedEnsembleCritic ({detached_critic.n_folds} folds, h={detached_critic.hidden}) from {critic_weights}", flush=True)
 
     n_bu_target = num_states // 4 if include_bu else 0
-    bu_items = _load_bu_legal_macro_snapshots(n_bu_target, seed)
+    bu_items = _load_bu_legal_macro_snapshots(n_bu_target, seed, joker_filters=use_jf)
     n_on_target = max(1, (num_states - len(bu_items)) * 2 // 3)
     n_off_target = max(0, num_states - len(bu_items) - n_on_target)
 
     # Collect on-policy + off-policy macro snapshots + counterfactual pairs via fast VecEnv
-    col_vec = BalatroVecEnv(64, stake=8, threads=threads, reorder_mask=True, endless_ante=8)
+    col_vec = BalatroVecEnv(64, stake=8, threads=threads, reorder_mask=True, joker_filters=use_jf, endless_ante=8)
     on_items: list[dict[str, Any]] = []
     off_items: list[dict[str, Any]] = []
     cf_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []  # (post-arm-1 state, post-arm-2 state)

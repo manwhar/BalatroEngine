@@ -794,6 +794,7 @@ class BatchedSearchEngine:
                 max_steps=3000,
                 endless_ante=8,
                 reorder_mask=self.reorder_mask,
+                joker_filters=bool(getattr(self.model, "joker_filters", False)),
                 obs_hide_face_down=True,
                 disable_softlocks=True,
             )
@@ -3725,6 +3726,7 @@ class BatchedSearchEngine:
                 max_steps=3000,
                 endless_ante=8,
                 reorder_mask=self.reorder_mask,
+                joker_filters=bool(getattr(self.model, "joker_filters", False)),
                 obs_hide_face_down=True,
                 disable_softlocks=True,
                 auto_cashout=True,
@@ -4619,6 +4621,7 @@ class Run95RoundSearch:
                 max_steps=3000,
                 endless_ante=8,
                 reorder_mask=self.reorder_mask,
+                joker_filters=bool(getattr(self.model, "joker_filters", False)),
                 obs_hide_face_down=True,
                 disable_softlocks=True,
             )
@@ -5215,6 +5218,7 @@ def evaluate_batched_search(
                 max_steps=max_steps,
                 endless_ante=8,
                 reorder_mask=reorder_mask,
+                joker_filters=bool(getattr(net.model, "joker_filters", False)),
                 obs_hide_face_down=True,
                 disable_softlocks=True,
             )
@@ -5364,6 +5368,7 @@ def evaluate_batched_search(
                                 threads=min(threads, cv_n),
                                 seed_start=int(seed) + 717_001,
                                 reorder_mask=reorder_mask,
+                                joker_filters=bool(getattr(net.model, "joker_filters", False)),
                                 obs_hide_face_down=True,
                                 disable_softlocks=True,
                             )
@@ -5698,6 +5703,7 @@ def evaluate_with_search(
         max_steps=3000,
         endless_ante=8,
         reorder_mask=reorder_mask,
+        joker_filters=bool(getattr(net.model, "joker_filters", False)),
         obs_hide_face_down=True,
         disable_softlocks=True,
     )
