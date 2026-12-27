@@ -757,10 +757,29 @@ impl PyBalatroEnv {
 ///
 /// Raises `ValueError` for what `BalatroCoreEnv` refuses and for a
 /// `num_envs` or `threads` of 0.
+fn shared_rayon_pool(threads: usize) -> PyResult<Arc<rayon::ThreadPool>> {
+	use std::collections::HashMap;
+	use std::sync::{Mutex, OnceLock};
+	static POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+	let map = POOLS.get_or_init(|| Mutex::new(HashMap::new()));
+	let mut guard = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+	if let Some(p) = guard.get(&threads) {
+		return Ok(p.clone());
+	}
+	let p = Arc::new(
+		rayon::ThreadPoolBuilder::new()
+			.num_threads(threads)
+			.build()
+			.map_err(|e| PyValueError::new_err(format!("cannot build thread pool: {e}")))?,
+	);
+	guard.insert(threads, p.clone());
+	Ok(p)
+}
+
 #[pyclass(name = "BalatroCoreVecEnv", module = "antezero_sim")]
 pub struct PyBalatroVecEnv {
 	envs: Vec<BalEnv>,
-	pool: rayon::ThreadPool,
+	pool: Arc<rayon::ThreadPool>,
 }
 
 #[pymethods]
@@ -835,10 +854,7 @@ impl PyBalatroVecEnv {
 		if threads == 0 {
 			return Err(PyValueError::new_err("threads must be > 0"));
 		}
-		let pool = rayon::ThreadPoolBuilder::new()
-			.num_threads(threads)
-			.build()
-			.map_err(|e| PyValueError::new_err(format!("cannot build thread pool: {e}")))?;
+		let pool = shared_rayon_pool(threads)?;
 		let envs = pool.install(|| {
 			(0..num_envs)
 				.into_par_iter()

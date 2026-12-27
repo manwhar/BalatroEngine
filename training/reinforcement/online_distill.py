@@ -54,8 +54,10 @@ class OnlineDistillConfig:
     student_preset: str = "d512"
     student_weights: str = ""        # Optional warm-start (empty = train student from scratch)
     multi_glob_tokens: bool = False  # Build/train student with 4-token split global stem (prefix_tokens=7)
+    deck_seal_tokens: bool = False   # Add 4 summary tokens for Gold/Red/Blue/Purple deck seals (student only)
     emb_fix: bool = False            # Initialize/rescale nn.Embedding tables to std=0.02 (student only)
     ent_enc: str = "id"              # "id" | "rolemat" declarative entity encoder (student only)
+    joker_filters: bool = False      # Enable zero-cost TRIGGER_JOKER_i play/discard filters
     run_root: str = ""               # Optional override base dir (defaults to training/{weights,metrics})
     resume: bool = False
     seed: int = 0
@@ -515,8 +517,10 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
         aux_heads=cfg.aux_heads,
         aux_version=cfg.aux_version,
         multi_glob_tokens=(True if cfg.multi_glob_tokens else None),
+        deck_seal_tokens=(True if cfg.deck_seal_tokens else None),
         emb_fix=(True if cfg.emb_fix else None),
         ent_enc=(cfg.ent_enc if cfg.ent_enc != "id" else None),
+        joker_filters=(True if cfg.joker_filters else None),
         weights=student_init,
         len_buckets=cfg.len_buckets,
         compile_model=cfg.compile_model,
@@ -563,6 +567,7 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
         reward_win=1.0,
         reward_lose=0.0,
         reorder_mask=cfg.reorder_mask,
+        joker_filters=cfg.joker_filters,
         disable_softlocks=cfg.disable_softlocks,
         obs_hide_face_down=cfg.obs_hide_face_down,
         threads=cfg.env_threads,
@@ -868,6 +873,7 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
                     seed=cfg.eval_seed,
                     amp=amp,
                     reorder_mask=cfg.reorder_mask,
+                    joker_filters=cfg.joker_filters,
                     combat_solver=cfg.combat_solver,
                     include_sampled=False,
                 )
@@ -970,8 +976,10 @@ def parse_args(argv: list[str] | None = None) -> OnlineDistillConfig:
     p.add_argument("--student-preset", choices=tuple(PRESETS.keys()), default="d512")
     p.add_argument("--student-weights", default="", help="Optional student warm-start `.pt`.")
     p.add_argument("--multi-glob-tokens", action="store_true", help="Train student with 4-token split global stem (prefix_tokens=7).")
+    p.add_argument("--deck-seal-tokens", action="store_true", help="Add 4 summary tokens for Gold/Red/Blue/Purple deck seals (student only).")
     p.add_argument("--emb-fix", action="store_true", help="Init/rescale student nn.Embedding tables to std=0.02 (excludes zero-init embs).")
     p.add_argument("--ent-enc", choices=("id", "rolemat"), default="id", help="Student entity encoder: plain id table or declarative rolemat.")
+    p.add_argument("--joker-filters", action="store_true", help="Enable zero-cost TRIGGER_JOKER_i play/discard filters.")
     p.add_argument("--run-root", default="")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--seed", type=int, default=0)
@@ -1034,8 +1042,10 @@ def parse_args(argv: list[str] | None = None) -> OnlineDistillConfig:
         student_preset=ns.student_preset,
         student_weights=ns.student_weights,
         multi_glob_tokens=bool(ns.multi_glob_tokens),
+        deck_seal_tokens=bool(ns.deck_seal_tokens),
         emb_fix=bool(ns.emb_fix),
         ent_enc=str(ns.ent_enc),
+        joker_filters=bool(ns.joker_filters),
         run_root=ns.run_root,
         resume=ns.resume,
         seed=ns.seed,

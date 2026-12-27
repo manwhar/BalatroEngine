@@ -66,6 +66,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         aux_version=cfg.aux_version,
         critic_folds=cfg.critic_folds or None,
         multi_glob_tokens=(True if cfg.multi_glob_tokens else None),
+        deck_seal_tokens=(True if cfg.deck_seal_tokens else None),
         ent_enc=(cfg.ent_enc if cfg.ent_enc != "id" else None),
         joker_filters=(True if cfg.joker_filters else None),
         weights=init_weights,
@@ -733,6 +734,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--critic-type", choices=("scalar", "hl_gauss", "hl_gauss_pwin"), default=None)
     p.add_argument("--critic-folds", type=int, default=0, help="Enable E-fold cross-fitted critic heads (>=2).")
     p.add_argument("--multi-glob-tokens", action="store_true", help="Enable/migrate to 4-token split global stem.")
+    p.add_argument("--deck-seal-tokens", action="store_true", help="Add 4 summary tokens for Gold/Red/Blue/Purple deck seals.")
     p.add_argument("--ent-enc", choices=("id", "rolemat"), default="id", help="Entity encoder: plain id table or declarative rolemat.")
     p.add_argument("--aux-heads", action="store_true", help="Enable unbiased P(win)/P(ante)/dollars aux heads.")
     p.add_argument("--aux-version", type=int, default=None, help="Aux head version (1=legacy, 2=7-Ante survival).")
@@ -964,6 +966,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         critic_type=critic_type,
         critic_folds=int(ns.critic_folds),
         multi_glob_tokens=bool(ns.multi_glob_tokens),
+        deck_seal_tokens=bool(ns.deck_seal_tokens),
         ent_enc=str(ns.ent_enc),
         aux_heads=aux_heads,
         aux_version=aux_version,

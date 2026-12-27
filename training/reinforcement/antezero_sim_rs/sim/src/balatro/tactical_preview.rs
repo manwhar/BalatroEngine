@@ -492,9 +492,24 @@ fn eval_moved_play(
 ///
 /// When `hide_face_down` is set and any joker lies face down, emits zeros so
 /// previews never leak hidden joker identities (matching `obs::hidden_scoring_state`).
+#[cfg(test)]
 pub(super) fn write_tactical_preview(
 	g: &Game,
 	hide_face_down: bool,
+	play_out: &mut [f32],
+	ctx_out: &mut [f32],
+	masks_out: &mut [f32],
+) {
+	write_tactical_preview_with_core(g, hide_face_down, None, play_out, ctx_out, masks_out);
+}
+
+/// Same as [`write_tactical_preview`], optionally reusing a precomputed/filter-intersected
+/// [`CoreCtx`] so active `TRIGGER_JOKER_i` play filters restrict `play_preview`, `play_masks`,
+/// and `tactical_ctx` strictly to legal filtered plays.
+pub(super) fn write_tactical_preview_with_core(
+	g: &Game,
+	hide_face_down: bool,
+	filtered_core: Option<&CoreCtx>,
 	play_out: &mut [f32],
 	ctx_out: &mut [f32],
 	masks_out: &mut [f32],
@@ -516,10 +531,17 @@ pub(super) fn write_tactical_preview(
 	}
 
 	let scenarios = Scenarios::new(g, TACTICAL_SAMPLES);
-	let core = core_ctx(g, hide_face_down);
+	let owned_core;
+	let core = match filtered_core {
+		Some(c) => c,
+		None => {
+			owned_core = core_ctx(g, hide_face_down);
+			&owned_core
+		}
+	};
 	let held_vals = card_held_values(g, nh);
 	let (shortlist, special_hc_mask) =
-		shortlist_per_hand_type(g, scenarios.view(0), &core, nh, scenarios.hidden(), &held_vals);
+		shortlist_per_hand_type(g, scenarios.view(0), core, nh, scenarios.hidden(), &held_vals);
 	if shortlist.is_empty() {
 		return;
 	}

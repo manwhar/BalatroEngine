@@ -428,6 +428,8 @@ pub struct BalEnv {
 	script: String,
 	core_cache: CoreCtx,
 	preview_cache: Vec<BuildPreview>,
+	/// Cached legality mask + `triggerable_mask` for unchanged state after `auto_advance`.
+	cached_mask: Option<[u8; N_ACTIONS]>,
 }
 
 /// A selection: its verb, and its cards in pick order after the forced ones.
@@ -522,6 +524,7 @@ impl BalEnv {
 			script: String::new(),
 			core_cache: CoreCtx::default(),
 			preview_cache: Vec::new(),
+			cached_mask: None,
 		};
 		env.refresh_core();
 		env
@@ -595,9 +598,11 @@ impl BalEnv {
 			-1
 		};
 		self.refresh_core();
+		self.cached_mask = None;
 	}
 
 	fn refresh_core(&mut self) {
+		self.cached_mask = None;
 		if self.cfg.joker_filters && self.active_joker_filters != 0 {
 			if let Some(cf) = combined_active_filter(
 				&self.g,
@@ -657,6 +662,7 @@ impl BalEnv {
 			out.g.resample_hidden(&seed_from_index(idx));
 			out.refresh_core();
 		}
+		out.cached_mask = None;
 		out
 	}
 
@@ -675,6 +681,7 @@ impl BalEnv {
 			self.g.resample_hidden(&seed_from_index(idx));
 			self.refresh_core();
 		}
+		self.cached_mask = None;
 	}
 
 	/// Snapshot status tuple `(state_name, ante, round, chips, blind_chips, run_won, is_terminal)`.
@@ -717,6 +724,7 @@ impl BalEnv {
 	/// Toggles [`BalConfig::auto_cashout`] for subsequent steps.
 	pub fn set_auto_cashout(&mut self, on: bool) {
 		self.cfg.auto_cashout = on;
+		self.cached_mask = None;
 	}
 
 	/// Sets [`BalConfig::reward_deckfix`] for later steps.
@@ -837,6 +845,10 @@ impl BalEnv {
 	}
 
 	fn mask(&self, m: &mut [u8]) {
+		if let Some(cm) = self.cached_mask {
+			m[..N_ACTIONS].copy_from_slice(&cm);
+			return;
+		}
 		m[..N_ACTIONS].fill(0);
 		if self.is_env_terminal() {
 			return;
@@ -1167,20 +1179,20 @@ impl BalEnv {
 		&mut self, obs_out: &mut [f32], sel_out: &mut [f32], mask_out: &mut [u8],
 		specs_out: &mut [i32], hctx_out: &mut [i32],
 	) {
+		self.mask(mask_out);
 		let (j_trig, j_act) = if self.cfg.joker_filters && self.g.flow.state == State::SelectingHand
 		{
-			(
-				triggerable_mask(
-					&self.g,
-					self.active_joker_filters,
-					self.filter_steps_this_hand,
-					self.cfg.hide_face_down,
-				),
-				self.active_joker_filters,
-			)
+			let mut tm = 0u32;
+			for j in 0..MAX_JOKERS {
+				if mask_out[ACT_JOKER_FRONT + j] != 0 {
+					tm |= 1u32 << j;
+				}
+			}
+			(tm, self.active_joker_filters)
 		} else {
 			(0, 0)
 		};
+		let core_ref = (self.g.flow.state == State::SelectingHand).then_some(&self.core_cache);
 		write_obs_with_cache(
 			&mut self.g,
 			self.cfg.hide_face_down,
@@ -1188,11 +1200,11 @@ impl BalEnv {
 			self.jokers_reordered,
 			j_trig,
 			j_act,
+			core_ref,
 			&mut self.preview_cache,
 			obs_out,
 		);
 		write_obs_selection(&self.g, sel_out);
-		self.mask(mask_out);
 		self.sel_specs(mask_out, specs_out);
 		write_hand_ctx(&self.g, &self.core_cache, hctx_out);
 	}
@@ -1255,6 +1267,7 @@ impl BalEnv {
 			self.record(step);
 			self.refresh_core();
 		}
+		self.cached_mask = None;
 		if ok && act == Action::SkipBlind {
 			self.skips_pending += 1;
 		}
@@ -1316,6 +1329,7 @@ impl BalEnv {
 				None
 			};
 			let Some(act) = next_act else {
+				self.cached_mask = Some(m);
 				return;
 			};
 			let prev_state = self.g.flow.state;
@@ -1526,6 +1540,7 @@ impl BalEnv {
 		let earned0 = self.earned;
 		let softlocks0 = self.softlocks;
 		self.steps += 1;
+		self.cached_mask = None;
 		info.reward -= self.cfg.step_cost;
 		match legal {
 			None => info.illegal = 1,
@@ -1545,6 +1560,7 @@ impl BalEnv {
 				self.jokers_reordered = true;
 				self.active_joker_filters = 0;
 				self.filter_steps_this_hand = 0;
+				self.cached_mask = None;
 				let may_matter = order_may_matter(&self.g);
 				let moved = self.reorder_jokers(order);
 				info.reorder_unneeded = u8::from(!may_matter || !moved);
@@ -1554,6 +1570,7 @@ impl BalEnv {
 			Some((a, sel_order)) => {
 				self.active_joker_filters = 0;
 				self.filter_steps_this_hand = 0;
+				self.cached_mask = None;
 				self.refresh_core();
 				self.step_valid_action(a, sel_order, &mut info);
 			}

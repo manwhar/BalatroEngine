@@ -60,6 +60,7 @@ def model_config(
     aux_version: int = 1,
     critic_folds: int = 0,
     multi_glob_tokens: bool = False,
+    deck_seal_tokens: bool = False,
     macro_lora_rank: int = 0,
     combat_arm_dim: int = 0,
     emb_fix: bool = False,
@@ -80,6 +81,7 @@ def model_config(
         "aux_version": int(aux_version),
         "critic_folds": int(critic_folds) if int(critic_folds) >= 2 else 0,
         "multi_glob_tokens": bool(multi_glob_tokens),
+        "deck_seal_tokens": bool(deck_seal_tokens),
         "macro_lora_rank": max(0, int(macro_lora_rank)),
         "combat_arm_dim": max(0, int(combat_arm_dim)),
         "emb_fix": bool(emb_fix),
@@ -101,6 +103,7 @@ def make_policy_from_config(mc: dict[str, Any], groups) -> Policy:
         aux_version=int(mc.get("aux_version", 1)),
         critic_folds=int(mc.get("critic_folds", 0)),
         multi_glob_tokens=bool(mc.get("multi_glob_tokens", False)),
+        deck_seal_tokens=bool(mc.get("deck_seal_tokens", False)),
         macro_lora_rank=int(mc.get("macro_lora_rank", 0)),
         combat_arm_dim=int(mc.get("combat_arm_dim", 0)),
         emb_fix=bool(mc.get("emb_fix", False)),
@@ -208,6 +211,7 @@ def load_checkpoint(
     aux_version: int | None = None,
     critic_folds: int | None = None,
     multi_glob_tokens: bool | None = None,
+    deck_seal_tokens: bool | None = None,
     macro_lora_rank: int | None = None,
     combat_arm_dim: int | None = None,
     emb_fix: bool | None = None,
@@ -255,6 +259,11 @@ def load_checkpoint(
         mc["multi_glob_tokens"] = bool(multi_glob_tokens)
     else:
         mc.setdefault("multi_glob_tokens", src_multi_glob)
+    src_seal_tok = bool(mc.get("deck_seal_tokens", False))
+    if deck_seal_tokens is not None:
+        mc["deck_seal_tokens"] = bool(deck_seal_tokens)
+    else:
+        mc.setdefault("deck_seal_tokens", src_seal_tok)
     src_macro_lora = int(mc.get("macro_lora_rank", 0))
     if macro_lora_rank is not None:
         mc["macro_lora_rank"] = max(0, int(macro_lora_rank))
@@ -409,6 +418,7 @@ def build_policy(
     aux_version: int | None = None,
     critic_folds: int | None = None,
     multi_glob_tokens: bool | None = None,
+    deck_seal_tokens: bool | None = None,
     macro_lora_rank: int | None = None,
     combat_arm_dim: int | None = None,
     emb_fix: bool | None = None,
@@ -433,6 +443,7 @@ def build_policy(
             aux_version=aux_version,
             critic_folds=critic_folds,
             multi_glob_tokens=multi_glob_tokens,
+            deck_seal_tokens=deck_seal_tokens,
             macro_lora_rank=macro_lora_rank,
             combat_arm_dim=combat_arm_dim,
             emb_fix=emb_fix,
@@ -456,6 +467,7 @@ def build_policy(
             aux_version=int(aux_version if aux_version is not None else 1),
             critic_folds=int(critic_folds or 0),
             multi_glob_tokens=bool(multi_glob_tokens) if multi_glob_tokens is not None else False,
+            deck_seal_tokens=bool(deck_seal_tokens) if deck_seal_tokens is not None else False,
             macro_lora_rank=int(macro_lora_rank or 0),
             combat_arm_dim=int(combat_arm_dim or 0),
             emb_fix=bool(emb_fix) if emb_fix is not None else False,

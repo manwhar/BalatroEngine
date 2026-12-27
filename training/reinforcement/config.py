@@ -223,6 +223,7 @@ class RLConfig:
     critic_type: str = "scalar"      # "scalar" | "hl_gauss" | "hl_gauss_pwin"
     critic_folds: int = 0            # >=2 adds E-fold out-of-fold cross-fitted critic heads
     multi_glob_tokens: bool = False  # Upgrade/run 4-token split global stem
+    deck_seal_tokens: bool = False   # Add 4 summary tokens for Gold/Red/Blue/Purple deck seals
     ent_enc: str = "id"              # "id" | "rolemat" declarative entity encoder
     aux_heads: bool = False
     aux_version: int = 1             # 1 = legacy 3-head; 2 = 3-head + masked 7-Ante survival
@@ -285,7 +286,7 @@ class RLConfig:
     kl_low: float = 0.75
     kl_step: float = 0.03
     kl_min_factor: float = 0.25
-    kl_max_factor: float = 2.0
+    kl_max_factor: float = 1.0
     kl_ema: float = 0.1
 
     ent_target: float = 0.0

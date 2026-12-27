@@ -19,7 +19,7 @@ use super::shop_preview::{
 	SHOP_ECON_ITEM_F, SHOP_ECON_TOTAL_F, write_shop_econ, write_shop_previews,
 };
 use super::tactical_preview::{
-	N_HAND_TYPES, PLAY_MASKS_F, PLAY_PREVIEW_F, TACTICAL_CTX_F, write_tactical_preview,
+	N_HAND_TYPES, PLAY_MASKS_F, PLAY_PREVIEW_F, TACTICAL_CTX_F, write_tactical_preview_with_core,
 };
 use crate::card::{AnyCard, Card, Kind, PlayingCard, SuitTest};
 use crate::data::{ALL_BLINDS, ALL_VOUCHERS, BlindKind, Center, Edition, Enhancement, HandType, Joker, Suit};
@@ -398,6 +398,7 @@ fn write_scalars(g: &Game, s: &mut [f32]) {
 	s[43] = g
 		.shop
 		.voucher
+		.filter(|_| g.shop.voucher_seen)
 		.map_or(0.0, |v| f32::from(center_id(Center::Voucher(v)) + 1));
 	s[44] = num::feat(g.run.hands_played);
 	s[45] = if g.run.won { 1.0 } else { 0.0 };
@@ -475,12 +476,12 @@ pub(super) fn write_obs(
 	out: &mut [f32],
 ) {
 	let mut tmp = Vec::new();
-	write_obs_with_cache(g, hide_face_down, best_score, jokers_reordered, 0, 0, &mut tmp, out);
+	write_obs_with_cache(g, hide_face_down, best_score, jokers_reordered, 0, 0, None, &mut tmp, out);
 }
 
 pub(super) fn write_obs_with_cache(
 	g: &mut Game, hide_face_down: bool, best_score: Option<f64>, jokers_reordered: bool,
-	joker_triggerable: u32, joker_filter_active: u32,
+	joker_triggerable: u32, joker_filter_active: u32, filtered_core: Option<&CoreCtx>,
 	preview_cache: &mut Vec<BuildPreview>, out: &mut [f32],
 ) {
 	g.update_derived();
@@ -540,7 +541,7 @@ pub(super) fn write_obs_with_cache(
 	);
 	let (play_out, rest) = out[preview_off..shop_pv_off].split_at_mut(tactical_off - preview_off);
 	let (ctx_out, masks_out) = rest.split_at_mut(masks_off - tactical_off);
-	write_tactical_preview(g, ox.hide, play_out, ctx_out, masks_out);
+	write_tactical_preview_with_core(g, ox.hide, filtered_core, play_out, ctx_out, masks_out);
 	let tier2_tail = DISCARD_CTX_F + MAX_HAND * DISCARD_CARD_F + RUN_HISTORY_F;
 	let bosses_off = OBS_SIZE - tier2_tail - SHOP_ECON_TOTAL_F - BOSSES_SEEN_F;
 	let econ_off = bosses_off + BOSSES_SEEN_F;
@@ -731,36 +732,39 @@ fn write_active_areas(
 /// sort alike are then ordered by the rest of their row, so that the rows do
 /// not depend on which of those cards are where.
 fn write_deck(g: &Game, ox: &ObsCtx, ox_open: &ObsCtx, out: &mut [f32]) -> usize {
-	fn keyed(c: &PlayingCard) -> (u32, &PlayingCard) {
-		let key = (u32::from(c.rank.id() + 1) << 24)
+	fn keyed(c: &PlayingCard) -> u32 {
+		(u32::from(c.rank.id() + 1) << 24)
 			| (u32::from(c.suit as u8 + 1) << 16)
-			| u32::from(center_id(c.center()) + 1);
-		(key, c)
+			| u32::from(center_id(c.center()) + 1)
 	}
-	let row = |c: &PlayingCard| {
-		let mut f = [0.0; CARD_F];
-		playing_card_features(c, &mut f, ox_open, PlayingZone::Deck);
-		f
-	};
-	let mut cards: Vec<(u32, &PlayingCard)> = if ox.hide {
-		unseen_pool(&g.areas).map(keyed).collect()
-	} else {
-		g.areas.deck.iter().map(keyed).collect()
-	};
-	cards.sort_by(|a, b| {
-		let by_key = a.0.cmp(&b.0);
-		if by_key.is_ne() || !ox.hide {
-			return by_key;
+	if !ox.hide {
+		let mut cards: Vec<(u32, &PlayingCard)> =
+			g.areas.deck.iter().map(|c| (keyed(c), c)).collect();
+		cards.sort_by_key(|a| a.0);
+		for (&(_, c), f) in cards.iter().zip(out.as_chunks_mut::<CARD_F>().0) {
+			playing_card_features(c, f, ox_open, PlayingZone::Deck);
 		}
-		let (a, b) = (row(a.1), row(b.1));
-		a.iter()
-			.zip(&b)
-			.map(|(x, y)| x.total_cmp(y))
-			.find(|order| order.is_ne())
-			.unwrap_or(Ordering::Equal)
+		return cards.len().min(MAX_DECK);
+	}
+	// Precompute features once per unseen card so sort_by tie-breakers never re-encode rows.
+	let mut cards: Vec<(u32, [f32; CARD_F])> = unseen_pool(&g.areas)
+		.map(|c| {
+			let mut f = [0.0; CARD_F];
+			playing_card_features(c, &mut f, ox_open, PlayingZone::Deck);
+			(keyed(c), f)
+		})
+		.collect();
+	cards.sort_by(|a, b| {
+		a.0.cmp(&b.0).then_with(|| {
+			a.1.iter()
+				.zip(&b.1)
+				.map(|(x, y)| x.total_cmp(y))
+				.find(|order| order.is_ne())
+				.unwrap_or(Ordering::Equal)
+		})
 	});
-	for (&(_, c), f) in cards.iter().zip(out.as_chunks_mut::<CARD_F>().0) {
-		playing_card_features(c, f, ox_open, PlayingZone::Deck);
+	for ((_, row), f) in cards.iter().zip(out.as_chunks_mut::<CARD_F>().0) {
+		f.copy_from_slice(row);
 	}
 	cards.len().min(MAX_DECK)
 }

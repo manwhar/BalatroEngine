@@ -483,6 +483,16 @@ class RoleMatEntityEncoder(nn.Module):
         self.reset_parameters()
         self._tbl_cache_key: tuple | None = None
         self._tbl_cache_val: torch.Tensor | None = None
+        self.register_load_state_dict_post_hook(lambda mod, _incompatible: mod.invalidate_cache())
+
+    def invalidate_cache(self) -> None:
+        """Clears cached eval weight table (fused Adam mutates params without bumping `_version`)."""
+        self._tbl_cache_key = None
+        self._tbl_cache_val = None
+
+    def train(self, mode: bool = True):
+        self.invalidate_cache()
+        return super().train(mode)
 
     def reset_parameters(self) -> None:
         for mod in (
@@ -503,7 +513,11 @@ class RoleMatEntityEncoder(nn.Module):
     def weight_table(self, dtype: torch.dtype | None = None) -> torch.Tensor:
         """Builds full `(N_CENTER + 1, d)` semantic table once per forward pass (version-safe eval cache)."""
         dt = dtype if dtype is not None else self.delta_id.weight.dtype
-        if not torch.is_grad_enabled():
+        if torch.is_grad_enabled():
+            # Always clear eval cache on training forward passes so subsequent no_grad() rollouts/evals
+            # recompute the live table even when fused Adam skips bumping param._version.
+            self.invalidate_cache()
+        else:
             key = (
                 dt,
                 self.delta_id.weight._version,

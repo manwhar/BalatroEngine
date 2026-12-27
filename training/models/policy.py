@@ -153,6 +153,7 @@ class Policy(nn.Module):
         aux_version: int = 1,
         critic_folds: int = 0,
         multi_glob_tokens: bool = False,
+        deck_seal_tokens: bool = False,
         macro_lora_rank: int = 0,
         combat_arm_dim: int = 0,
         emb_fix: bool = False,
@@ -167,6 +168,7 @@ class Policy(nn.Module):
         self.aux_version = int(aux_version)
         self.n_critic_folds = int(critic_folds) if int(critic_folds) >= 2 else 0
         self.multi_glob_tokens = bool(multi_glob_tokens)
+        self.deck_seal_tokens = bool(deck_seal_tokens)
         self.macro_lora_rank = max(0, int(macro_lora_rank))
         self.combat_arm_dim = max(0, int(combat_arm_dim))
         self.emb_fix = bool(emb_fix)
@@ -174,7 +176,7 @@ class Policy(nn.Module):
         self.joker_filters = bool(joker_filters)
         if self.ent_enc not in ("id", "rolemat"):
             raise ValueError(f"Unknown ent_enc: {self.ent_enc!r} (expected 'id' or 'rolemat')")
-        self.prefix_tokens = 7 if self.multi_glob_tokens else 4
+        self.prefix_tokens = (7 if self.multi_glob_tokens else 4) + (4 if self.deck_seal_tokens else 0)
         self.actions, self.sel_verbs = ACTIONS, SEL_VERBS
         self.play_action_id = self.actions.index("PLAY")
         self.disc_action_id = self.actions.index("DISCARD")
@@ -215,6 +217,13 @@ class Policy(nn.Module):
             self.glob_split_heads = nn.ModuleList([nn.Sequential(nn.GELU(), nn.Linear(2 * d, d)) for _ in range(4)])
         else:
             self.glob_split_heads = None
+        if self.deck_seal_tokens:
+            self.seal_tok_proj = nn.Linear(2, d)
+            self.seal_tok_emb = nn.Embedding(4, d)
+            nn.init.normal_(self.seal_tok_emb.weight, std=0.02)
+        else:
+            self.seal_tok_proj = None
+            self.seal_tok_emb = None
         self.blind = nn.Embedding(N_BLIND + 1, d)
         self.boss = nn.Embedding(N_BLIND + 1, d)
         self.tag = nn.Embedding(N_TAG + 1, d)
@@ -669,7 +678,13 @@ class Policy(nn.Module):
         )
         ct = torch.where(is_tag[..., None], tt, ct)
 
-        seq = torch.cat([self.readout.expand(bsz, -1)[:, None], glob_toks, blind[:, None], deck[:, None], ct], dim=1)
+        if self.seal_tok_proj is not None and self.seal_tok_emb is not None and "deck_stats" in self.g:
+            ds_raw = self.part(x, "deck_stats")
+            seal_in = torch.stack([symlog(ds_raw[:, 0, 68:72]), symlog(ds_raw[:, 1, 68:72])], dim=-1)
+            seal_toks = self.seal_tok_proj(seal_in) + self.seal_tok_emb.weight[None]
+            seq = torch.cat([self.readout.expand(bsz, -1)[:, None], glob_toks, blind[:, None], deck[:, None], seal_toks, ct], dim=1)
+        else:
+            seq = torch.cat([self.readout.expand(bsz, -1)[:, None], glob_toks, blind[:, None], deck[:, None], ct], dim=1)
         pad = ~keep
         use_folds = bool(return_folds and self.critic_folds is not None)
         macro_gate = (
@@ -1319,8 +1334,8 @@ class Policy(nn.Module):
 
         pm_all = self.part(x, "play_masks")
         rmask = (pm_all.gather(1, pm_ht_c[:, None, None].expand(-1, 1, MAX_HAND)).squeeze(1) > 0.5) & is_play_v[:, None]
-        filter_active = (self.part(x, "jokers")[..., 21] > 0.5).any(dim=1)
-        mask_avail = is_play_v & rmask.any(dim=1) & ~filter_active
+        # Rust write_tactical_preview_with_core intersects play_masks with active joker_filters directly.
+        mask_avail = is_play_v & rmask.any(dim=1)
         ro = glob_h[:, 0].float()
         verb_emb = self.sel_verb(v_c).float()
         rmask_f = rmask.float()

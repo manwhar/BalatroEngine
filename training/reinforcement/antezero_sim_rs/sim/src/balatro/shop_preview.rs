@@ -263,7 +263,7 @@ pub(super) fn write_shop_previews(
 /// Estimates expected per-round dollar value of economy jokers (zero-peeking) so
 /// `shop_econ_items` / `joker_econ` surface `Matador`, `Golden`, `Cloud9`, `Rocket`,
 /// `Mail`, `ReservedParking`, `Business`, `ToDoList`, `Satellite`, `RoughGem`, `Trading`, etc.
-fn est_econ_joker_ev(g: &Game, c: &crate::card::Card, hide_face_down: bool) -> f32 {
+fn est_econ_joker_ev(g: &Game, c: &crate::card::Card, _hide_face_down: bool) -> f32 {
 	if c.core.debuff {
 		return 0.0;
 	}
@@ -281,7 +281,7 @@ fn est_econ_joker_ev(g: &Game, c: &crate::card::Card, hide_face_down: bool) -> f
 				.chain(&g.areas.hand.cards)
 				.chain(&g.areas.play)
 				.chain(&g.areas.discard)
-				.filter(|pc| !(hide_face_down && pc.core.face_down) && !pc.is_stone() && pc.rank.id() == 9)
+				.filter(|pc| !pc.is_stone() && pc.rank.id() == 9)
 				.count();
 			num::float(n9).min(12.0)
 		}
@@ -294,7 +294,7 @@ fn est_econ_joker_ev(g: &Game, c: &crate::card::Card, hide_face_down: bool) -> f
 				.chain(&g.areas.hand.cards)
 				.chain(&g.areas.play)
 				.chain(&g.areas.discard)
-				.filter(|pc| !(hide_face_down && pc.core.face_down) && !pc.is_stone() && pc.rank == target)
+				.filter(|pc| !pc.is_stone() && pc.rank == target)
 				.count();
 			(num::float(n).min(3.0) * 5.0).min(15.0)
 		}
@@ -312,7 +312,7 @@ fn est_econ_joker_ev(g: &Game, c: &crate::card::Card, hide_face_down: bool) -> f
 				.chain(&g.areas.hand.cards)
 				.chain(&g.areas.play)
 				.chain(&g.areas.discard)
-				.filter(|pc| !(hide_face_down && pc.core.face_down) && !pc.core.debuff && pc.is_face(pareidolia))
+				.filter(|pc| !pc.core.debuff && pc.is_face(pareidolia))
 				.count();
 			(num::float(faces) / 10.0).min(4.0)
 		}
@@ -327,8 +327,7 @@ fn est_econ_joker_ev(g: &Game, c: &crate::card::Card, hide_face_down: bool) -> f
 				.chain(&g.areas.play)
 				.chain(&g.areas.discard)
 				.filter(|pc| {
-					!(hide_face_down && pc.core.face_down)
-						&& !pc.core.debuff
+					!pc.core.debuff
 						&& pc.is_suit(crate::data::Suit::Diamonds, crate::card::SuitTest::Scoring, smeared)
 				})
 				.count();
@@ -357,9 +356,23 @@ fn est_econ_joker_ev(g: &Game, c: &crate::card::Card, hide_face_down: bool) -> f
 			}
 		}
 		Joker::DelayedGrat => 2.0,
+		Joker::MidasMask => 4.0,
+		Joker::Faceless => 3.0,
+		Joker::Hallucination => 3.0,
+		Joker::Cartomancer => 3.0,
+		Joker::Vagabond => {
+			if g.run.dollars <= 4.0 {
+				4.0
+			} else {
+				0.0
+			}
+		}
+		Joker::Chaos => 4.0,
+		Joker::Burglar => 3.0,
 		_ => 0.0,
 	};
-	(ev / 10.0).clamp(0.0, 2.0) as f32
+	let net = ev - if c.ab.rental { 3.0 } else { 0.0 };
+	(net / 15.0).clamp(-1.0, 2.0) as f32
 }
 
 /// Writes `shop_econ_ctx` (`16`), `shop_econ_items` (`8×6`), `booster_econ` (`4×6`),
@@ -455,29 +468,20 @@ pub(super) fn write_shop_econ(g: &Game, hide_face_down: bool, out: &mut [f32]) {
 			let post_d = dollars - cost;
 			let d_bracket = interest_bracket(post_d, cap) - cur_bracket;
 			let mut econ_ev = 0.0f32;
-			let flag = if hide_face_down && item.core().face_down {
-				0.0
-			} else if let AnyCard::Card(cc) = item {
-				econ_ev = est_econ_joker_ev(g, cc, hide_face_down);
-				if cc.ab.rental {
-					1.0
-				} else if cc.ab.perishable() {
-					0.5
-				} else {
-					0.0
+			if !(hide_face_down && item.core().face_down) {
+				if let AnyCard::Card(cc) = item {
+					econ_ev = est_econ_joker_ev(g, cc, hide_face_down);
 				}
-			} else {
-				0.0
-			};
+			}
 			let row = &mut shop_out[i * SHOP_ECON_ITEM_F..(i + 1) * SHOP_ECON_ITEM_F];
 			row[0] = 1.0;
 			row[1] = if cost <= 0.0 || spendable >= cost { 1.0 } else { 0.0 };
 			row[2] = num::feat((post_d / 25.0).clamp(-1.0, 4.0));
 			row[3] = num::feat(d_bracket / 5.0);
-			// Encode econ EV gently inside row[5] alongside sticker flags when flag == 0,
-			// preserving row[4] = post_d >= cap intact without changing OBS_SIZE = 9487.
+			// Encode net per-round econ EV directly (including -$3 rental upkeep; sticker flags
+			// already live in `shop_jokers` CARD_F), preserving row[4] = post_d >= cap & OBS_SIZE = 9487.
 			row[4] = if post_d >= cap { 1.0 } else { 0.0 };
-			row[5] = if econ_ev > 0.0 && flag == 0.0 { -econ_ev } else { flag };
+			row[5] = num::feat(econ_ev.clamp(-1.0, 2.0).into());
 		}
 		for (i, b) in g.areas.shop_boosters.iter().take(MAX_BOOST).enumerate() {
 			let cost = b.core.cost;
@@ -508,13 +512,7 @@ pub(super) fn write_shop_econ(g: &Game, hide_face_down: bool, out: &mut [f32]) {
 			interest_bracket(dollars + j.core.sell_cost, cap) - cur_bracket
 		};
 		row[1] = num::feat(d_bracket / 5.0);
-		row[2] = if j.ab.rental && !eternal {
-			1.0
-		} else if econ_ev > 0.0 {
-			-econ_ev
-		} else {
-			0.0
-		};
+		row[2] = num::feat(econ_ev.clamp(-1.0, 2.0).into());
 		row[3] = if !eternal && j.ab.perishable() {
 			if j.ab.perish_tally() <= 1.0 {
 				1.0
@@ -632,13 +630,61 @@ mod tests {
 		}
 		let j0 = &obs[9263..9267];
 		assert_eq!(j0[0], 1.0);
-		assert_eq!(j0[2], 1.0, "owned joker 0 rental flag");
+		assert!(j0[2] < -0.15, "owned rental non-econ joker net EV should be < -0.15, got {}", j0[2]);
 
 		// Face-down joker zeros shop_econ under hide_face_down = true.
 		gs.areas.jokers[0].core.face_down = true;
 		env.load_game(gs, false);
 		env.write_all_obs(&mut obs, &mut sel, &mut mask, &mut sp, &mut hc);
 		assert!(obs[9175..9343].iter().all(|&v| v == 0.0));
+	}
+
+	#[test]
+	fn shop_econ_preserves_net_ev_on_rental_and_perishable_jokers() {
+		let mut gs = shop_game();
+		// Deck with 5 twos so Mail-in Rebate matches cleanly if rank is set to Two.
+		gs.round.mail_rank.rank = crate::data::Rank::Two;
+		for pc in gs.areas.deck.iter_mut().take(5) {
+			pc.rank = crate::data::Rank::Two;
+		}
+		gs.areas.jokers.clear();
+		gs.inject(Inject::joker(Joker::Mail));
+		gs.areas.jokers[0].ab.rental = true;
+		gs.inject(Inject::joker(Joker::Joker));
+		gs.areas.jokers[1].ab.rental = true;
+		// Put Rental Mail-in Rebate in shop slot 0, Rental plain Joker in slot 1, Perishable Golden in slot 2.
+		gs.areas.shop_jokers.clear();
+		let mut s_mail = gs.areas.jokers[0].clone();
+		s_mail.ab.rental = true;
+		let mut s_joker = gs.areas.jokers[1].clone();
+		s_joker.ab.rental = true;
+		gs.inject(Inject::joker(Joker::Golden));
+		let mut s_gold = gs.areas.jokers.pop().expect("golden joker");
+		s_gold.ab.sticker = Some(crate::card::Sticker::Perishable { tally: 5.0 });
+		gs.areas.shop_jokers.push(AnyCard::Card(s_mail));
+		gs.areas.shop_jokers.push(AnyCard::Card(s_joker));
+		gs.areas.shop_jokers.push(AnyCard::Card(s_gold));
+
+		let mut env = BalEnv::new(BalConfig {
+			hide_face_down: true,
+			..BalConfig::default()
+		});
+		env.load_game(gs, false);
+		let mut obs = vec![0.0f32; OBS_SIZE];
+		let (mut sel, mut mask, mut sp, mut hc) =
+			([0.0f32; SEL_F], [0u8; N_ACTIONS], [0i32; N_SEL_VERBS * 3], [0i32; HS_CTX]);
+		env.write_all_obs(&mut obs, &mut sel, &mut mask, &mut sp, &mut hc);
+
+		let s0 = &obs[9191..9197];
+		let s1 = &obs[9197..9203];
+		let s2 = &obs[9203..9209];
+		let j0 = &obs[9263..9267];
+		let j1 = &obs[9267..9271];
+		assert!(s0[5] > 0.0, "Rental Mail-in Rebate shop EV should be > 0, got {}", s0[5]);
+		assert!(j0[2] > 0.0, "Rental Mail-in Rebate owned EV should be > 0, got {}", j0[2]);
+		assert!(s1[5] < -0.15, "Rental plain Joker shop EV should be < -0.15, got {}", s1[5]);
+		assert!(j1[2] < -0.15, "Rental plain Joker owned EV should be < -0.15, got {}", j1[2]);
+		assert!(s2[5] > 0.20, "Perishable Golden Joker shop EV should be > 0.20, got {}", s2[5]);
 	}
 
 	#[test]

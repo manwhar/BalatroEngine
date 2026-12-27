@@ -3593,7 +3593,7 @@ def test_joker_filters_end_to_end_and_migration() -> None:
         )
         assert (lp_syn.argmax(dim=1) == ACTION_INDEX["PLAY"]).all(), "Step-0 greedy argmax must remain PLAY"
 
-        # (c) RustMaskGate returns mask_avail=False whenever joker col 21 > 0.5
+        # (c) RustMaskGate stays available when joker col 21 > 0.5 because Rust play_masks obeys active filters
         x_act = torch.from_numpy(obs_active).unsqueeze(0).to(dev)
         x_act[:, pm_off : pm_off + pm_r * pm_c] = 0.0
         x_act[:, pm_off] = 1.0  # force non-empty play_masks entry for row 0
@@ -3602,7 +3602,11 @@ def test_joker_filters_end_to_end_and_migration() -> None:
         v_play = torch.zeros(1, dtype=torch.long, device=dev)
         hi_play = torch.full((1,), 5, dtype=torch.long, device=dev)
         m_avail_on, _, _ = m_mig._eval_rust_mask_gate(x_act, v_play, hi_play, out_a[2], out_a[3])
-        assert not bool(m_avail_on.item()), "RustMaskGate must be disabled when joker col 21 > 0.5"
+        assert bool(m_avail_on.item()), "RustMaskGate should stay available when play_masks satisfies active joker filter"
+        x_empty = x_act.clone()
+        x_empty[:, pm_off : pm_off + pm_r * pm_c] = 0.0
+        m_avail_empty, _, _ = m_mig._eval_rust_mask_gate(x_empty, v_play, hi_play, out_a[2], out_a[3])
+        assert not bool(m_avail_empty.item()), "RustMaskGate must be disabled when play_masks is empty"
         x_inact = x_act.clone()
         x_inact[:, jk_off + 21 : jk_off + jk_r * jk_c : jk_c] = 0.0
         m_avail_off, _, _ = m_mig._eval_rust_mask_gate(x_inact, v_play, hi_play, out_a[2], out_a[3])
@@ -3625,6 +3629,123 @@ def test_joker_filters_end_to_end_and_migration() -> None:
         assert net_run.model.jmove_gate.weight.grad is not None and torch.isfinite(net_run.model.jmove_gate.weight.grad).all().item()
 
     print(f"PASS: test_joker_filters_end_to_end_and_migration (p_trig={p_trig[0].item():.5f}, compile={can_compile})")
+
+
+def test_deck_seal_tokens_joker_filters_rolemat_roundtrip() -> None:
+    """Verifies deck_seal_tokens=True shifts prefix_tokens, gets non-zero grads, matches act/eval, and roundtrips."""
+    import tempfile
+    from pathlib import Path
+    from training.models.io import build_policy, load_checkpoint, model_config, save_checkpoint
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, _ = obs_layout()
+    net = build_policy(
+        groups,
+        dev,
+        preset="d256",
+        critic_type="hl_gauss_pwin",
+        aux_heads=True,
+        aux_version=2,
+        multi_glob_tokens=True,
+        deck_seal_tokens=True,
+        ent_enc="rolemat",
+        joker_filters=True,
+        emb_fix=True,
+    )
+    m = net.model
+    assert m.prefix_tokens == 11, f"expected 7+4=11 prefix tokens, got {m.prefix_tokens}"
+    assert m.deck_seal_tokens is True and m.joker_filters is True and m.ent_enc == "rolemat"
+
+    env = BalatroVecEnv(2, stake=8, seed_start=1234, joker_filters=True)
+    obs_d, inf_d = env.reset()
+    x = torch.cat([torch.from_numpy(env.obs_buffer).to(dev), torch.from_numpy(obs_d["selection"]).to(dev)], dim=1)
+    mask = torch.from_numpy(inf_d["action_mask"]).to(dev).bool()
+    spec_t = torch.from_numpy(inf_d["sel_spec"]).to(dev)
+    hctx_np = inf_d["hand_ctx"]
+    hctx_t = torch.from_numpy(hctx_np).to(dev)
+    ds_off, ds_r, ds_c = m.g["deck_stats"]
+    # Inject distinct Gold/Red/Blue/Purple seal counts into both full (row 0) and remaining (row 1).
+    x[:, ds_off + 68 : ds_off + 72] = torch.tensor([[1.0, 2.0, 3.0, 4.0], [0.0, 5.0, 1.0, 2.0]], device=dev)
+    x[:, ds_off + ds_c + 68 : ds_off + ds_c + 72] = torch.tensor([[1.0, 1.0, 2.0, 2.0], [0.0, 3.0, 1.0, 1.0]], device=dev)
+
+    m.eval()
+    act_a, lp_a, v_a, pk_a, sp_a, pm_a = m.act(x, mask, spec_t, hctx_t, hctx_np, amp=False, greedy=True)
+    lp_e, v_e, ent_e = m.evaluate_actions(x, mask, act_a, sp_a, pk_a, pm_a, amp=False)
+    assert torch.allclose(lp_a.float(), lp_e.float(), atol=1e-4), f"act vs eval lp mismatch: {(lp_a - lp_e).abs().max().item()}"
+    assert torch.allclose(v_a.float(), v_e.float(), atol=1e-4), f"act vs eval v mismatch: {(v_a - v_e).abs().max().item()}"
+
+    m.train()
+    m.zero_grad(set_to_none=True)
+    lp_g, v_g, _ = m.evaluate_actions(x, mask, act_a, sp_a, pk_a, pm_a, amp=False)
+    (-(lp_g.mean()) + 0.1 * v_g.pow(2).mean()).backward()
+    proj_gn = float(m.seal_tok_proj.weight.grad.abs().sum().item())
+    emb_gn = float(m.seal_tok_emb.weight.grad.abs().sum().item())
+    assert proj_gn > 0.0 and emb_gn > 0.0, f"expected non-zero seal token grads, got proj={proj_gn}, emb={emb_gn}"
+
+    with tempfile.TemporaryDirectory() as tmpd:
+        ck = Path(tmpd) / "seal.pt"
+        mc = model_config(
+            preset="d256",
+            critic_type="hl_gauss_pwin",
+            aux_heads=True,
+            aux_version=2,
+            multi_glob_tokens=True,
+            deck_seal_tokens=True,
+            ent_enc="rolemat",
+            joker_filters=True,
+            emb_fix=True,
+        )
+        save_checkpoint(ck, m, mc)
+        m2, mc2, _ = load_checkpoint(ck, groups, dev)
+        assert bool(mc2["deck_seal_tokens"]) is True and m2.prefix_tokens == 11
+        m2.eval()
+        _, lp2, v2, _, _, _ = m2.act(x, mask, spec_t, hctx_t, hctx_np, amp=False, greedy=True)
+        assert torch.allclose(lp_a.float(), lp2.float(), atol=1e-5)
+        assert torch.allclose(v_a.float(), v2.float(), atol=1e-5)
+    print(f"PASS: test_deck_seal_tokens_joker_filters_rolemat_roundtrip (proj_gn={proj_gn:.4f}, emb_gn={emb_gn:.4f})")
+
+
+def test_rolemat_cache_invalidates_after_fused_adam_step() -> None:
+    """Verifies RoleMatEntityEncoder eval cache invalidates after fused Adam step (which skips _version bump)."""
+    from training.models.io import build_policy
+    from training.models.optim import build_optimizer
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, _ = obs_layout()
+    net = build_policy(groups, dev, preset="d256", ent_enc="rolemat", critic_type="hl_gauss_pwin", aux_heads=True, aux_version=2)
+    m = net.model
+    opt, _ = build_optimizer(m, optimizer="muon", lr=1e-3, fast_opt=True, dev=dev)
+
+    # Populate eval cache
+    m.eval()
+    with torch.no_grad():
+        tbl_before = m.center_enc.weight_table().detach().clone()
+        tbl_cached = m.center_enc.weight_table().detach()
+        assert torch.equal(tbl_before, tbl_cached)
+
+    # Training forward/backward + fused Adam step
+    m.train()
+    opt.zero_grad(set_to_none=True)
+    x = torch.zeros(2, sum(r * c for _, _, r, c in groups) + len(SEL_FEATURES), device=dev)
+    h_off = m.g["hand"][0]
+    x[:, h_off] = 1.0      # card present flag
+    x[:, h_off + 1] = 1.0  # valid center id
+    lg, v = m(x)
+    (lg.pow(2).mean() + v.pow(2).mean()).backward()
+    opt.step()
+
+    # Switch back to eval + no_grad: cached table MUST reflect the updated live parameters
+    m.eval()
+    with torch.no_grad():
+        tbl_after = m.center_enc.weight_table().detach().clone()
+        m.center_enc.invalidate_cache()
+        tbl_fresh = m.center_enc.weight_table().detach().clone()
+
+    moved = float((tbl_fresh - tbl_before).abs().max().item())
+    stale_diff = float((tbl_after - tbl_fresh).abs().max().item())
+    assert moved > 1e-4, f"expected center_enc table to move after opt.step(), moved={moved}"
+    assert stale_diff == 0.0, f"expected stale_diff==0.0 after cache invalidation, got {stale_diff}"
+    print(f"PASS: test_rolemat_cache_invalidates_after_fused_adam_step (moved={moved:.5f}, stale_diff={stale_diff:.1e})")
 
 
 if __name__ == "__main__":
@@ -3663,4 +3784,6 @@ if __name__ == "__main__":
     test_entity_encoder_rolemat_and_optim()
     test_speedup_pillars_cache_pickroll_rollout_and_async()
     test_joker_filters_end_to_end_and_migration()
+    test_deck_seal_tokens_joker_filters_rolemat_roundtrip()
+    test_rolemat_cache_invalidates_after_fused_adam_step()
     print("ALL PHASE 4 TESTS PASSED!")
