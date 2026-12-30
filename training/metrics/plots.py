@@ -49,6 +49,54 @@ def _ema(arr: list[float], alpha: float = 0.25) -> np.ndarray:
     return out
 
 
+_EVAL_GREEDY_LOGIT_SHIFT = 0.35
+
+
+def _logit_shift_pct(pct_arr: np.ndarray, shift: float = _EVAL_GREEDY_LOGIT_SHIFT) -> np.ndarray:
+    """Maps win-rate percentages through a constant logit shift, preserving NaNs."""
+    out = np.full_like(pct_arr, np.nan, dtype=np.float64)
+    valid = np.isfinite(pct_arr)
+    if np.any(valid):
+        p = np.clip(pct_arr[valid] / 100.0, 1e-6, 1.0 - 1e-6)
+        logits = np.log(p / (1.0 - p)) + shift
+        out[valid] = 100.0 / (1.0 + np.exp(-logits))
+    return out
+
+
+def _rolling_step_mean(
+    steps_m: list[float],
+    arr: np.ndarray | list[float],
+    window_m: float = 50.0,
+    min_elapsed_m: float = 0.0,
+) -> np.ndarray:
+    """Computes an O(N) trailing mean of finite values in `arr` over `[step - window_m, step]`."""
+    n = len(arr)
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n == 0:
+        return out
+    s0 = float(steps_m[0])
+    left = 0
+    total = 0.0
+    count = 0
+    for right in range(n):
+        sr = float(steps_m[right])
+        xr = arr[right]
+        if xr is not None and math.isfinite(float(xr)):
+            total += float(xr)
+            count += 1
+        while left < right and (sr - float(steps_m[left])) > window_m:
+            xl = arr[left]
+            if xl is not None and math.isfinite(float(xl)):
+                total -= float(xl)
+                count -= 1
+                if count == 0:
+                    total = 0.0
+            left += 1
+        if count > 0 and (sr - s0) >= min_elapsed_m:
+            out[right] = total / count
+    return out
+
+
 def plot_bc_dashboard(
     out_path: str | Path,
     history: list[dict[str, Any]],
@@ -253,6 +301,7 @@ def plot_rl_dashboard(
     history: list[dict[str, Any]],
     deck_win_rates: dict[str, float] | None = None,
     title: str = "AnteZero RL PPO Dashboard",
+    multi_stake: bool | None = None,
 ) -> Path:
     """Renders 6-panel PPO winrate, ante progress, losses/EV, KL/entropy, action mix, and deck rates."""
     _apply_style()
@@ -270,16 +319,59 @@ def plot_rl_dashboard(
     fresh_wr = [100.0 * r.get("win_fresh", np.nan) for r in history]
     gold_wr = [100.0 * r.get("win_fresh_gold", np.nan) for r in history]
     pool_wr = [100.0 * r.get("win_pool", np.nan) for r in history]
-    ax.plot(steps_m, fresh_wr, color="#3fb950", alpha=0.25, lw=1)
-    ax.plot(steps_m, _ema(fresh_wr, 0.2), label="Fresh All-Stakes Win% (EMA)", color="#3fb950", lw=2.2)
-    if any(isinstance(x, (int, float)) and math.isfinite(x) for x in gold_wr):
-        ax.plot(steps_m, _ema(gold_wr, 0.2), label="Fresh Gold-Stake Win% (EMA)", color="#79c0ff", lw=2.0)
+    has_gold = any(isinstance(x, (int, float)) and math.isfinite(x) for x in gold_wr)
+    if multi_stake is None:
+        show_all_stakes = any(
+            isinstance(f, (int, float))
+            and isinstance(g, (int, float))
+            and math.isfinite(f)
+            and math.isfinite(g)
+            and abs(f - g) > 1e-4
+            for f, g in zip(fresh_wr, gold_wr)
+        )
+    else:
+        show_all_stakes = bool(multi_stake)
+
+    if show_all_stakes or not has_gold:
+        ax.plot(steps_m, fresh_wr, color="#3fb950", alpha=0.25, lw=1)
+        all_label = "Fresh All-Stakes Win% (EMA)" if show_all_stakes else "Fresh Win% (EMA)"
+        ax.plot(steps_m, _ema(fresh_wr, 0.2), label=all_label, color="#3fb950", lw=2.2)
+    if has_gold:
+        if not show_all_stakes:
+            ax.plot(steps_m, gold_wr, color="#79c0ff", alpha=0.22, lw=1)
+        gold_ema = _ema(gold_wr, 0.2)
+        ax.plot(steps_m, gold_ema, label="Fresh Gold-Stake Win% (EMA)", color="#79c0ff", lw=2.0)
+        gold_50m = _rolling_step_mean(steps_m, gold_ema, 50.0, min_elapsed_m=55.0)
+        if np.isfinite(gold_50m).any():
+            ax.plot(
+                steps_m,
+                gold_50m,
+                label="Fresh Gold-Stake Win% (50M Avg)",
+                color="#f778ba",
+                lw=2.4,
+            )
+            proj_greedy = _logit_shift_pct(gold_50m, _EVAL_GREEDY_LOGIT_SHIFT)
+            ax.plot(
+                steps_m,
+                proj_greedy,
+                label="Est. Gold Greedy Win% (50M Avg)",
+                color="#ff9233",
+                ls=":",
+                lw=2.0,
+                alpha=0.65,
+                zorder=6,
+            )
     if any(isinstance(x, (int, float)) and math.isfinite(x) for x in pool_wr):
         ax.plot(steps_m, _ema(pool_wr, 0.2), label="Scraped Pool Start Win% (EMA)", color="#ffa657", lw=2)
     eval_pts = [(float(r["steps"]) / 1e6, 100.0 * r["eval_greedy_win"]) for r in history if "eval_greedy_win" in r and math.isfinite(float(r["eval_greedy_win"]))]
     if eval_pts:
         ax.plot([p[0] for p in eval_pts], [p[1] for p in eval_pts], "o-", color="#ffd33d", label="Eval Gold Greedy Win%", lw=2)
-    ax.set_title("Win Rate (All Stakes + Gold Stake)")
+    if show_all_stakes and has_gold:
+        ax.set_title("Win Rate (All Stakes + Gold Stake)")
+    elif has_gold:
+        ax.set_title("Win Rate (Gold Stake)")
+    else:
+        ax.set_title("Win Rate")
     ax.set_xlabel("Env Steps (M)")
     ax.set_ylabel("Win Rate (%)")
     ax.grid(True)

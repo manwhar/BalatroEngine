@@ -614,6 +614,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                     history,
                     deck_win_rates=deck_rates_plot,
                     title=f"AnteZero PPO ({cfg.name}) — {cfg.preset} | {stake_label} + {cfg.start_frac:.0%} Pool",
+                    multi_stake=(cfg.stake_only == 0),
                 )
                 stake_lines = ["| Stake | Fresh Share | Fresh Win Rate |", "|---|---|---|"]
                 for s_name in STAKE_NAMES:

@@ -1,0 +1,493 @@
+================================================================================================
+LEG 2 WEAK-POINT AUDIT CROSS-REFERENCE (BOT 10K vs BU GOLD STAKE REF vs BU SEEDS)
+================================================================================================
+BU Gold Stake VODs : 495 (raw WR=70.51%, deck-bal=70.54%, note: many A8 VODs truncate before final frame)
+Bot 10k Gold Stake : 10000 (WR=72.48%, 7248/10000, 15.16 game/s, 660s)
+Bot on BU Seeds    : 495 Gold seeds, WR=71.11% (352/495), A1 Boss Parity=494/496 (99.6%)
+  Outcome Matrix   : {'BU_win_or_A8__Bot_loss': 136, 'BU_win_or_A8__Bot_win': 346, 'BU_a8_0h_loss__Bot_loss': 4, 'BU_preA8loss__Bot_win': 3, 'BU_a8_0h_loss__Bot_win': 3, 'BU_preA8loss__Bot_loss': 3}
+  Loss Ante Hist   : {'0': 1, '1': 37, '2': 17, '3': 18, '4': 14, '5': 21, '6': 18, '7': 9, '8': 8}
+
+--- 1. PER-DECK BOT WINRATE (10K) & LOSS ANTE HISTOGRAM ---
+Bot Loss Antes (10k): {1: 426, 2: 408, 3: 348, 4: 369, 5: 442, 6: 361, 7: 195, 8: 203}
+BU  Deck Counts     : {'b_red': 17, 'b_blue': 30, 'b_yellow': 32, 'b_green': 12, 'b_black': 65, 'b_magic': 30, 'b_nebula': 19, 'b_ghost': 66, 'b_abandoned': 26, 'b_checkered': 15, 'b_zodiac': 54, 'b_painted': 57, 'b_anaglyph': 26, 'b_plasma': 17, 'b_erratic': 29}
+  b_black       Bot=43.93% (293/667) | BU_n=65 | BU-seed=31/65 ( 47.7%)
+  b_nebula      Bot=60.72% (405/667) | BU_n=19 | BU-seed=11/19 ( 57.9%)
+  b_erratic     Bot=66.52% (443/666) | BU_n=29 | BU-seed=21/29 ( 72.4%)
+  b_plasma      Bot=69.07% (460/666) | BU_n=17 | BU-seed=9/17 ( 52.9%)
+  b_anaglyph    Bot=69.82% (465/666) | BU_n=26 | BU-seed=17/26 ( 65.4%)
+  b_painted     Bot=71.92% (479/666) | BU_n=57 | BU-seed=43/57 ( 75.4%)
+  b_checkered   Bot=73.46% (490/667) | BU_n=15 | BU-seed=10/15 ( 66.7%)
+  b_green       Bot=74.21% (495/667) | BU_n=12 | BU-seed=9/12 ( 75.0%)
+  b_abandoned   Bot=74.66% (498/667) | BU_n=26 | BU-seed=19/26 ( 73.1%)
+  b_red         Bot=74.81% (499/667) | BU_n=17 | BU-seed=8/17 ( 47.1%)
+  b_magic       Bot=75.11% (501/667) | BU_n=30 | BU-seed=25/30 ( 83.3%)
+  b_zodiac      Bot=78.98% (526/666) | BU_n=54 | BU-seed=48/54 ( 88.9%)
+  b_ghost       Bot=80.51% (537/667) | BU_n=66 | BU-seed=53/66 ( 80.3%)
+  b_yellow      Bot=85.61% (571/667) | BU_n=32 | BU-seed=27/32 ( 84.4%)
+  b_blue        Bot=87.86% (586/667) | BU_n=30 | BU-seed=21/30 ( 70.0%)
+
+--- 2. JOKER STICKER PICKUP RATES & HYGIENE ---
+Sticker               BU_Shop%  Bot_Shop%    Diff |  BU_Pack%  Bot_Pack% |  BU_Rnd/g  Bot_Rnd/g
+clean                    30.1%      23.1%   -7.0% |     76.3%      48.2% |     77.87      69.00
+eternal                  13.1%       8.7%   -4.4% |      6.0%      18.2% |     38.04      30.90
+perishable               17.3%      19.0%   +1.7% |     11.8%      43.6% |     15.59      13.12
+rental                   17.2%      33.5%  +16.2% |      7.2%      20.2% |     12.45      10.66
+eternal+rental           10.7%       4.0%   -6.7% |      1.2%       3.6% |      7.05       4.11
+perishable+rental        15.8%      30.6%  +14.8% |      6.8%      19.7% |      3.21       3.38
+Perishable sold @t=1 / other / expired -> BU: 211 / 1503 / 421  |  Bot: 4249 / 43193 / 4680
+Rental churn (bought & sold same shop) -> BU: 412/1789 ( 23.0%) | Bot: 39059/56485 ( 69.1%)
+Rental net-kept (total bought - churn) -> BU: 1377/12564 ( 11.0%) | Bot: 17426/241997 (  7.2%)
+Avg Jokers Held by Ante (shop entry):
+  Ante: A1  A2  A3  A4  A5  A6  A7  A8
+  BU  : 0.97  3.15  4.27  4.73  4.95  5.09  5.22  5.34
+  Bot : 0.63  2.49  3.96  4.63  4.86  4.96  5.02  5.08
+
+--- 3. JOKER SHOP PURCHASE RATE OUTLIERS (BU_off>=25, Bot_off>=200) ---
+BOT UNDER-BUYS (most negative diff vs BU raw):
+  Joker                     BU%  BUbal%   Bot%    Diff      BU(b/o)     Bot(b/o)
+  j_trading               50.7%   51.2%   8.3%  -42.4%     68/134     248/2983  
+  j_brainstorm            50.5%   50.3%  17.6%  -33.0%     47/93      316/1798  
+  j_dna                   39.4%   41.8%   9.8%  -29.6%     37/94      179/1833  
+  j_diet_cola             39.7%   34.2%  11.2%  -28.5%     54/136     319/2850  
+  j_invisible             31.6%   34.8%   8.4%  -23.2%     30/95      153/1829  
+  j_obelisk               29.5%   31.2%   7.4%  -22.2%     26/88      137/1860  
+  j_lucky_cat             41.9%   40.0%  19.9%  -22.0%     39/93      386/1936  
+  j_family                30.4%   48.5%   9.5%  -20.9%     28/92      174/1822  
+  j_trio                  30.1%   33.7%   9.2%  -20.9%     37/123     169/1832  
+  j_shortcut              25.9%   22.6%   7.9%  -18.0%     35/135     233/2937  
+  j_troubadour            20.8%   19.7%   2.9%  -17.9%     31/149      86/2996  
+  j_glass                 26.2%   26.4%   8.4%  -17.9%     21/80      116/1384  
+  j_baron                 25.2%   24.8%   8.1%  -17.1%     27/107     144/1774  
+  j_burnt                 43.0%   46.8%  26.3%  -16.7%     40/93      470/1786  
+  j_ceremonial            21.2%   17.7%   4.7%  -16.6%     34/160     139/2963  
+  j_ancient               24.4%   22.7%   8.5%  -15.9%     21/86      155/1827  
+  j_order                 23.8%   23.9%   8.4%  -15.4%     24/101     154/1839  
+  j_hit_the_road          24.4%   31.1%   9.3%  -15.1%     22/90      160/1719  
+  j_dusk                  25.0%   25.5%  10.0%  -15.0%     37/148     285/2850  
+  j_hack                  20.5%   26.4%   7.0%  -13.5%     34/166     204/2921  
+  j_vagabond              25.3%   29.0%  12.6%  -12.7%     20/79      229/1814  
+  j_faceless              20.9%   21.7%   8.4%  -12.4%     96/460     730/8661  
+  j_four_fingers          20.3%   22.4%   7.9%  -12.4%     31/153     233/2954  
+  j_sixth_sense           20.8%   20.8%   8.9%  -11.9%     36/173     268/3017  
+  j_stuntman              35.1%   41.4%  23.4%  -11.6%     34/97      408/1743  
+  j_rough_gem             22.4%   22.3%  10.9%  -11.5%     30/134     318/2917  
+  j_red_card              18.7%   17.3%   7.6%  -11.1%     77/412     651/8592  
+  j_stone                 26.8%   32.9%  16.4%  -10.3%     15/56      236/1435  
+  j_tribe                 18.1%   18.3%   8.1%  -10.0%     17/94      153/1900  
+  j_erosion               18.6%   20.0%   8.9%   -9.8%     30/161     264/2972  
+BOT OVER-BUYS (most positive diff vs BU raw):
+  j_mr_bones              24.8%   29.9%  74.0%  +49.2%     37/149    2039/2754  
+  j_constellation         44.3%   46.5%  81.8%  +37.5%     62/140    1930/2360  
+  j_steel_joker           26.7%   22.3%  58.2%  +31.5%     20/75     1096/1884  
+  j_blackboard            26.6%   30.4%  57.7%  +31.0%     41/154    1510/2619  
+  j_baseball              36.8%   39.7%  66.0%  +29.2%     39/106    1095/1660  
+  j_campfire              39.8%   45.6%  68.8%  +29.0%     37/93     1154/1678  
+  j_fortune_teller        16.7%   17.6%  44.0%  +27.3%     70/419    3149/7162  
+  j_card_sharp            33.6%   36.3%  60.4%  +26.9%     48/143    1613/2669  
+  j_acrobat               24.8%   24.4%  50.8%  +26.0%     38/153    1397/2748  
+  j_duo                   41.2%   39.6%  66.9%  +25.7%     28/68     1164/1741  
+  j_ramen                 28.7%   26.0%  52.9%  +24.1%     46/160    1489/2816  
+  j_hologram              44.4%   46.9%  66.6%  +22.2%     63/142    1676/2517  
+  j_certificate           28.2%   27.6%  50.2%  +22.0%     44/156    1386/2763  
+  j_supernova             21.6%   20.9%  41.0%  +19.4%     85/394    2886/7043  
+  j_drivers_license       31.6%   39.8%  50.4%  +18.9%     30/95      853/1691  
+  j_flash                 29.0%   28.2%  47.5%  +18.5%     40/138    1228/2585  
+  j_cavendish             70.5%   86.8%  88.9%  +18.4%     31/44      607/683   
+  j_space                 27.5%   33.7%  41.5%  +14.0%     44/160    1211/2918  
+  j_chaos                 33.6%   33.6%  47.6%  +13.9%    145/431    3584/7533  
+  j_mime                  38.3%   37.4%  51.3%  +13.0%     51/133    1410/2747  
+  j_vampire               24.5%   26.7%  36.6%  +12.1%     35/143     988/2699  
+  j_ice_cream             21.2%   19.2%  32.1%  +10.9%     94/444    2716/8474  
+  j_selzer                20.5%   21.0%  30.6%  +10.1%     31/151     899/2934  
+  j_stencil               18.7%   19.8%  27.9%   +9.2%     31/166     786/2816  
+  j_popcorn               18.8%   19.5%  27.5%   +8.6%     89/473    2385/8687  
+
+--- 3b. BUFFOON PACK JOKER PICK OUTLIERS (BU_off>=10, Bot_off>=80) ---
+  UNDER-PICKED:
+  j_trading              BU= 84.6% ( 22/26 )  Bot= 20.0% (  82/410 )  Diff= -64.6%
+  j_diet_cola            BU= 63.2% ( 12/19 )  Bot= 25.7% (  93/362 )  Diff= -37.5%
+  j_ceremonial           BU= 53.3% (  8/15 )  Bot= 18.2% (  75/413 )  Diff= -35.2%
+  j_square               BU= 48.6% ( 18/37 )  Bot= 16.8% ( 200/1191)  Diff= -31.9%
+  j_dusk                 BU= 43.8% (  7/16 )  Bot= 15.1% (  59/390 )  Diff= -28.6%
+  j_gift                 BU= 71.4% ( 10/14 )  Bot= 47.6% ( 187/393 )  Diff= -23.8%
+  j_shortcut             BU= 46.2% (  6/13 )  Bot= 22.3% (  98/439 )  Diff= -23.8%
+  j_trio                 BU= 50.0% (  8/16 )  Bot= 26.7% (  63/236 )  Diff= -23.3%
+  j_order                BU= 46.2% (  6/13 )  Bot= 25.8% (  51/198 )  Diff= -20.4%
+  j_tribe                BU= 50.0% (  6/12 )  Bot= 31.6% (  67/212 )  Diff= -18.4%
+  j_loyalty_card         BU= 35.3% (  6/17 )  Bot= 17.2% (  75/435 )  Diff= -18.1%
+  j_onyx_agate           BU= 50.0% ( 10/20 )  Bot= 32.2% ( 118/366 )  Diff= -17.8%
+  j_troubadour           BU= 35.3% (  6/17 )  Bot= 18.9% (  74/391 )  Diff= -16.4%
+  j_superposition        BU= 33.9% ( 19/56 )  Bot= 17.6% ( 198/1125)  Diff= -16.3%
+  j_vagabond             BU= 50.0% (  7/14 )  Bot= 35.4% (  92/260 )  Diff= -14.6%
+  j_wily                 BU= 25.9% ( 15/58 )  Bot= 13.4% ( 150/1116)  Diff= -12.4%
+  j_rocket               BU= 50.0% (  6/12 )  Bot= 38.6% ( 132/342 )  Diff= -11.4%
+  j_luchador             BU= 38.1% (  8/21 )  Bot= 26.7% ( 101/378 )  Diff= -11.4%
+  OVER-PICKED:
+  j_blackboard           BU= 19.2% (  5/26 )  Bot= 64.0% ( 254/397 )  Diff= +44.7%
+  j_stencil              BU= 17.6% (  3/17 )  Bot= 48.9% ( 198/405 )  Diff= +31.2%
+  j_duo                  BU= 42.9% (  6/14 )  Bot= 72.7% ( 168/231 )  Diff= +29.9%
+  j_constellation        BU= 48.1% ( 13/27 )  Bot= 76.4% ( 272/356 )  Diff= +28.3%
+  j_vampire              BU= 19.0% (  4/21 )  Bot= 47.1% ( 187/397 )  Diff= +28.1%
+  j_mr_bones             BU= 34.8% (  8/23 )  Bot= 62.6% ( 248/396 )  Diff= +27.8%
+  j_raised_fist          BU= 16.0% (  8/50 )  Bot= 42.2% ( 465/1102)  Diff= +26.2%
+  j_fortune_teller       BU= 22.9% ( 11/48 )  Bot= 48.7% ( 504/1035)  Diff= +25.8%
+  j_campfire             BU= 47.4% (  9/19 )  Bot= 70.8% ( 150/212 )  Diff= +23.4%
+  j_arrowhead            BU= 10.5% (  2/19 )  Bot= 33.7% ( 138/410 )  Diff= +23.1%
+  j_selzer               BU= 23.1% (  6/26 )  Bot= 45.6% ( 176/386 )  Diff= +22.5%
+  j_throwback            BU= 10.5% (  2/19 )  Bot= 31.4% ( 114/363 )  Diff= +20.9%
+
+--- 4. CONSUMABLES: SHOP BUY%, SELL/(USE+SELL), PACK PICK% ---
+  Shop Buy% BIGGEST DIFFS (under-bought & over-bought):
+    c_strength             BU= 54.0% (buy_use=   1%)  Bot= 21.4% (buy_use=   0%)  Diff= -32.6%
+    c_aura                 BU= 56.2% (buy_use=   0%)  Bot= 26.0% (buy_use=   0%)  Diff= -30.2%
+    c_ankh                 BU= 32.3% (buy_use=  30%)  Bot=  5.8% (buy_use=  17%)  Diff= -26.5%
+    c_ectoplasm            BU= 45.8% (buy_use=   9%)  Bot= 23.1% (buy_use=   6%)  Diff= -22.7%
+    c_wraith               BU= 17.9% (buy_use=  14%)  Bot=  1.6% (buy_use=  20%)  Diff= -16.3%
+    c_ouija                BU= 16.1% (buy_use=  20%)  Bot=  0.0% (buy_use=   0%)  Diff= -16.1%
+    c_hex                  BU= 23.3% (buy_use=  29%)  Bot=  8.8% (buy_use=  16%)  Diff= -14.6%
+    c_mars                 BU= 32.6% (buy_use=  73%)  Bot= 22.4% (buy_use=  33%)  Diff= -10.2%
+    c_sigil                BU=  9.4% (buy_use=   0%)  Bot=  0.0% (buy_use=   0%)  Diff=  -9.4%
+    c_sun                  BU= 17.9% (buy_use=  16%)  Bot=  9.0% (buy_use=   0%)  Diff=  -8.9%
+    c_star                 BU= 20.4% (buy_use=  17%)  Bot= 18.0% (buy_use=   0%)  Diff=  -2.4%
+    c_lovers               BU= 23.0% (buy_use=  14%)  Bot= 24.4% (buy_use=   0%)  Diff=  +1.4%
+    c_saturn               BU= 24.9% (buy_use=  51%)  Bot= 28.7% (buy_use=  51%)  Diff=  +3.9%
+    c_jupiter              BU= 23.3% (buy_use=  55%)  Bot= 29.6% (buy_use=  50%)  Diff=  +6.3%
+    c_venus                BU= 19.0% (buy_use=  49%)  Bot= 26.8% (buy_use=  46%)  Diff=  +7.8%
+    c_mercury              BU= 34.3% (buy_use=  74%)  Bot= 97.9% (buy_use=  69%)  Diff= +63.6%
+    c_familiar             BU= 23.7% (buy_use=  22%)  Bot= 78.9% (buy_use=   0%)  Diff= +55.2%
+    c_empress              BU= 29.7% (buy_use=  10%)  Bot= 73.4% (buy_use=   0%)  Diff= +43.7%
+    c_heirophant           BU= 37.5% (buy_use=   7%)  Bot= 78.0% (buy_use=   0%)  Diff= +40.4%
+    c_wheel_of_fortune     BU= 51.4% (buy_use=  74%)  Bot= 91.5% (buy_use=  56%)  Diff= +40.1%
+    c_judgement            BU= 33.6% (buy_use=  65%)  Bot= 73.7% (buy_use=  44%)  Diff= +40.1%
+    c_temperance           BU= 59.8% (buy_use=  90%)  Bot= 99.6% (buy_use=  66%)  Diff= +39.8%
+    c_chariot              BU= 52.3% (buy_use=   2%)  Bot= 89.3% (buy_use=   0%)  Diff= +37.0%
+    c_high_priestess       BU= 49.3% (buy_use=  72%)  Bot= 84.7% (buy_use=  48%)  Diff= +35.4%
+    c_hermit               BU= 65.0% (buy_use=  88%)  Bot=100.1% (buy_use=  61%)  Diff= +35.1%
+  Sell/(Use+Sell) BIGGEST DIFFS:
+    c_mars                 BU=  5.3% (s=123/u=2187)  Bot= 55.2% (s=4630/u=3757)  Diff= +49.9%
+    c_moon                 BU= 57.2% (s=262/u=196)  Bot= 20.7% (s=2461/u=9422)  Diff= -36.5%
+    c_wraith               BU= 33.3% (s=8/u=16)  Bot=  1.7% (s=2/u=117)  Diff= -31.7%
+    c_strength             BU=  9.7% (s=81/u=752)  Bot= 39.0% (s=3560/u=5576)  Diff= +29.2%
+    c_world                BU= 56.3% (s=262/u=203)  Bot= 30.6% (s=3539/u=8038)  Diff= -25.8%
+    c_empress              BU= 34.4% (s=166/u=317)  Bot= 10.6% (s=1716/u=14539)  Diff= -23.8%
+    c_ankh                 BU= 20.7% (s=6/u=23)  Bot=  0.5% (s=1/u=206)  Diff= -20.2%
+    c_heirophant           BU= 30.8% (s=171/u=385)  Bot= 12.7% (s=2131/u=14609)  Diff= -18.0%
+    c_sun                  BU= 69.0% (s=301/u=135)  Bot= 87.0% (s=6553/u=982)  Diff= +17.9%
+    c_earth                BU= 20.1% (s=165/u=657)  Bot= 34.4% (s=4160/u=7924)  Diff= +14.4%
+    c_jupiter              BU= 19.9% (s=190/u=765)  Bot= 32.1% (s=4190/u=8861)  Diff= +12.2%
+    c_tower                BU= 31.2% (s=163/u=359)  Bot= 19.1% (s=2588/u=10975)  Diff= -12.1%
+    c_neptune              BU= 43.6% (s=194/u=251)  Bot= 32.2% (s=3576/u=7541)  Diff= -11.4%
+    c_saturn               BU= 15.8% (s=198/u=1059)  Bot= 26.7% (s=4443/u=12225)  Diff= +10.9%
+    c_chariot              BU= 12.0% (s=97/u=712)  Bot=  1.1% (s=263/u=22896)  Diff= -10.9%
+    c_judgement            BU= 36.7% (s=217/u=374)  Bot= 27.0% (s=5038/u=13606)  Diff=  -9.7%
+    c_hex                  BU= 13.5% (s=13/u=83)  Bot=  4.0% (s=48/u=1156)  Diff=  -9.6%
+    c_justice              BU=  7.1% (s=61/u=803)  Bot= 16.2% (s=2524/u=13038)  Diff=  +9.2%
+    c_venus                BU= 34.7% (s=221/u=416)  Bot= 42.7% (s=4392/u=5893)  Diff=  +8.0%
+    c_star                 BU= 72.9% (s=326/u=121)  Bot= 65.5% (s=5433/u=2864)  Diff=  -7.4%
+  Pack Use-In-Pack (Pick%) BIGGEST DIFFS (under-picked & over-picked):
+    c_mars                 BU= 46.3% (741/1602)  Bot=  0.0% (   9/30480)  Diff= -46.2%
+    c_hanged_man           BU= 68.2% (236/346)  Bot= 39.5% (7093/17966)  Diff= -28.7%
+    c_aura                 BU= 52.2% ( 35/67 )  Bot= 24.0% ( 683/2849)  Diff= -28.3%
+    c_soul                 BU= 90.6% ( 48/53 )  Bot= 69.6% ( 909/1306)  Diff= -21.0%
+    c_strength             BU= 20.0% ( 90/449)  Bot=  2.2% ( 385/17880)  Diff= -17.9%
+    c_ectoplasm            BU= 47.1% ( 41/87 )  Bot= 29.3% ( 840/2864)  Diff= -17.8%
+    c_deja_vu              BU= 58.5% ( 31/53 )  Bot= 42.5% (1240/2920)  Diff= -16.0%
+    c_talisman             BU= 56.9% ( 33/58 )  Bot= 44.7% (1329/2974)  Diff= -12.2%
+    c_death                BU= 52.7% (221/419)  Bot= 40.6% (6913/17036)  Diff= -12.2%
+    c_earth                BU= 19.5% (303/1557)  Bot=  7.9% (2461/31190)  Diff= -11.6%
+    c_cryptid              BU= 56.2% ( 36/64 )  Bot= 45.3% (1313/2900)  Diff= -11.0%
+    c_ankh                 BU= 17.2% ( 15/87 )  Bot=  6.6% ( 189/2875)  Diff= -10.7%
+    c_fool                 BU= 71.4% (441/618)  Bot= 61.3% (10949/17872)  Diff= -10.1%
+    c_venus                BU= 11.8% (180/1520)  Bot=  3.7% (1157/30979)  Diff=  -8.1%
+    c_wraith               BU= 11.4% ( 10/88 )  Bot=  4.0% ( 114/2859)  Diff=  -7.4%
+    c_mercury              BU= 54.1% (994/1836)  Bot= 98.7% (45756/46359)  Diff= +44.6%
+    c_familiar             BU= 15.6% ( 12/77 )  Bot= 55.1% (1613/2929)  Diff= +39.5%
+    c_grim                 BU=  7.2% (  6/83 )  Bot= 42.1% (1206/2865)  Diff= +34.9%
+    c_incantation          BU=  3.8% (  3/80 )  Bot= 32.7% ( 914/2794)  Diff= +29.0%
+    c_chariot              BU= 21.5% (102/475)  Bot= 48.5% (8318/17159)  Diff= +27.0%
+    c_pluto                BU= 20.5% (318/1555)  Bot= 39.8% (12481/31395)  Diff= +19.3%
+    c_emperor              BU= 49.1% (327/666)  Bot= 67.2% (12168/18094)  Diff= +18.1%
+    c_devil                BU= 20.3% ( 86/423)  Bot= 34.2% (6096/17812)  Diff= +13.9%
+    c_heirophant           BU=  4.5% ( 24/532)  Bot= 16.5% (2856/17283)  Diff= +12.0%
+    c_high_priestess       BU= 20.8% (121/582)  Bot= 32.3% (5930/18369)  Diff= +11.5%
+    c_empress              BU=  4.1% ( 21/518)  Bot= 15.0% (2642/17577)  Diff= +11.0%
+    c_magician             BU= 18.6% ( 85/457)  Bot= 27.9% (4915/17595)  Diff=  +9.3%
+
+--- 4b. BOOSTER PACK OPEN RATES & SKIP RATES ---
+  p_arcana_jumbo       BU=1246.1% (1433/115 )  Bot= 66.9% (31145/46563)  Diff=-1179.2%
+  p_arcana_mega        BU=1478.3% ( 340/23  )  Bot= 71.5% ( 7925/11085)  Diff=-1406.8%
+  p_arcana_normal      BU=1313.9% (3219/245 )  Bot= 66.7% (64937/97356)  Diff=-1247.2%
+  p_buffoon_jumbo      BU=2236.8% ( 425/19  )  Bot= 65.0% ( 8865/13638)  Diff=-2171.8%
+  p_buffoon_mega       BU=1885.7% ( 132/7   )  Bot= 47.7% ( 1934/4058 )  Diff=-1838.1%
+  p_buffoon_normal     BU=2273.1% (1182/52  )  Bot= 64.6% (25636/39679)  Diff=-2208.5%
+  p_celestial_jumbo    BU=1621.9% (1184/73  )  Bot= 45.7% (23792/52075)  Diff=-1576.2%
+  p_celestial_mega     BU=1864.3% ( 261/14  )  Bot= 34.5% ( 4984/14430)  Diff=-1829.7%
+  p_celestial_normal   BU=1572.4% (2563/163 )  Bot= 47.9% (50442/105262)  Diff=-1524.5%
+  p_spectral_jumbo     BU=2300.0% ( 276/12  )  Bot= 84.1% ( 5080/6041 )  Diff=-2215.9%
+  p_spectral_mega      BU=1366.7% (  82/6   )  Bot= 85.1% ( 1169/1373 )  Diff=-1281.5%
+  p_spectral_normal    BU=2015.0% ( 403/20  )  Bot= 81.7% (10118/12390)  Diff=-1933.3%
+  p_standard_jumbo     BU=1528.6% (1177/77  )  Bot= 56.8% (25923/45654)  Diff=-1471.8%
+  p_standard_mega      BU=1835.3% ( 312/17  )  Bot= 51.7% ( 6168/11931)  Diff=-1783.6%
+  p_standard_normal    BU=1611.5% (2530/157 )  Bot= 60.1% (55015/91499)  Diff=-1551.3%
+  Pack Skip Rates by Type:
+    arcana       BU=  3.6% (178/4992)  Bot=  0.0% (0/104007)
+    celestial    BU= 11.4% (458/4008)  Bot=  0.0% (0/79218)
+    spectral     BU= 11.7% (89/761)  Bot=  8.2% (1334/16367)
+    standard     BU= 49.2% (1979/4019)  Bot= 17.4% (15131/87106)
+    buffoon      BU= 33.1% (576/1739)  Bot= 22.4% (8179/36435)
+
+--- 5. ACTIVATABLE & SCALING JOKERS (CONDITIONAL HIT RATES & DELTAS / ROUND HELD) ---
+  Conditional Hit Rates:
+    j_baron_kings          BU= 85.0% ( 221/260 )  Bot= 64.6% (  296/458  )
+    j_blackboard           BU= 75.8% ( 714/942 )  Bot= 64.2% (24372/37965)
+    j_dna                  BU= 84.8% ( 239/282 )  Bot=  0.9% (    2/213  )
+    j_invisible_sell       BU=  0.0% (   0/33  )  Bot=  9.9% (   27/272  )
+    j_mail_disc            BU= 51.1% (1242/2429)  Bot= 95.5% (27379/28676)
+    j_sixth_sense          BU= 93.3% (  42/45  )  Bot=  0.0% (    0/92   )
+    j_square               BU= 86.2% (2457/2850)  Bot= 16.6% (  814/4898 )
+    j_trading              BU= 95.5% ( 829/868 )  Bot=  0.6% (    1/179  )
+    j_vagabond             BU= 56.6% ( 232/410 )  Bot= 47.8% ( 1539/3218 )
+    j_wee_2s               BU= 82.1% ( 770/938 )  Bot= 58.4% (  326/558  )
+  Blueprint / Brainstorm Utility Copy Rates:
+    copy j_burglar        BU= 97.4% (37/38)  Bot= 45.6% (289/634)
+    copy j_cartomancer    BU= 92.2% (71/77)  Bot= 20.5% (85/415)
+    copy j_certificate    BU= 90.7% (39/43)  Bot= 30.6% (194/634)
+    copy j_marble         BU= 80.0% (16/20)  Bot= 10.9% (6/55)
+    copy j_mime           BU=  n/a  (0/0)  Bot= 20.7% (115/556)
+    copy j_perkeo         BU= 78.6% (11/14)  Bot=  0.0% (0/77)
+    copy j_riff_raff      BU= 20.0% (1/5)  Bot= 21.0% (79/377)
+  Scaling Joker Gains / Round Held (mult / x_mult / chips / payout / jv / perma):
+    j_green_joker      (mult    ) | BU: gain/r= 1.976 tr/r= 1.98 rst=375 (r=1177) | Bot: gain/r= 2.135 tr/r= 2.11 rst=20659 (r=33387)
+    j_ride_the_bus     (mult    ) | BU: gain/r= 1.958 tr/r= 1.88 rst= 10 (r=1304) | Bot: gain/r= 1.320 tr/r= 1.31 rst= 703 (r= 5731)
+    j_trousers         (mult    ) | BU: gain/r= 2.012 tr/r= 1.00 rst=  0 (r= 665) | Bot: gain/r= 1.666 tr/r= 0.82 rst=   0 (r=13249)
+    j_red_card         (mult    ) | BU: gain/r= 1.497 tr/r= 0.50 rst=  0 (r=1128) | Bot: gain/r= 0.197 tr/r= 0.07 rst=   0 (r= 2771)
+    j_flash            (mult    ) | BU: gain/r= 2.932 tr/r= 1.42 rst=  0 (r= 622) | Bot: gain/r= 3.366 tr/r= 1.68 rst=   0 (r=22950)
+    j_ceremonial       (mult    ) | BU: gain/r= 3.063 tr/r= 0.50 rst=  0 (r= 604) | Bot: gain/r= 0.275 tr/r= 0.06 rst=   0 (r=  327)
+    j_runner           (chips   ) | BU: gain/r=11.039 tr/r= 0.70 rst=  0 (r=1189) | Bot: gain/r= 3.304 tr/r= 0.22 rst=   0 (r= 7118)
+    j_square           (chips   ) | BU: gain/r= 7.729 tr/r= 1.89 rst=  0 (r=1299) | Bot: gain/r= 0.881 tr/r= 0.22 rst=   0 (r= 3666)
+    j_wee              (chips   ) | BU: gain/r=16.550 tr/r= 0.59 rst=  0 (r= 655) | Bot: gain/r= 1.105 tr/r= 0.08 rst=   0 (r=  992)
+    j_castle           (chips   ) | BU: gain/r=10.964 tr/r= 1.35 rst=  0 (r= 608) | Bot: gain/r= 6.232 tr/r= 1.19 rst=   0 (r=10425)
+    j_constellation    (x_mult  ) | BU: gain/r= 0.146 tr/r= 1.46 rst=  0 (r=1347) | Bot: gain/r= 0.183 tr/r= 1.83 rst=   0 (r=33635)
+    j_hologram         (x_mult  ) | BU: gain/r= 0.156 tr/r= 0.56 rst=  0 (r=1468) | Bot: gain/r= 0.165 tr/r= 0.58 rst=   0 (r=32902)
+    j_vampire          (x_mult  ) | BU: gain/r= 0.156 tr/r= 0.81 rst=  0 (r= 535) | Bot: gain/r= 0.113 tr/r= 0.78 rst=   0 (r=16338)
+    j_obelisk          (x_mult  ) | BU: gain/r= 0.265 tr/r= 1.31 rst= 17 (r= 507) | Bot: gain/r= 0.096 tr/r= 0.48 rst= 203 (r=  952)
+    j_lucky_cat        (x_mult  ) | BU: gain/r= 0.125 tr/r= 0.35 rst=  9 (r= 585) | Bot: gain/r= 0.091 tr/r= 0.30 rst=   0 (r= 4846)
+    j_campfire         (x_mult  ) | BU: gain/r= 0.550 tr/r= 2.01 rst=106 (r= 658) | Bot: gain/r= 0.651 tr/r= 2.60 rst=3201 (r=16668)
+    j_madness          (x_mult  ) | BU: gain/r= 0.183 tr/r= 0.37 rst=  1 (r= 371) | Bot: gain/r= 0.237 tr/r= 0.47 rst=   0 (r=10643)
+    j_glass            (x_mult  ) | BU: gain/r= 0.173 tr/r= 0.19 rst=  0 (r= 208) | Bot: gain/r= 0.027 tr/r= 0.04 rst=   0 (r=  640)
+    j_hit_the_road     (x_mult  ) | BU: gain/r= 0.878 tr/r= 0.92 rst=123 (r= 241) | Bot: gain/r= 0.071 tr/r= 0.13 rst=  62 (r=  555)
+    j_rocket           (payout  ) | BU: gain/r= 0.440 tr/r= 0.22 rst=  0 (r= 482) | Bot: gain/r= 0.431 tr/r= 0.21 rst=   0 (r= 9831)
+    j_hiker            (perma   ) | BU: gain/r= 0.000 tr/r= 0.00 rst=  0 (r= 326) | Bot: gain/r=21.559 tr/r= 1.49 rst=   0 (r= 2803)
+    j_caino            (caino_xmult) | BU: gain/r= 0.000 tr/r= 0.00 rst=  0 (r= 160) | Bot: gain/r= 0.015 tr/r= 0.01 rst=   0 (r=  204)
+    j_yorick           (yorick_discards) | BU: gain/r= 0.000 tr/r= 0.00 rst=  0 (r= 180) | Bot: gain/r= 0.288 tr/r= 0.29 rst=   0 (r= 3404)
+    j_egg              (extra_value) | BU: gain/r= 1.529 tr/r= 0.51 rst=  0 (r=1446) | Bot: gain/r= 0.000 tr/r= 0.00 rst=   0 (r=16310)
+    j_gift             (extra_value) | BU: gain/r= 0.505 tr/r= 0.51 rst=  0 (r= 752) | Bot: gain/r= 0.000 tr/r= 0.00 rst=   0 (r= 8559)
+  Additional Tracked Joker Stat Deltas (jv / extra_value / rounds>=100):
+    j_abstract         BU(r=1159): {'mult_gain': 0.978, 'mult_trig': 0.324, 'extra_value_gain': 0.009, 'extra_value_trig': 0.009} | Bot(r=28601): {'jv_gain': 1.646, 'jv_trig': 0.536}
+    j_acrobat          BU(r= 583): {'extra_value_gain': 0.026, 'extra_value_trig': 0.026} | Bot(r=17306): {'jv_gain': 0.252, 'jv_trig': 0.252}
+    j_ancient          BU(r= 111): {'extra_value_gain': 0.009, 'extra_value_trig': 0.009} | Bot(r=  645): {}
+    j_astronomer       BU(r= 298): {'extra_value_gain': 0.013, 'extra_value_trig': 0.013} | Bot(r= 5779): {}
+    j_banner           BU(r= 397): {'chips_gain': 19.043, 'chips_trig': 0.358} | Bot(r= 5995): {'jv_gain': 22.719, 'jv_trig': 0.39}
+    j_baseball         BU(r= 501): {'extra_value_gain': 0.03, 'extra_value_trig': 0.03} | Bot(r=15460): {}
+    j_blackboard       BU(r= 523): {'extra_value_gain': 0.015, 'extra_value_trig': 0.015} | Bot(r=24143): {'jv_gain': 0.119, 'jv_trig': 0.119}
+    j_bloodstone       BU(r= 180): {'extra_value_gain': 0.067, 'extra_value_trig': 0.067} | Bot(r=  914): {}
+    j_blue_joker       BU(r= 888): {'chips_gain': 29.403, 'chips_trig': 1.568, 'extra_value_gain': 0.003, 'extra_value_trig': 0.003} | Bot(r=23496): {'jv_gain': 36.344, 'jv_trig': 1.345}
+    j_blueprint        BU(r=1105): {'extra_value_gain': 0.002, 'extra_value_trig': 0.002} | Bot(r=13938): {}
+    j_bootstraps       BU(r= 624): {'mult_gain': 6.769, 'mult_trig': 1.505, 'extra_value_gain': 0.043, 'extra_value_trig': 0.032} | Bot(r= 8071): {'jv_gain': 6.766, 'jv_trig': 1.58}
+    j_brainstorm       BU(r= 936): {'extra_value_gain': 0.019, 'extra_value_trig': 0.019} | Bot(r= 2112): {}
+    j_bull             BU(r= 756): {'chips_gain': 31.981, 'chips_trig': 1.926, 'extra_value_gain': 0.036, 'extra_value_trig': 0.036} | Bot(r=10275): {'jv_gain': 34.386, 'jv_trig': 2.175}
+    j_burglar          BU(r= 601): {'extra_value_gain': 0.012, 'extra_value_trig': 0.012} | Bot(r=12081): {}
+    j_burnt            BU(r= 700): {'extra_value_gain': 0.004, 'extra_value_trig': 0.004} | Bot(r= 3978): {'jv_gain': 0.628, 'jv_trig': 0.628}
+    j_business         BU(r= 745): {'extra_value_gain': 0.013, 'extra_value_trig': 0.013} | Bot(r=16750): {}
+    j_card_sharp       BU(r= 862): {'extra_value_gain': 0.022, 'extra_value_trig': 0.022} | Bot(r=20665): {}
+    j_cartomancer      BU(r= 748): {'extra_value_gain': 0.013, 'extra_value_trig': 0.013} | Bot(r=10256): {}
+    j_cavendish        BU(r= 279): {'extra_value_gain': 0.014, 'extra_value_trig': 0.014} | Bot(r= 6831): {}
+    j_certificate      BU(r= 523): {'extra_value_gain': 0.004, 'extra_value_trig': 0.004} | Bot(r=16578): {}
+    j_chaos            BU(r=1013): {'extra_value_gain': 0.009, 'extra_value_trig': 0.009} | Bot(r=24969): {}
+    j_chicot           BU(r= 129): {'extra_value_gain': 0.062, 'extra_value_trig': 0.062} | Bot(r=  644): {}
+    j_clever           BU(r= 253): {'extra_value_gain': 0.036, 'extra_value_trig': 0.036} | Bot(r= 4115): {}
+    j_cloud_9          BU(r= 410): {'extra_value_gain': 0.024, 'extra_value_trig': 0.024} | Bot(r= 7476): {'jv_gain': 0.035, 'jv_trig': 0.035}
+    j_crafty           BU(r= 203): {'extra_value_gain': 0.02, 'extra_value_trig': 0.02} | Bot(r= 2304): {}
+  Trigger Activations / Round Held (DNA, Sixth, Trading, Mail, Vagabond):
+    j_dna              BU=0.492/r (239/486) | Bot=0.004/r (2/571)
+    j_sixth_sense      BU=0.235/r (42/179) | Bot=0.000/r (0/755)
+    j_trading          BU=0.559/r (829/1483) | Bot=0.001/r (1/689)
+    j_mail             BU=0.669/r (1242/1857) | Bot=0.779/r (27379/35127)
+    j_vagabond         BU=1.050/r (232/221) | Bot=0.771/r (1539/1996)
+
+--- 6. SKIP TAGS (OVERALL + ANAGLYPH vs NON-ANAGLYPH) ---
+Overall Skip Rate: BU=  4.4% (328/7539)  |  Bot=  4.8% (6971/144407)
+Anaglyph SkipRate: BU= 12.6%  |  Bot= 10.2%
+Non-Anag SkipRate: BU=  3.9%  |  Bot=  4.5%
+  Tag                 BU_All%  Bot_All%    Diff |  BU_Ana%  Bot_Ana% |  BU_A1%  Bot_A1%
+  tag_boss               2.9%      0.5%   -2.4% |     0.0%      1.9% |    2.7%     1.4%
+  tag_buffoon            5.3%      6.0%   +0.7% |    28.6%     23.9% |    n/a     13.2%
+  tag_charm              3.3%     12.3%   +9.0% |    12.5%     20.8% |    5.7%    42.3%
+  tag_coupon             2.6%     12.6%  +10.0% |     4.5%     22.0% |    1.8%    42.5%
+  tag_d_six              2.8%      0.4%   -2.3% |     5.3%      0.7% |    4.2%     1.5%
+  tag_double             2.7%      0.5%   -2.2% |     4.3%      1.2% |    5.2%     1.4%
+  tag_economy            8.4%      3.1%   -5.2% |    55.6%      8.6% |    0.0%     9.0%
+  tag_ethereal           3.4%      1.7%   -1.8% |     0.0%      6.9% |  100.0%     3.7%
+  tag_foil               2.3%     10.6%   +8.3% |     0.0%     20.6% |    1.4%    39.2%
+  tag_garbage            3.5%      0.2%   -3.3% |    14.3%      0.9% |    n/a      0.0%
+  tag_handy              5.3%      1.5%   -3.8% |    15.4%      9.6% |    0.0%    10.0%
+  tag_holo               1.4%     10.0%   +8.7% |     0.0%     17.9% |    1.6%    38.2%
+  tag_investment        25.1%     22.0%   -3.0% |    38.1%     30.2% |   84.3%    66.6%
+  tag_juggle             2.9%      0.5%   -2.4% |     4.8%      1.0% |    0.0%     1.4%
+  tag_meteor             4.3%      0.6%   -3.7% |     6.2%      5.0% |    n/a      0.0%
+  tag_negative           8.7%      0.7%   -8.0% |    41.2%      6.1% |    n/a      0.0%
+  tag_orbital            5.9%      0.3%   -5.6% |    14.3%      2.6% |    n/a      0.0%
+  tag_polychrome         0.6%     10.3%   +9.7% |     6.2%     21.4% |    1.3%    37.1%
+  tag_rare               1.4%      0.3%   -1.0% |     5.9%      0.5% |    0.0%     1.0%
+  tag_skip               1.8%      9.8%   +8.0% |     5.3%     18.7% |    1.3%    37.0%
+  tag_standard           2.1%      1.7%   -0.4% |     6.7%      9.8% |    n/a      0.0%
+  tag_top_up             4.7%      3.7%   -1.0% |    25.0%     10.2% |    n/a     10.3%
+  tag_uncommon           1.6%      0.6%   -1.0% |     9.5%      0.2% |    1.9%     2.2%
+  tag_voucher            1.4%      0.3%   -1.2% |     0.0%      1.0% |    0.0%     0.8%
+  Anaglyph Skip Rate by Held Double Tag Count:
+    double_tags=0  : BU= 10.5% (8/76)  |  Bot= 16.9% (329/1950)
+    double_tags=1  : BU= 20.4% (19/93)  |  Bot= 23.9% (464/1945)
+    double_tags=2  : BU= 11.9% (7/59)  |  Bot= 10.7% (136/1275)
+    double_tags=3+ : BU=  9.7% (17/176)  |  Bot=  0.8% (32/4229)
+
+--- 7. POKER HAND DISTRIBUTION BY ANTE (BU vs BOT) ---
+  A1: 4oaK:1.8/1.2%  FH:9.3/12.9%  Flush:26.3/18.8%  Str:13.5/11.1%  3oaK:2.7/3.2%  2P:9.7/16.3%  Pair:19.4/30.1%  HC:16.2/5.9%
+  A2: 4oaK:1.8/0.9%  FH:5.4/6.2%  Flush:10.5/4.4%  Str:8.0/5.6%  3oaK:3.2/2.4%  2P:11.5/14.8%  Pair:33.9/56.2%  HC:24.8/9.3%
+  A3: 4oaK:2.3/0.5%  FH:4.3/2.7%  Flush:5.1/1.7%  Str:5.9/2.9%  3oaK:3.0/1.4%  2P:10.8/12.0%  Pair:37.8/65.6%  HC:29.9/13.1%
+  A4: 4oaK:3.6/0.3%  FH:2.9/1.4%  Flush:4.4/1.0%  Str:5.4/2.1%  3oaK:2.9/1.0%  2P:10.8/10.3%  Pair:37.3/69.5%  HC:31.8/14.3%
+  A5: 4oaK:4.6/0.2%  FH:2.7/1.0%  Flush:3.7/0.6%  Str:4.8/1.4%  3oaK:2.7/0.6%  2P:8.9/8.3%  Pair:38.1/75.9%  HC:32.7/11.9%
+  A6: FHse:1.3/0.0%  4oaK:6.2/0.2%  FH:2.6/0.9%  Flush:3.4/0.6%  Str:4.6/1.0%  3oaK:2.5/0.5%  2P:8.6/6.7%  Pair:36.7/79.9%  HC:32.8/10.2%
+  A7: FHse:1.3/0.0%  4oaK:7.6/0.1%  FH:2.4/1.3%  Flush:3.1/1.2%  Str:4.5/0.8%  3oaK:3.1/0.4%  2P:8.2/6.1%  Pair:35.3/79.2%  HC:33.1/11.0%
+  A8: F5:1.2/0.0%  FHse:1.9/0.0%  5oaK:1.1/0.0%  4oaK:9.5/0.1%  FH:2.3/0.9%  Flush:3.4/1.3%  Str:4.4/1.6%  3oaK:3.9/0.1%  2P:6.5/2.6%  Pair:30.9/84.6%  HC:34.8/8.7%
+  Mean Hand Levels at A4 & A8 (BU / Bot):
+    A4: High:490.00/22.21  Pair:1445.67/74.29  Two :411.00/24.83  Thre:238.00/16.54  Stra:432.00/20.39  Flus:441.00/17.29  Full:384.33/18.25  Four:684.00/16.00
+    A8: High:1702.50/59.53  Pair:3758.50/355.56  Two :963.00/46.17  Thre:664.50/27.90  Stra:1255.00/39.15  Flus:977.00/32.73  Full:863.00/31.27  Four:2685.00/24.02
+
+--- 8. DECK COMPOSITION CURVE BY ANTE (BU / BOT) ---
+  A1: tot=51.4/51.2  enh=0.0/0.1 (Lck=0.0/0.0 Gld=0.0/0.0 Stl=0.0/0.0 Gls=0.0/0.0 Mlt=0.0/0.0 Bon=0.0/0.0 Wld=0.0/0.0 Stn=0.0/0.0)  ed=0.00/0.00 seal=0.00/0.00 (B=0.00/0.00 P=0.00/0.00 G=0.00/0.00 R=0.00/0.00)  suitMax=0.26/0.27 rankMax=4.2/4.2 face=11.3/11.2
+  A2: tot=51.2/51.2  enh=0.4/0.5 (Lck=0.1/0.1 Gld=0.2/0.1 Stl=0.0/0.0 Gls=0.0/0.0 Mlt=0.0/0.1 Bon=0.0/0.1 Wld=0.0/0.0 Stn=0.0/0.0)  ed=0.03/0.01 seal=0.16/0.10 (B=0.06/0.03 P=0.05/0.03 G=0.03/0.03 R=0.02/0.02)  suitMax=0.27/0.27 rankMax=4.5/4.4 face=11.4/11.2
+  A3: tot=51.0/51.9  enh=2.0/2.7 (Lck=0.5/0.7 Gld=0.7/0.7 Stl=0.1/0.3 Gls=0.1/0.1 Mlt=0.2/0.4 Bon=0.3/0.3 Wld=0.1/0.1 Stn=0.1/0.2)  ed=0.15/0.14 seal=0.76/0.87 (B=0.30/0.28 P=0.20/0.24 G=0.15/0.21 R=0.11/0.14)  suitMax=0.28/0.28 rankMax=5.1/5.0 face=11.5/11.6
+  A4: tot=50.6/53.0  enh=4.6/6.1 (Lck=1.0/1.4 Gld=1.4/1.5 Stl=0.4/0.7 Gls=0.4/0.3 Mlt=0.4/0.8 Bon=0.6/0.8 Wld=0.1/0.2 Stn=0.2/0.4)  ed=0.33/0.36 seal=1.74/2.19 (B=0.70/0.73 P=0.42/0.62 G=0.37/0.50 R=0.25/0.34)  suitMax=0.30/0.29 rankMax=5.9/5.7 face=11.7/12.2
+  A5: tot=50.0/54.0  enh=7.8/10.1 (Lck=1.7/2.2 Gld=2.1/2.3 Stl=0.8/1.4 Gls=0.7/0.5 Mlt=0.8/1.3 Bon=1.0/1.4 Wld=0.2/0.3 Stn=0.4/0.7)  ed=0.55/0.62 seal=3.01/3.74 (B=1.22/1.31 P=0.76/1.05 G=0.61/0.80 R=0.42/0.58)  suitMax=0.32/0.30 rankMax=6.8/6.2 face=11.9/12.8
+  A6: tot=49.4/54.8  enh=10.9/14.3 (Lck=2.5/2.9 Gld=2.8/3.0 Stl=1.3/2.3 Gls=1.2/0.8 Mlt=1.0/1.9 Bon=1.3/2.0 Wld=0.3/0.5 Stn=0.6/1.0)  ed=0.75/0.90 seal=4.32/5.37 (B=1.73/1.97 P=1.12/1.47 G=0.83/1.08 R=0.63/0.84)  suitMax=0.34/0.31 rankMax=7.9/6.7 face=12.3/13.5
+  A7: tot=48.2/55.3  enh=14.0/18.4 (Lck=3.1/3.4 Gld=3.4/3.6 Stl=2.0/3.3 Gls=1.8/1.2 Mlt=1.1/2.5 Bon=1.4/2.6 Wld=0.4/0.6 Stn=0.8/1.2)  ed=1.06/1.20 seal=5.55/6.92 (B=2.20/2.63 P=1.51/1.86 G=0.97/1.31 R=0.87/1.11)  suitMax=0.37/0.32 rankMax=8.9/7.1 face=12.4/14.1
+  A8: tot=46.8/55.6  enh=16.6/22.0 (Lck=3.6/3.9 Gld=3.7/4.1 Stl=2.7/4.4 Gls=2.5/1.5 Mlt=1.2/3.0 Bon=1.5/3.1 Wld=0.5/0.7 Stn=1.0/1.4)  ed=1.39/1.47 seal=6.63/8.27 (B=2.56/3.23 P=1.77/2.17 G=1.10/1.48 R=1.21/1.39)  suitMax=0.39/0.33 rankMax=9.9/7.5 face=12.5/14.6
+  Deck Total / Enhanced / Sealed by Round (R1, R4, R7, R10, R13, R16, R19, R22):
+    R 1: tot=51.4/51.2  enh= 0.0/ 0.1  ed=0.00/0.00  seal=0.00/0.00  suitMax=0.26/0.27  perma=  0.0/  0.0
+    R 4: tot=51.3/51.5  enh= 0.4/ 1.4  ed=0.02/0.06  seal=0.09/0.38  suitMax=0.27/0.28  perma=  0.4/  0.6
+    R 7: tot=50.9/52.4  enh= 1.8/ 4.1  ed=0.12/0.23  seal=0.63/1.40  suitMax=0.28/0.29  perma=  1.8/  1.8
+    R10: tot=50.6/53.4  enh= 4.2/ 7.5  ed=0.29/0.46  seal=1.57/2.74  suitMax=0.30/0.30  perma=  4.1/  3.2
+    R13: tot=50.0/54.3  enh= 7.2/11.4  ed=0.48/0.71  seal=2.71/4.25  suitMax=0.32/0.31  perma=  6.9/  4.7
+    R16: tot=49.5/54.9  enh=10.2/15.4  ed=0.71/0.97  seal=3.96/5.74  suitMax=0.34/0.31  perma= 10.7/  5.4
+    R19: tot=48.7/55.4  enh=13.3/19.2  ed=1.01/1.25  seal=5.27/7.19  suitMax=0.36/0.32  perma= 16.2/  5.9
+    R22: tot=47.2/55.6  enh=15.8/22.5  ed=1.29/1.51  seal=6.35/8.43  suitMax=0.38/0.33  perma= 20.5/  6.0
+
+--- 9. VOUCHERS (REDEEMED / OFFERED, BU vs BOT) ---
+  v_glow_up              BU= 68.2% ( 15/22 )  Bot=  8.5% ( 144/1695)  Diff= -59.7%
+  v_money_tree           BU= 57.1% ( 24/42 )  Bot=  7.8% ( 179/2283)  Diff= -49.3%
+  v_observatory          BU= 41.8% ( 28/67 )  Bot=  0.9% (  58/6343)  Diff= -40.9%
+  v_retcon               BU= 38.9% ( 21/54 )  Bot=  4.7% ( 112/2393)  Diff= -34.2%
+  v_omen_globe           BU= 33.3% ( 20/60 )  Bot=  5.1% ( 198/3868)  Diff= -28.2%
+  v_overstock_plus       BU= 76.1% ( 54/71 )  Bot= 48.2% ( 647/1343)  Diff= -27.9%
+  v_reroll_glut          BU= 78.6% ( 22/28 )  Bot= 52.9% ( 438/828 )  Diff= -25.7%
+  v_palette              BU= 80.0% ( 32/40 )  Bot= 56.3% ( 492/874 )  Diff= -23.7%
+  v_recyclomancy         BU= 84.4% ( 27/32 )  Bot= 61.7% ( 523/848 )  Diff= -22.7%
+  v_seed_money           BU= 27.9% (134/480)  Bot=  9.8% (1657/16872)  Diff= -18.1%
+  v_hone                 BU= 25.3% (119/470)  Bot=  9.0% (1565/17297)  Diff= -16.3%
+  v_crystal_ball         BU= 27.8% (116/418)  Bot= 14.4% (1847/12820)  Diff= -13.3%
+  v_nacho_tong           BU= 59.7% ( 46/77 )  Bot= 47.0% ( 597/1271)  Diff= -12.8%
+  v_blank                BU= 17.9% (135/756)  Bot=  7.3% (1372/18676)  Diff= -10.5%
+  v_tarot_merchant       BU= 27.6% (124/450)  Bot= 19.3% (2085/10814)  Diff=  -8.3%
+  v_directors_cut        BU= 25.8% (127/492)  Bot= 18.3% (2181/11901)  Diff=  -7.5%
+  v_wasteful             BU= 43.4% (154/355)  Bot= 36.4% (2809/7710)  Diff=  -6.9%
+  v_reroll_surplus       BU= 37.3% (152/408)  Bot= 31.9% (2689/8433)  Diff=  -5.4%
+  v_clearance_sale       BU= 39.3% (153/389)  Bot= 34.3% (2936/8563)  Diff=  -5.0%
+  v_antimatter           BU= 73.8% ( 31/42 )  Bot= 69.0% ( 236/342 )  Diff=  -4.8%
+  v_liquidation          BU= 82.9% ( 29/35 )  Bot= 80.3% ( 608/757 )  Diff=  -2.5%
+  v_paint_brush          BU= 40.4% (143/354)  Bot= 38.4% (2826/7351)  Diff=  -2.0%
+  v_magic_trick          BU=  1.3% ( 22/1715)  Bot=  0.0% (  10/30662)  Diff=  -1.3%
+  v_planet_tycoon        BU=  1.2% (  2/172)  Bot=  0.0% (   0/2236)  Diff=  -1.2%
+  v_planet_merchant      BU=  0.5% (  9/1792)  Bot=  0.0% (   0/27160)  Diff=  -0.5%
+  v_overstock_norm       BU= 54.6% (142/260)  Bot= 56.3% (2937/5220)  Diff=  +1.6%
+  v_tarot_tycoon         BU= 27.5% ( 36/131)  Bot= 29.9% ( 436/1457)  Diff=  +2.4%
+  v_grabber              BU= 55.4% (201/363)  Bot= 59.3% (3293/5550)  Diff=  +4.0%
+  v_petroglyph           BU= 16.4% ( 31/189)  Bot= 21.3% ( 608/2859)  Diff=  +4.9%
+  v_telescope            BU= 15.0% (119/795)  Bot= 21.5% (2397/11129)  Diff=  +6.6%
+  v_hieroglyph           BU= 12.5% (122/976)  Bot= 23.4% (2705/11544)  Diff= +10.9%
+
+--- 10. ECONOMY, PACING, BOSSES, SEALS ---
+  Exit >=$25 (A2+): BU=69.2% (6240/9018) | Bot=53.2% (96285/181117)
+  Rerolls/game    : BU=30.04 (1.28/shop, 23.5 shops/g) | Bot=25.77 (1.28/shop, 20.2 shops/g)
+  Shop Entry $    : A1:13/11  A2:27/21  A3:41/33  A4:52/43  A5:62/50  A6:76/55  A7:90/56  A8:93/54
+  Shop Exit  $    : A1:8/6  A2:19/14  A3:29/22  A4:37/29  A5:44/34  A6:53/37  A7:61/38  A8:41/33
+  Hands/Blind     : A1:1.85/1.85  A2:2.34/2.16  A3:2.53/2.57  A4:2.80/2.73  A5:2.98/2.75  A6:3.14/2.59  A7:3.06/2.29  A8:2.95/1.99
+  Discards/Blind  : A1:1.55/1.60  A2:1.81/1.89  A3:1.97/2.05  A4:2.10/2.13  A5:2.13/2.16  A6:2.21/2.14  A7:2.25/2.11  A8:2.24/1.78
+  R1 Outcomes BU  : {'3h': 17, '2h': 141, '1h': 294, '5h': 14, '4h': 7}
+  R1 Outcomes Bot : {'1h': 3649, '2h': 3835, '3h': 1818, '4h': 499, 'loss': 180, '5h': 19}
+  R1 b_black Bot  : {'1h': 155, '2h': 257, '3h': 188, 'loss': 67}
+  Boss Rerolls    : BU= 10.7% (54/505) | Bot=  6.4% (500/7864)
+  Card Seal / Enhancement Retention:
+    blue_all       BU= 93.2% (9353/10038) | Bot= 95.4% (191742/200965)
+    blue_lethal    BU=100.0% (13/13) | Bot= 96.0% (120955/126017)
+    gold_lethal    BU= 95.5% (21/22) | Bot= 92.2% (173259/187869)
+    steel_all      BU= 81.9% (5975/7295) | Bot= 89.3% (178335/199647)
+    purple_disc    BU= 79.9% (1863/2333) | Bot= 98.7% (69964/70898)
+    red_all        BU= 32.9% (1028/3128) | Bot= 22.5% (16635/74075)
+  Bot Sim Extras  : {'lethal_avail_plays': 236859, 'reorder_jokers': 142540, 'lethal_play_misses': 41728}
+  Bot Worst Boss Blinds (lost/seen):
+    bl_final_vessel      6.5% ( 81/1254)
+    bl_needle            5.0% (131/2611)
+    bl_eye               5.0% (109/2197)
+    bl_wall              4.8% (128/2661)
+    bl_flint             3.1% ( 84/2708)
+    bl_fish              2.6% ( 72/2728)
+    bl_pillar            2.2% ( 75/3443)
+    bl_final_heart       2.1% ( 33/1583)
+    bl_mouth             2.1% ( 56/2703)
+    bl_final_acorn       2.0% ( 30/1526)
+    bl_water             1.9% ( 49/2608)
+    bl_house             1.8% ( 47/2667)
+    bl_plant             1.7% ( 31/1802)
+    bl_wheel             1.7% ( 45/2684)
+    bl_arm               1.6% ( 43/2609)
+    bl_psychic           1.6% ( 54/3355)
+    bl_manacle           1.6% ( 55/3476)
+    bl_mark              1.5% ( 40/2591)
+    bl_goad              1.5% ( 51/3328)
+    bl_hook              1.4% ( 48/3374)
+    bl_window            1.4% ( 47/3391)
+    bl_club              1.3% ( 43/3377)
+    bl_serpent           1.1% ( 15/1395)
+    bl_final_leaf        1.0% ( 16/1529)
+    bl_head              1.0% ( 33/3374)
+    bl_tooth             0.8% ( 19/2308)
+    bl_final_bell        0.6% ( 10/1575)
+    bl_ox                0.2% (  2/908 )
+
+--- 11. BU SEEDS HEAD-TO-HEAD FAILURE CATEGORIZATION ---
+  BU_win_or_A8 & Bot_loss count: 140
+    A1-2_early_survival         :  54
+    A3-5_mid_econ_scaling       :  53
+    nonboss:bl_big              :  40
+    A6-8_late_collapse          :  33
+    nonboss:bl_small            :  27
+    boss:bl_wall                :   9
+    boss:bl_eye                 :   6
+    boss:bl_needle              :   5
+    boss:bl_mark                :   5
+    boss:bl_flint               :   5
+    boss:bl_fish                :   4
+    boss:bl_pillar              :   4
+    boss:bl_manacle             :   4
+    boss:bl_final_vessel        :   3
+    boss:bl_goad                :   3
+    boss:bl_arm                 :   3
+    boss:bl_head                :   3
+    boss:bl_plant               :   3
+    boss:bl_mouth               :   2
+    boss:bl_window              :   2
+    boss:bl_club                :   2
+    boss:bl_psychic             :   2
+    boss:bl_wheel               :   2
+    boss:bl_hook                :   2
+    boss:bl_final_heart         :   1

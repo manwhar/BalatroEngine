@@ -823,3 +823,38 @@ Every prior attempt to fine-tune the `43M` shared trunk on macro overrides suffe
      - **Per-deck (`2,000g` each):** `b_yellow 82.85%`, `b_blue 82.60%`, `b_zodiac 75.95%`, `b_ghost 75.70%`, `b_magic 72.35%`, `b_green 72.05%`, `b_abandoned 71.20%`, `b_red 70.70%`, `b_painted 69.90%`, `b_checkered 68.20%`, `b_anaglyph 63.45%`, `b_erratic 63.10%`, `b_plasma 60.25%`, `b_nebula 58.50%`, **`b_black 35.75%` (`+2.60pp` vs `jf_s2` `33.15%`, all-time raw `b_black` record!)**.
      - **Loss distribution:** `A1=1503(5.0%) A2=1177(3.9%) A3=1209(4.0%) A4=1301(4.3%) A5=1681(5.6%) A6=1375(4.6%) A7=671(2.2%) A8L=632(2.1%) Win=20451(68.2%)`.
    - **VALIDATED BREAKTHROUGH:** Fixing the `RoleMatEntityEncoder` fused-Adam stale cache bug + `kl_max_factor=1.0` + `ent_target=0.42` + gentle `anchor_kl` + `shop_preview.rs` `econ_ev`/`mail_fd=52` fix + `deck_seal_tokens` turned a `-9.9pp` collapse into a rock-solid monotonic climb **`66.22% -> 68.17%` (`+1.95pp` in `80M` steps / `4h 44m`)** with **zero plateau signs** — validated trajectory straight toward **`70–72%+` raw greedy** (and **`75%+` Hybrid Search**)!
+
+6. **ALL-TIME RECORD — `rl_d512_rolemat_v3_leg1_500m` (`500.04M` steps, `u=7630`, `~29h`, `voucher_seen`-clean wheel) — ✅ `71.31%` RAW GREEDY (`+3.14pp` vs `v3_fixed`, `15/15` DECKS UP!):**
+   - **Verified `30,000g` fresh Gold Stake raw greedy (`seed=300000`, zero search, zero solver, [rl_d512_rolemat_v3_leg1_500m_last_30000.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/rl_d512_rolemat_v3_leg1_500m_last_30000.json)):**
+     - **Overall:** **`71.31%` `[70.80%..71.82%]`** (`21,393/30,000`, `mean_ante=7.53`, `blinds=20.64`) — **`+3.14pp` (`+942` net wins, `~12σ`!)** vs `v3_fixed/ckpt.pt` (`68.17%`), **`+4.42pp`** vs `jf_s2/ckpt.pt` (`66.89%`), and **`+10.82pp`** vs `rl_mgt_dapo_v1/best.pt` (`60.49%`)!
+     - **Per-deck (`2,000g` each, delta vs `v3_fixed`):** `b_blue 86.45% (+3.85)`, `b_yellow 85.35% (+2.50)`, `b_ghost 80.40% (+4.70)`, `b_zodiac 78.85% (+2.90)`, `b_magic 77.45% (+5.10)`, `b_red 74.45% (+3.75)`, `b_green 74.05% (+2.00)`, `b_checkered 73.75% (+5.55)`, `b_abandoned 73.05% (+1.85)`, `b_painted 71.00% (+1.10)`, `b_anaglyph 68.15% (+4.70)`, `b_erratic 66.20% (+3.10)`, `b_plasma 62.40% (+2.15)`, `b_nebula 60.30% (+1.80)`, **`b_black 37.80% (+2.05)`**!
+     - **Loss distribution:** `A1=1410(4.7%) A2=1328(4.4%) A3=1168(3.9%) A4=1202(4.0%) A5=1386(4.6%) A6=1099(3.7%) A7=541(1.8%) A8L=473(1.6%) Win=21393(71.3%)`.
+     - **Training health:** `win_fresh` (4k rolling Gold) climbed `59.85% (u500) -> 62.20% (u1000) -> 63.60% (u3500) -> 64.35% (u5500) -> 64.30% (u7500)`; `kl=0.00015–0.00023`, `ent=0.509–0.524`, `act_jmove_share=0.042–0.055`, `sps=4,603–4,922`.
+   - **Strong Pass Gate (`>= 70.0%`) CLEARED by `+1.31pp`:** Ready for **Leg 2 (`500M` steps, refreshed `--anchor-weights` to `leg1_500m/ckpt.pt`, `lr=3e-6->1e-6`, `ent_target=0.36->0.30`, targeting `73–74.5%+` raw greedy)**.
+
+### 4.17 Empirical Eval-Greedy vs. Fresh-Gold Calibration & `leg1_500m` Projection (`12/27/2026`)
+
+1. **Cross-Run `Eval Gold Greedy Win%` vs. `Fresh Gold-Stake Win% (EMA)` (`>= 25M` elapsed steps, `n=686` pairs across `33` non-specialist all-deck runs; single-deck `rl_spec_*` / `rl_bblack_*` excluded):**
+   - A **constant logit shift** outperforms both flat additive and multiplicative models across the full `5%–62.5%` range:
+     - **Logit shift:** `logit(eval) = logit(fresh) + Δ` (`Δ = +0.3326`, SE `0.0070`) — **`RMSE=3.27%`, `MAE=2.40%`, `R²=0.9614`**.
+     - Additive (`fresh + 7.29%`): `RMSE=3.71%`, `MAE=2.79%`, `R²=0.9503`.
+     - Multiplicative (`1.1843 × fresh`): `RMSE=3.55%`, `MAE=2.77%`, `R²=0.9545`.
+     - Linear (`1.1092 × fresh + 3.23%`): `RMSE=3.35%`, `MAE=2.52%`, `R²=0.9596`.
+   - Subset shifts (very stable):
+     - All non-spec (`n=686`): **`+0.3326`** (SE `0.0070`)
+     - Gold-only, no pool (`n=227`): **`+0.3711`** (SE `0.0073`, mean `+9.13%`)
+     - `d512` Gold-only, no pool (`n=181`): **`+0.3877`** (SE `0.0074`, mean `+9.52%`)
+     - Active leg `rl_d512_rolemat_v3_leg1_500m` (`n=5`): **`+0.3510`** (SE `0.0241`, mean `+7.86%`, ratio `1.127×`)
+   - **Dashboard constant (`training/metrics/plots.py`):** `_EVAL_GREEDY_LOGIT_SHIFT = 0.35` (midpoint of all-run `+0.333` and Gold-only no-pool `+0.371`, matching `leg1` `+0.351`), plotted from `gold_50m` (`min_elapsed_m=55.0`) as `"Est. Gold Greedy Win% (50M Avg)"` (`#ff9233`, dotted, `alpha=0.65`, `zorder=6`). Rule of thumb at `62–65%` fresh: **Eval Gold Greedy ≈ Fresh + `7.5%–8.3%`** (`~1.12–1.13×`).
+   - Entropy residual check (`d512`, `n=252`): `corr(Δlogit, ent) = -0.118` (negligible; `ent` stays tightly controlled in `0.41–0.52`).
+
+2. **`rl_d512_rolemat_v3_leg1_500m` Growth Curve & Stopping Estimate (snapshot @ `192.54M / 500M`, `4,564 sps` = `16.43M steps/hr`):**
+   - **Lag/warmup caveat:** Fitting an asymptote directly to the unshifted 50M rolling average from `t=55M` understates the cap (`62.87%`) because the `5M–15M` warmup ramp (`57.5–58.5%`) is still exiting the window, even though raw `[180M, 192M)` is already **`62.95%`**.
+   - **Warmup-free fits:**
+     - Lag-corrected 50M avg (`t>=65M`, center `t-25M`): **Log** `56.905 + 1.080·ln(t)` (`R²=0.9750`) vs Linear `60.674 + 0.01127·t` (`R²=0.9294`).
+     - Independent raw 10M bins (`t>=25M`, `n=17`): **ExpSat** `63.924 - 3.855·e^(-t/158.4)` (`R²=0.8759`, pessimistic), **Log** `56.632 + 1.152·ln(t)` (`R²=0.8687`, base case), Linear `60.526 + 0.01254·t` (`R²=0.8628`, optimistic — raw slope slowed from `+1.26%/100M` on `[10M, 100M)` to `+0.74%/100M` on `[100M, 195M)`).
+   - **Projections (Log base case -> `logit+0.333..0.371`):**
+     - `300M` (`18.3h` total): `63.1–63.2%` fresh → **`70.4–71.3%`** Eval Gold Greedy
+     - `500M` (`30.4h` total, `~18.7h` left): `63.6–63.8%` fresh → **`70.9–71.9%`** Eval Gold Greedy
+     - `1,000M` (`60.9h` total): `64.4–64.6%` fresh → **`71.6–72.6%`** Eval Gold Greedy (only `+0.7–0.8%` over `500M`)
+   - **Recommendation:** Finish the planned `500M` leg (~`71–72%` Eval Gold Greedy cap); do not extend past `500M` unless raw `[300M, 500M)` maintains a slope `>= +0.8%/100M`.
