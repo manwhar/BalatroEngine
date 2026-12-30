@@ -8,6 +8,7 @@ dynamic length packing, with added `act_greedy` and `bc_loss` helpers for Behavi
 
 from __future__ import annotations
 
+import math
 import numpy as np
 import torch
 import torch.nn as nn
@@ -159,6 +160,7 @@ class Policy(nn.Module):
         emb_fix: bool = False,
         ent_enc: str = "id",
         joker_filters: bool = False,
+        rc_skip_gate: bool = False,
     ):
         super().__init__()
         self.d = d
@@ -174,6 +176,7 @@ class Policy(nn.Module):
         self.emb_fix = bool(emb_fix)
         self.ent_enc = str(ent_enc or "id")
         self.joker_filters = bool(joker_filters)
+        self.rc_skip_gate_enabled = bool(rc_skip_gate)
         if self.ent_enc not in ("id", "rolemat"):
             raise ValueError(f"Unknown ent_enc: {self.ent_enc!r} (expected 'id' or 'rolemat')")
         self.prefix_tokens = (7 if self.multi_glob_tokens else 4) + (4 if self.deck_seal_tokens else 0)
@@ -351,6 +354,19 @@ class Policy(nn.Module):
         nn.init.zeros_(self.jmove_gate.bias)
         if self.joker_filters:
             nn.init.constant_(self.jmove_gate.bias, -3.0)
+        if self.rc_skip_gate_enabled:
+            self.rc_skip_gate: nn.Linear | None = nn.Linear(d, 1)
+            nn.init.zeros_(self.rc_skip_gate.weight)
+            nn.init.constant_(self.rc_skip_gate.bias, math.log(0.15 / 0.85))
+            self.skip_pack_id = self.actions.index("SKIP_PACK")
+            self.register_buffer(
+                "rc_pick_ids",
+                torch.tensor([self.actions.index(f"PICK_{i}") for i in range(8)], dtype=torch.long),
+                persistent=False,
+            )
+            self.redcard_center_id = int(CENTER["j_red_card"]) + 1
+        else:
+            self.rc_skip_gate = None
 
         card_hand = torch.full((N_CENTER + 1,), -1, dtype=torch.long)
         for k, h in PLANET_HANDS.items():
@@ -723,6 +739,24 @@ class Policy(nn.Module):
             logits = self.shop_econ.apply_action_bias(
                 logits, ec_ctx, ec_shop, ec_boost, ec_joker
             )
+        if self.rc_skip_gate is not None:
+            jok = self.part(x, "jokers")
+            has_active_rc = (
+                (jok[..., 0] > 0.5)
+                & (jok[..., 1].long() == self.redcard_center_id)
+                & (jok[..., 6] < 0.5)
+                & (jok[..., 7] < 0.5)
+            ).any(dim=1)
+            in_pack = sc[:, 4:9].max(dim=1).values > 0.5
+            pk_pres = self.part(x, "pack")[..., 0] > 0.5
+            has_pk = pk_pres.any(dim=1)
+            apply_rc = has_active_rc & in_pack & has_pk
+            pick_l = logits[:, self.rc_pick_ids].float().masked_fill(~pk_pres, -1e9)
+            safe_pick = torch.where(has_pk[:, None], pick_l, torch.zeros_like(pick_l))
+            lse_pick = torch.logsumexp(safe_pick, dim=-1)
+            rc_logit = (lse_pick + self.rc_skip_gate(ro).squeeze(-1).float()).to(logits.dtype)
+            logits = logits.clone()
+            logits[:, self.skip_pack_id] = torch.where(apply_rc, rc_logit, logits[:, self.skip_pack_id])
         fold_logits = self.critic_folds.forward_logits(h_mid, pad, ro) if use_folds else None
         if not extra:
             if return_folds:

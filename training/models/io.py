@@ -66,6 +66,7 @@ def model_config(
     emb_fix: bool = False,
     ent_enc: str = "id",
     joker_filters: bool = False,
+    rc_skip_gate: bool = False,
 ) -> dict[str, Any]:
     """Returns canonical model config dict stored alongside checkpoints."""
     base = dict(PRESETS[preset])
@@ -87,6 +88,7 @@ def model_config(
         "emb_fix": bool(emb_fix),
         "ent_enc": str(ent_enc or "id"),
         "joker_filters": bool(joker_filters),
+        "rc_skip_gate": bool(rc_skip_gate),
     }
 
 
@@ -109,6 +111,7 @@ def make_policy_from_config(mc: dict[str, Any], groups) -> Policy:
         emb_fix=bool(mc.get("emb_fix", False)),
         ent_enc=str(mc.get("ent_enc", "id")),
         joker_filters=bool(mc.get("joker_filters", False)),
+        rc_skip_gate=bool(mc.get("rc_skip_gate", False)),
     )
 
 
@@ -149,6 +152,23 @@ def unblock_reroll_boss(model: Policy, target_prob: float = 0.05) -> None:
     with torch.no_grad():
         model.glob_head.weight[rr_slot].copy_(model.glob_head.weight[sel_slot])
         model.glob_head.bias[rr_slot].copy_(model.glob_head.bias[sel_slot] + offset)
+
+
+def unblock_joker_filters(model: Policy, target_prob: float = 0.08) -> None:
+    """Re-initializes `jmove_gate` and `verb_head[JOKER_FRONT_]` so `TRIGGER_JOKER` samples at `target_prob`."""
+    p = float(target_prob)
+    if not (0.0 < p < 0.5):
+        raise ValueError(f"target_prob must lie in (0.0, 0.5), got {target_prob!r}")
+    if not getattr(model, "joker_filters", False):
+        return
+    offset = math.log(p / (1.0 - p))
+    jf_v = next(i for i, (pref, _) in enumerate(VERBS) if pref == "JOKER_FRONT_")
+    with torch.no_grad():
+        model.jmove_gate.weight.zero_()
+        model.jmove_gate.bias.fill_(offset)
+        model.verb_head.weight[jf_v].zero_()
+        if model.verb_head.bias is not None:
+            model.verb_head.bias[jf_v].zero_()
 
 
 def copy_text_embeddings(
@@ -217,6 +237,7 @@ def load_checkpoint(
     emb_fix: bool | None = None,
     ent_enc: str | None = None,
     joker_filters: bool | None = None,
+    rc_skip_gate: bool | None = None,
 ) -> tuple[Policy, dict[str, Any], dict[str, Any]]:
     """Loads `Policy`, model config, and raw checkpoint payload from a `.pt` file or run dir.
 
@@ -290,6 +311,11 @@ def load_checkpoint(
         mc["joker_filters"] = bool(joker_filters)
     else:
         mc.setdefault("joker_filters", src_jf)
+    src_rcg = bool(mc.get("rc_skip_gate", False))
+    if rc_skip_gate is not None:
+        mc["rc_skip_gate"] = bool(rc_skip_gate)
+    else:
+        mc.setdefault("rc_skip_gate", src_rcg)
 
     model = make_policy_from_config(mc, groups).to(dev)
     dst_sd = model.state_dict()
@@ -360,6 +386,7 @@ def load_checkpoint(
         "glob_act_lora.",
         "combat_scorer.",
         "center_enc.",
+        "rc_skip_gate.",
     )
     bad_missing = [
         k
@@ -424,6 +451,7 @@ def build_policy(
     emb_fix: bool | None = None,
     ent_enc: str | None = None,
     joker_filters: bool | None = None,
+    rc_skip_gate: bool | None = None,
     embed_from: str | Path | None = None,
     weights: str | Path | None = None,
     len_buckets: int = 4,
@@ -449,6 +477,7 @@ def build_policy(
             emb_fix=emb_fix,
             ent_enc=ent_enc,
             joker_filters=joker_filters,
+            rc_skip_gate=rc_skip_gate,
         )
         emb: list[nn.Parameter] = [
             m.weight
@@ -473,6 +502,7 @@ def build_policy(
             emb_fix=bool(emb_fix) if emb_fix is not None else False,
             ent_enc=str(ent_enc or "id"),
             joker_filters=bool(joker_filters) if joker_filters is not None else False,
+            rc_skip_gate=bool(rc_skip_gate) if rc_skip_gate is not None else False,
         )
         model = make_policy_from_config(mc, groups).to(device)
         emb_path = embed_from if embed_from is not None else PRESETS[preset]["embed_from"]

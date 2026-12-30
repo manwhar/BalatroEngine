@@ -21,7 +21,7 @@ import torch
 from ..behavior_clone.dataset import DEFAULT_TRAJECTORIES_DIR
 from ..metrics.logger import MetricsLogger
 from ..metrics.plots import plot_rl_dashboard
-from ..models.io import PRESETS, build_policy, save_checkpoint, unblock_reroll_boss, unblock_skip_blind
+from ..models.io import PRESETS, build_policy, save_checkpoint, unblock_joker_filters, unblock_reroll_boss, unblock_skip_blind
 from ..sim.env import ACTIONS, BalatroVecEnv, DECKS, SEL_FEATURES, obs_layout
 from ..sim.pool_builder import DEFAULT_POOL_CACHE_DIR
 from .anchor import AnchorPolicy
@@ -69,6 +69,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         deck_seal_tokens=(True if cfg.deck_seal_tokens else None),
         ent_enc=(cfg.ent_enc if cfg.ent_enc != "id" else None),
         joker_filters=(True if cfg.joker_filters else None),
+        rc_skip_gate=(True if cfg.rc_skip_gate else None),
         weights=init_weights,
         len_buckets=cfg.len_buckets,
         compile_model=cfg.compile_model,
@@ -84,6 +85,12 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             f"& REROLL_BOSS (p0={min(0.05, cfg.unblock_skip_prob):.1%}) logit priors",
             flush=True,
         )
+    if cfg.unblock_joker_filters_prob > 0.0 and resumed_payload is None:
+        unblock_joker_filters(net.model, cfg.unblock_joker_filters_prob)
+        print(
+            f"[RL:{cfg.name}] Unblocked TRIGGER_JOKER filters (p0={cfg.unblock_joker_filters_prob:.1%})",
+            flush=True,
+        )
     anchor: AnchorPolicy | None = None
     if cfg.anchor_kl_coef > 0.0 and not AnchorPolicy.should_release(cfg, peek_update):
         anchor_path = cfg.anchor_weights or cfg.weights or init_weights
@@ -95,12 +102,15 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             device,
             len_buckets=cfg.len_buckets,
             multi_glob_tokens=(True if cfg.multi_glob_tokens else None),
+            rc_skip_gate=(True if cfg.rc_skip_gate else None),
             compile_model=cfg.compile_model,
             compile_mode=cfg.compile_mode,
         )
         if cfg.unblock_skip_prob > 0.0 and resumed_payload is None:
             unblock_skip_blind(anchor.model, cfg.unblock_skip_prob)
             unblock_reroll_boss(anchor.model, min(0.05, cfg.unblock_skip_prob))
+        if cfg.unblock_joker_filters_prob > 0.0 and resumed_payload is None:
+            unblock_joker_filters(anchor.model, cfg.unblock_joker_filters_prob)
         print(
             f"[RL:{cfg.name}] Loaded frozen anchor policy from {anchor_path} "
             f"(anchor_kl={cfg.anchor_kl_coef:.4g}->{cfg.anchor_kl_end:.4g} over {cfg.anchor_kl_anneal_updates}u)",
@@ -730,6 +740,8 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--unneeded-reorder-penalty", type=float, default=0.0)
     p.add_argument("--lethal-generic-play-penalty", type=float, default=0.0, help="Penalty when picking generic ACT_PLAY while a declared lethal PLAY_* is legal.")
     p.add_argument("--unblock-skip-prob", type=float, default=0.0)
+    p.add_argument("--unblock-joker-filters-prob", type=float, default=0.0, help="Unblock jmove_gate & JOKER_FRONT_ on policy+anchor to target TRIGGER_JOKER probability.")
+    p.add_argument("--rc-skip-gate", action="store_true", help="Enable learnable Red Card SKIP_PACK gate (p0=15%% when active j_red_card in OpenPack).")
     p.add_argument("--skip-explore-prob", type=float, default=0.0, help="Tag-targeted SKIP_BLIND exploration probability on Ante 1-3 strong tags.")
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument("--critic-type", choices=("scalar", "hl_gauss", "hl_gauss_pwin"), default=None)
@@ -962,6 +974,8 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         unneeded_reorder_penalty=ns.unneeded_reorder_penalty,
         lethal_generic_play_penalty=ns.lethal_generic_play_penalty,
         unblock_skip_prob=ns.unblock_skip_prob,
+        unblock_joker_filters_prob=ns.unblock_joker_filters_prob,
+        rc_skip_gate=bool(ns.rc_skip_gate),
         skip_explore_prob=ns.skip_explore_prob,
         vf_coef=ns.vf_coef,
         critic_type=critic_type,

@@ -2,7 +2,7 @@
 
 > **Mission:** Push past Balatro University (BU) Gold Stake benchmarks — **>98% on most decks, ~95% on Black Deck** — currently at **73.59%** (`30,000g` fresh raw greedy, `seed=300000`; `b_black=39.25%`). This report audits **Leg 2** *before* launching Leg 3, cross-referencing a **10,000-game bot run** and **all 496 scraped BU seeds** against the **495 Gold Stake BU trajectories** in `output/prod/trajectories/`.
 >
-> **Status:** Draft v1 awaiting human (600h+) audit responses on Section 7 before finalizing changes to `notes/training_plan.md`.
+> **Status:** Finalized (with Human Comments & Recommended Training Plan Changes; awaiting user sign-off on Category A items before modifying `notes/training_plan.md` or launching Leg 3).
 
 ---
 
@@ -362,33 +362,114 @@
 
 ---
 
-## 7. Specific Scenarios for Human (600h+) Oversight
-
-Please give your quick read on each numbered scenario below. Your answers will directly decide what we fix via **curriculum / exploration / reward / obs / search / training plan** vs leave alone as playstyle.
+## 7. Specific Scenarios & Human (600h+) Oversight
 
 1. **Ante 1 Small Blind Skip Policy (`tag_coupon` 42.5%, `tag_charm` 42.3%, `tag_foil` 39.2%, `tag_holo` 38.2%, `tag_polychrome` 37.1%, `tag_skip` 37.0% vs BU 1.3–5.7%):**
    - Example: **`9YEXLVDP` (`b_anaglyph`, A1 Boss = `bl_psychic`)** — Small Blind tag is `tag_polychrome`, Big Blind tag is `tag_economy`. Bot skips Small Blind -> enters Big Blind jokerless with `$4` -> dies `311/450`.
    - *Question:* In Gold Stake (especially on `b_black`, `b_anaglyph`, `b_nebula`, `b_blue`), are **any** of `coupon`, `charm`, `foil`, `holo`, `polychrome`, `speed/skip` ever worth skipping A1 Small Blind for — or is `tag_investment` (and rarely `tag_coupon` on certain decks/bosses?) basically the *only* A1 Small Blind skip?
+   > **Human Comment:** Investment is nearly the only valid A1 skip. The rare exception is getting an exceptionally good Round 1 shop that gives confidence to beat the A1 Boss AND early Ante 2 with the current setup (you always want to see plenty of shops *before* you need them in case of unlucky shops), in which case a Big Blind skip into Boss (e.g., Charm Tag on Magic Deck with 2 Fools) can be considered. BU skips more often than strictly optimal due to gold-sticker farming (Completionist++) and experimenting with unique playstyles for fun.
+
 2. **Round 1 Small Blind Risk vs Reward (`b_black` 10% R1 loss, `500184` & `9YEXLVDP`):**
-   - Example **`500184` (`b_black`, A1R1, `0/300`, `h=3, d=2`)**: Starting hand `AD TD 7D 4H 4D 3C 2S 2H`. Bot discarded `7D 3C AD TD 2S` (keeping `4H 4D 2H` — wait, chasing Full House/trips?!), then on `d=1` (`JC 6H 5C 5D 4H 4D 2H 2D`) discarded `JC 2D 5D 5C 4D`, then on `d=0` (`KH KC 7S 7C 6H 6C 4H 2H`) played `7C 7S KC 6C` (`48` chips!).
+   - Example **`500184` (`b_black`, A1R1, `0/300`, `h=3, d=2`)**: Starting hand `AD TD 7D 4H 4D 3C 2S 2H`. Bot discarded `7D 3C AD TD 2S` (keeping `4H 4D 2H` — chasing Full House/trips), then on `d=1` (`JC 6H 5C 5D 4H 4D 2H 2D`) discarded `JC 2D 5D 5C 4D`, then on `d=0` (`KH KC 7S 7C 6H 6C 4H 2H`) played `7C 7S KC 6C` (`48` chips!).
    - *Question:* On `b_black` Round 1 (`h=3, d=2`), what is the optimal general heuristic for balancing **1-hand clear (`+$2`)** vs **safe 2–3-hand clear (`0%` death)**? Specifically: when you start with `AD TD 7D 4H 4D 3C 2S 2H` (4 Diamonds + two low Pairs), do you chase the Diamond Flush immediately? And is **always guaranteeing a win** worth sacrificing `$1–2` on `b_black` specifically, vs other decks?
+   > **Human Comment:** `500184` has four relatively high Diamonds (`AD TD 7D 4D`), so chasing the Flush is an easy choice. Because Black Deck specifically is risky (`-1` hand), preferring the safer two-hand-win line when available makes more sense than over-risking a 1-hand line. In general, discarding a large set of low cards of the same suit (when they won't score enough points) to dig for a higher suit is reasonable — though uncertain whether that trade-off holds as strictly on Black Deck.
+
 3. **`v_hieroglyph` in Ante 1 (`VNTMS8ZD`, `b_black`, A1R2 Shop, `$10`):**
    - Bot has `j_mail[E]`, NO scoring joker, `v_hieroglyph` in voucher slot, `j_delayed_grat[E]` & `j_fortune_teller[E][R]` in shop, `p_celestial_normal_2` & `p_arcana_normal_3`. Bot bought `v_hieroglyph` (`$10 -> $0`, hands `3 -> 2`) and died `114/200` on `bl_head` at A0R3.
    - *Question:* Is `v_hieroglyph` in A1 **ever** right on `b_black` (or generally without scoring / `v_grabber`)? What makes `v_hieroglyph` (`23.4%` Bot vs `12.5%` BU) and `v_petroglyph` (`21.3%` vs `16.4%`) worth taking vs a trap?
+   > **Human Comment:** `v_hieroglyph` *can* be right on Black Deck, but it is very risky because you already struggle to find the cards you need. In Ante 1 it is almost never worth taking unless you have an extraordinarily early win condition (e.g., Legendary + Blueprint). With strong deck fixing and high planet levels (`4oaK` or consistent Steel Queen draws for Shoot the Moon Pair/HC), you don't necessarily need all 3 hands. For the Pair-spam style both the bot and (to a lesser degree) BU rely on, `v_hieroglyph` shouldn't be taken unless it's a desperate last resort to survive the next round.
+
 4. **Anaglyph Deck Double-Tag Cash-In Timing (`double_tags=3+`: Bot `0.8%` vs BU `9.7%`, `tag_negative` `6.1%` vs `41.2%`, `tag_economy` `8.6%` vs `55.6%`):**
    - Bot skips *more* aggressively early on Anaglyph (`double_tags=0`: `16.9%` vs `10.5%`; `double_tags=1`: `23.9%` vs `20.4%`), then almost *never* cashes in once it holds `3+` Double Tags!
    - *Question:* On Gold Stake Anaglyph, which tags are the **real** Double-Tag cash-in targets (e.g., `Negative`, `Economy`, `Investment`, `Voucher`, `Top-up`?) and what's the danger of `tag_negative` on Gold Stake (spawning Eternal/Rental/Perishable junk)?
+   > **Human Comment:** Do *not* over-trust BU's late-game Anaglyph `tag_negative` rate — many players play Anaglyph normally (no extra skips) until A7–8 when victory is secure, then cash in `Negative Tag` for fun or Completionist++ gold stickers. Stacking Double Tags on **`Economy Tag`** (double money) past Ante 5 *is* genuinely very strong (`+$200` swing). Overall uncertain which other Anaglyph skips are strictly optimal.
+
 5. **`Pair` Mono-Build (`84.6%` A8) vs `4oaK` (`0.1%` vs BU `9.5%`) / `c_mars` (`0.0%` vs `46.3%`):**
    - Is Bot's extreme `Pair` addiction actually leaving huge winrate on the table in the `73% -> 98%` range (e.g., when given early `j_dna`, `j_trading`, `j_family`, `j_trio`, `j_baron`, `c_strength`, `c_death`), OR is `Pair`-first with occasional pivots the right default Gold Stake backbone? When do *you* pivot off `Pair` into `4oaK` / `Straight` / `Flush` / `High Card`?
+   > **Human Comment:** BU treats `4oaK` as a **background goal** while surviving on `Pair`. Only once the deck can very consistently draw `4oaK` (`~11–15` copies of one rank in a `~45`-card deck) AND `Mars` is high enough to outscore `Pair` does he pivot. `4oaK` is especially strong with Glass cards (more scored cards), retrigger builds, and higher base Mult scaling from `Mars` vs `Mercury` (amplifying `Photograph`, `Ancient Joker`, etc.).
+
 6. **Early Empty-Slot / Immediate Joker Sells (`SQS1KTFB`, `H1LJ6MSB`, `DFRKVJ9U`, `P52QRB16`):**
    - In `DFRKVJ9U` (`b_red`, A3R6, `$8`, facing `bl_head` `6400`), Bot holds `j_ice_cream[P3](+75c)`, `j_mail[P4]`, `j_joker[E](+4)`, `j_shoot_the_moon[E]`, **`j_odd_todd`**, and sells **`j_odd_todd`** to buy `j_space`.
    - *Question:* In early-to-mid Gold Stake (A1–A3), is there **ever** a reason to pick `j_trading` / `j_odd_todd` / `j_supernova` and sell it in the exact same shop instead of keeping it (or selling `j_ice_cream[P3]`)?
+   > **Human Comment:** Same-shop buy+sell is totally valid in **at least four scenarios**: (1) you took a card and then found a stronger replacement with full slots; (2) it's a `$1` rental (free buy/sell) held briefly while opening an Arcana Pack to gain `+$1` on `Temperance`; (3) clearing shop slots right before redeeming **`Overstock`**, which refills empty shop slots for a free extra reroll; (4) scaling **`Campfire`**. `Ice Cream` over `Odd Todd` (and vice versa) is heavily situational.
+
 7. **`j_campfire` / Rental Churn (`69.1%` of rental buys sold same shop):**
    - You noted earlier that buy-and-sell rental churn is mostly harmless (`$1 -> $1`). Is there a sneaky upside we're forgetting (e.g., removing a joker from the shop pool before rerolling — wait, in Balatro once sold it *can* reappear unless held — vs just farming `j_campfire` / `$0` noise), or is it pure dead-action noise worth suppressing (when `j_campfire` isn't held)?
+   > **Human Comment:** Immediate buy-and-sell has no upside or downside, **but speculative rental holding has strong upside**: since the `$3` fee only triggers at end of round, you can pick up `$1` rental `Hallucination` for the duration of a shop's packs then sell, or carry a rental `Mad Joker` into a blind for the option of a non-winning Two Pair (or discovering unexpected synergy like `8-Ball -> Judgement -> Shortcut` making a rental `Runner` suddenly worth keeping!). Clean up random immediate churning for compute/clarity if helpful, **but do not be heavy-handed punishing rental pickups** with explicit negative rewards.
+
 8. **`c_hermit` / `c_temperance` Inventory Holding (`buy_use` `61%/66%` Bot vs `88%/90%` BU):**
-   - Bot buys `c_hermit` (`100%`) and `c_temperance` (`99.6%`) just as reliably as BU, but clicks `BUY` to inventory ~35–40% of the time instead of `BUY_USE` (only `10–12%` difference? No, ~25pp lower `buy_use`). Is there any legitimate reason to hold `Hermit`/`Temperance` in a shop (e.g. `c_fool` order or waiting to buy `Egg`/jokers before `Temperance`, or holding `Hermit` while `j_vagabond` is active)?
+   - Bot buys `c_hermit` (`100%`) and `c_temperance` (`99.6%`) just as reliably as BU, but clicks `BUY` to inventory ~35–40% of the time instead of `BUY_USE`. Is there any legitimate reason to hold `Hermit`/`Temperance` in a shop (e.g. `c_fool` order or waiting to buy `Egg`/jokers before `Temperance`, or holding `Hermit` while `j_vagabond` is active)?
+   > **Human Comment:** Often valuable to hold `Hermit`/`Temperance` briefly to protect **`The Fool` ordering** (e.g., after using `Temperance`, open Tarot packs *before* Planet packs so a `Fool` copies `Temperance`/`Hermit` instead of a planet; similarly, skip middling Tarots like `High Priestess` or `Wheel` to preserve a `Death`/`Hermit` on `Fool`). However, holding them indefinitely across rerolls/packs causes **tarot-blocking** (without `Showman`, holding a card prevents another copy of equal EV from spawning).
+
 9. **Late-Game Boss Prep & `j_bull` / `j_luchador` (`8E5WQSE7`, `b_ghost`, A8R23, `$79 -> $0` before `bl_final_vessel`):**
    - Bot held `j_green_joker(+47)`, `j_bull[E]`, `j_luchador`, `j_ramen(x1.87)`, `j_seeing_double[P5][R]` with `$79`, rerolled **8× down to `$0`** (losing `+158` chips from `j_bull`!), bought `c_justice`/`c_tower`/`c_mercury`, then entered `bl_final_vessel` and never sold `j_luchador`.
    - *Question:* Any nuance on holding `j_luchador` vs rolling down with `j_bull`, or is keeping `j_luchador` unsold on a `1.2M` Violet Vessel while broke pure credit-assignment failure?
+   > **Human Comment:** Rolling down to `$0` to fish for a mult joker can rarely be justified, **but keeping `j_luchador` unsold at the expense of losing all your money — especially with `j_bull` — is indefensible.** Taking `j_luchador` speculatively is rarely good, especially late-game when a joker slot is precious.
+
 10. **Deck Thinning vs `c_familiar` / `c_grim` / `c_incantation` (`55.1%/42.1%/32.7%` Bot vs `15.6%/7.2%/3.8%` BU):**
     - Bot bloats decks to **`55.6` cards** at A8 (BU: `46.8`) heavily via `Familiar`/`Grim`/`Incantation` + opening/taking `Standard` packs (`82.6%` kept vs BU `50.8%`). Are there specific cases (like `j_hologram` or `b_plasma` or `j_drivers_license` or desperately needing a scored card in A1–A2) where `Familiar`/`Grim`/`Incantation` are great — and when is taking them actively hurting consistency?
+    > **Human Comment:** Under `Pair`-spam, deck bloat isn't fatal on its own (Pairs are easy to draw). The real cost of bloat is **diluting value generators** (Blue/Purple/Gold seals, Gold cards) and **blocking late pivots** (`4oaK`, Steel). Taking cards of your target rank can be worthwhile; **Gold, Blue, and Purple seals you don't yet have are almost always worth taking**; random enhanced cards without a seal/synergy shouldn't be taken without a concrete reason.
+
+---
+
+## 8. Code-Level Root-Cause Findings
+
+Auditing the simulator and policy code directly against the 10k metrics and Leg 2 `metrics.csv` surfaced **three concrete root causes**:
+
+1. **Dead `jmove_gate` / `joker_filters` (`act_jfilter_share = 0.000015 -> 0.000397`, effectively `0` greedy triggers in 10,000 games):**
+   - [joker_filters.rs](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/antezero_sim_rs/sim/src/balatro/joker_filters.rs) **already implements** exact zero-cost, zero-peeking AND-composed filters for **`Dna`, `SixthSense`, `Square`, `Half`, `Trading`, `Mail`, `HitTheRoad`, `Castle`, `Faceless`, `RideTheBus`, `Blackboard`, `Baron`, `ShootTheMoon`, `ReservedParking`, `Wee`, `EvenSteven`, `OddTodd`, `Fibonacci`, and `Hack`**.
+   - However, when `joker_filters` was first migrated onto `jf_s2` ([io.py:372-383](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/models/io.py#L372-L383)), `jmove_gate.bias` was initialized to `-3.0` (`verb_head[JOKER_FRONT_] = 0`) *while the old `RustMaskGate` bug was still active*. That crushed `act_jfilter_share` to near-zero, and `distill_v2` inherited the dead gate — so across **1.08B steps (Leg 1 + Leg 2)**, the policy essentially never pressed `TRIGGER_JOKER` (`1.5e-5 -> 4.0e-4` stochastic in [metrics.csv](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/metrics/rl_d512_rolemat_v3_leg2_500m/metrics.csv))!
+   - This directly explains why `j_dna` (`0.9%`), `j_trading` (`0.6%`), `j_sixth_sense` (`0.0%`), `j_square` (`16.6%`), `j_wee` (`1.11/r`), and `j_hit_the_road` (`0.07/r`) are catastrophically under-activated despite exact simulator support already existing.
+
+2. **Leg 2 Is Actively Pruning A1 Over-Skipping on Its Own:**
+   - In [metrics.csv](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/metrics/rl_d512_rolemat_v3_leg2_500m/metrics.csv), `skip_rate` fell monotonically from **`16.1%` (`u=1`) -> `5.3%` (`u=7630`)**. Pure PPO *does* have the gradient signal to eliminate reckless A1 skips (`coupon/charm/foil/holo/polychrome/skip`) once `anchor_kl_coef` isn't pinning it to an earlier checkpoint.
+
+3. **Three Small Zero-Peeking Rust Observation Gaps (`OBS_SIZE=9487` preserved):**
+   - **`Joker::Certificate` missing from copier check:** [shop_preview.rs:structural_order_suboptimal](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/antezero_sim_rs/sim/src/balatro/shop_preview.rs#L61-L138) checks `Burglar`, `Cartomancer`, `Marble` (BlindSelect) and `Perkeo` (Shop), **but omits `Joker::Certificate`** (`copy j_certificate` was `30.6%` vs `90.7%` BU!).
+   - **`discard_preview.rs` ignores card chip rank on flush targets:** [discard_preview.rs:171-180](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/antezero_sim_rs/sim/src/balatro/discard_preview.rs#L171-L180) selects `best_suit` purely by `(held, outs)` without considering held-card chip sum — so it cannot distinguish chasing four high Diamonds (`AD TD 7D 4D`, as in `500184`) from four low cards that score poorly.
+   - **`j_luchador` active-boss sell signal not surfaced in `SelectingHand`:** `joker_preview` runs via `BuildPreview` in shop/pack/blind_select, leaving no explicit in-round indicator that selling `j_luchador` immediately disables an active lethal boss (`bl_final_vessel`, `bl_plant`, `bl_needle`).
+
+---
+
+## 9. Issue-by-Issue Remediation Matrix & Recommended Training Plan Changes
+
+### Category A — Fix Before Leg 3 (High-ROI, Surgical, Zero Hardcoding)
+
+1. **Wake Up `joker_filters` (`unblock_joker_filters`):**
+   - Unblock `jmove_gate` + `verb_head[JOKER_FRONT_]` (matching `unblock_skip_blind` in [io.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/models/io.py)) so `TRIGGER_JOKER` is actually sampled during rollouts (e.g., `~5–10%` when triggerable jokers like `Dna`, `Trading`, `SixthSense`, `Square`, `Wee`, `HitTheRoad`, `Baron`, `Blackboard`, `RideTheBus` are active).
+   - **Why:** Fixes a dead action head without hardcoding *when* to trigger — RL still decides freely whether 1-card `DNA`/`Trading`/`SixthSense` beats playing a normal hand!
+2. **Small Targeted Mechanic-Exposure Start-Pool Slice (`5–8%` reseeded starts, keeping `>= 92%` fresh runs):**
+   - Respecting our prior `start_frac=0.50` lesson (which eroded A1–2 fresh survival), mix only **`5–8%`** curated reseeded starts covering zero-visitation/rare high-leverage regimes:
+     - BU states holding `j_dna`, `j_trading`, `j_sixth_sense`, `j_square`, `j_red_card`, `j_ceremonial`, `j_obelisk`, or `j_perkeo + Blueprint/Brainstorm`.
+     - `4oaK` / `c_mars`-pivoting BU boards (so `c_mars` escapes `0.0%` visitation and the policy learns the `Pair -> 4oaK` background-build crossover described in Human Comment #5).
+     - `b_anaglyph` boards holding `2–3+` Double Tags (to discover A5+ **`tag_economy`** cash-in swings).
+3. **Tiny Zero-Peeking Rust Obs Hygiene Upgrades (`OBS_SIZE=9487` preserved):**
+   - Add `Joker::Certificate` to `structural_order_suboptimal` in [shop_preview.rs](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/antezero_sim_rs/sim/src/balatro/shop_preview.rs).
+   - Add held-card chip-sum tie-breaker/weighting to `best_suit` selection in [discard_preview.rs](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/antezero_sim_rs/sim/src/balatro/discard_preview.rs).
+   - Surface a binary `j_luchador` active-boss-disable indicator in `SelectingHand` (`macro_ctx`/`tactical_ctx` or `joker_econ` spare slot without breaking `OBS_SIZE`).
+4. **Leg 3 Schedule Fixes (`750M` steps, `~46h` at `4,524 sps`):**
+   - Lower `--anchor-kl-coef` **`0.006 -> 0.001`** (Legs 1 & 2 wasted their first ~250M steps pinned at `0.015`).
+   - Continue entropy smoothly: `--ent-target 0.33 -> 0.26`, `--ent-coef 0.0003`, `--ent-coef-max 0.0010`.
+   - `--lr 2.5e-6 -> 8e-7` over `11,000` updates, `--seed 3`, keeping `b_black` at `4×` (or bumping to `5×`).
+
+### Category B — Let More PPO (Leg 3) Handle Naturally (Do Not Overcomplicate)
+
+- Finishing **A1 non-Investment skip pruning** (`16.1% -> 5.3%` already moving strongly in Leg 2; watch for `~2–3%` in Leg 3).
+- **Economy compounding** (`$25+` exit `53.2% -> 65%+`, `v_seed_money`, `v_money_tree`, `v_overstock_plus`, `v_reroll_glut`, `v_glow_up`).
+- **`v_hieroglyph` A1 over-buying** & **early empty-slot sells** (`SQS1KTFB`, `H1LJ6MSB`, `P52QRB16`, `ZYS2XNBM`).
+- **`b_black` Round 1 survival:** Track whether `b_black` R1 loss drops from `10.0%` -> `<3%` during Leg 3; escalate to R1-weighted starts or search only if it stays `> 4%`.
+
+### Category C — Explicitly DO NOT Hardcode or Over-Penalize (Per Human Nuance)
+
+- **No hardcoded Round 1 solver:** `1h (+$2)` vs safe `2–3h` clear depends on deck (`b_black` vs `b_yellow`), upcoming boss, tags, and hand chips.
+- **No blanket rental buy/sell or same-shop-sell penalty:** Protects speculative rental holding (`Hallucination` for packs, `Mad Joker` for non-winning hands, unexpected synergies), `+$1` rental `Temperance`, clearing shop slots before `Overstock`, and `Campfire` scaling.
+- **No forced `BUY_USE` on `Hermit`/`Temperance`:** Protects `The Fool` ordering (open Tarot packs before Planet packs after `Temperance`).
+- **No hard ban on `v_hieroglyph`:** Valid on strong deck-fixed/high-planet builds (`4oaK`, Steel Queen `Shoot the Moon`) or as a desperate last resort.
+- **Ignore BU's Anaglyph `tag_negative` gap (`41.2%` vs `6.1%`):** Heavily skewed by Completionist++ gold-sticker farming / fun runs; focus Anaglyph evaluation on **`tag_economy`** cash-ins instead.
+
+### Category D — Post-Leg-3 Roadmap (`76–78%` -> `85%` -> `>95–98%`)
+
+1. **Refit `critic_detached_rolemat` on Leg 3 -> `<4s/g` Hybrid Search:** Prior Hybrid Search added `+6.5pp` (`67.8% -> 74.3%`) on `jf_s2`. On a `76–78%` Leg 3 policy, this should immediately push into the **`82–85%+`** range while staying under the `<5s/run` laptop budget.
+2. **Scalable Search-Guided Policy Improvement (`15k–30k` shards / online ExIt):** Target the hardest multi-ante macro pivots (`Pair -> 4oaK` crossover, Anaglyph `Economy` stacks, late boss prep, `b_black` A1–3) where sparse `0/1` PPO has very long credit-assignment lag.
+3. **Capacity / Horizon Upgrade (`d768` / `T=128` / cross-shop memory):** Once `d512` Leg 3 plateaus (`< +1.5pp` per `500M`), scale capacity or rollout horizon to close the final gap toward `>95–98%`.
+

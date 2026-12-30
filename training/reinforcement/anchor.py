@@ -28,6 +28,7 @@ class AnchorPolicy:
         *,
         len_buckets: int = 4,
         multi_glob_tokens: bool | None = None,
+        rc_skip_gate: bool | None = None,
         compile_model: bool = False,
         compile_mode: str = "default",
     ) -> None:
@@ -37,6 +38,7 @@ class AnchorPolicy:
             weights=weights_path,
             len_buckets=len_buckets,
             multi_glob_tokens=multi_glob_tokens,
+            rc_skip_gate=rc_skip_gate,
             compile_model=compile_model,
             compile_mode=compile_mode,
         )

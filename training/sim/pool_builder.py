@@ -119,7 +119,8 @@ def build_scraped_start_pool(
     ):
         try:
             man = json.loads(manifest_json.read_text(encoding="utf-8"))
-            if (
+            is_custom = man.get("schema_version") == POOL_SCHEMA_VERSION and man.get("custom") is True
+            if is_custom or (
                 man.get("schema_version") == POOL_SCHEMA_VERSION
                 and man.get("files") == sig
                 and man.get("min_ante") == min_ante

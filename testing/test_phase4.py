@@ -3748,6 +3748,126 @@ def test_rolemat_cache_invalidates_after_fused_adam_step() -> None:
     print(f"PASS: test_rolemat_cache_invalidates_after_fused_adam_step (moved={moved:.5f}, stale_diff={stale_diff:.1e})")
 
 
+def test_unblock_joker_filters_and_rc_skip_gate() -> None:
+    from training.models.io import unblock_joker_filters
+    from training.models.optim import muon_params
+    from training.sim.env import IDS
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, obs_size = obs_layout()
+    net = build_policy(
+        groups,
+        dev,
+        preset="d256",
+        ent_enc="rolemat",
+        joker_filters=True,
+        rc_skip_gate=True,
+        embed_from="",
+        len_buckets=1,
+    )
+    m = net.model.eval()
+    # Confirm rc_skip_gate.weight is NOT routed to Muon (must go to Adam).
+    muon_ids = {id(p) for p in muon_params(m)}
+    assert m.rc_skip_gate is not None
+    assert id(m.rc_skip_gate.weight) not in muon_ids, "rc_skip_gate.weight must be routed to Adam, not Muon"
+
+    # Build a synthetic batch of 3 states in OpenPack (scalars[4]=1) with 2 pack cards present.
+    g_map = {name: (off, r, c) for name, off, r, c in groups}
+    x = torch.zeros((3, obs_size + len(SEL_FEATURES)), device=dev, dtype=torch.float32)
+    sc_off = g_map["scalars"][0]
+    x[:, sc_off + 4] = 1.0  # TarotPack
+    pk_off, _, pk_c = g_map["pack"]
+    x[:, pk_off + 0 * pk_c + 0] = 1.0
+    x[:, pk_off + 1 * pk_c + 0] = 1.0
+    jk_off, _, jk_c = g_map["jokers"]
+    rc_cid = float(IDS["center"]["j_red_card"] + 1)
+    # Row 0: active j_red_card; Row 1: debuffed j_red_card; Row 2: no j_red_card
+    x[0, jk_off + 0 * jk_c + 0] = 1.0
+    x[0, jk_off + 0 * jk_c + 1] = rc_cid
+    x[1, jk_off + 0 * jk_c + 0] = 1.0
+    x[1, jk_off + 0 * jk_c + 1] = rc_cid
+    x[1, jk_off + 0 * jk_c + 6] = 1.0  # debuff
+
+    mask_pk = torch.zeros((3, len(ACTIONS)), device=dev, dtype=torch.bool)
+    mask_pk[:, ACTION_INDEX["PICK_0"]] = True
+    mask_pk[:, ACTION_INDEX["PICK_1"]] = True
+    mask_pk[:, ACTION_INDEX["SKIP_PACK"]] = True
+
+    with torch.no_grad():
+        out = m(x, extra=True)
+        lp, _ = m.action_dist(out[0], out[3][:, 0], mask_pk)
+        p_skip_rc = float(lp[0, ACTION_INDEX["SKIP_PACK"]].exp().item())
+        assert abs(p_skip_rc - 0.15) < 0.01, f"expected active Red Card P(SKIP_PACK)~0.15, got {p_skip_rc:.4f}"
+
+    # Verify rows without active Red Card match an identical model with rc_skip_gate=False bit-for-bit.
+    net_off = build_policy(
+        groups,
+        dev,
+        preset="d256",
+        ent_enc="rolemat",
+        joker_filters=True,
+        rc_skip_gate=False,
+        embed_from="",
+        len_buckets=1,
+    )
+    m_off = net_off.model.eval()
+    m_off.load_state_dict({k: v for k, v in m.state_dict().items() if not k.startswith("rc_skip_gate.")}, strict=False)
+    with torch.no_grad():
+        l_on, _ = m(x[1:])
+        l_off, _ = m_off(x[1:])
+        assert torch.equal(l_on, l_off), "rc_skip_gate must not alter logits when j_red_card is absent or debuffed"
+
+    # Verify unblock_joker_filters sets P(TRIGGER_JOKER) ~ 0.08 while preserving greedy argmax.
+    mask_jf = torch.zeros((1, len(ACTIONS)), device=dev, dtype=torch.bool)
+    mask_jf[0, ACTION_INDEX["PLAY"]] = True
+    mask_jf[0, ACTION_INDEX["DISCARD"]] = True
+    mask_jf[0, ACTION_INDEX["JOKER_FRONT_0"]] = True
+    mask_jf[0, ACTION_INDEX["JOKER_FRONT_1"]] = True
+    x_jf = torch.zeros((1, obs_size + len(SEL_FEATURES)), device=dev, dtype=torch.float32)
+    x_jf[0, sc_off + 1] = 1.0  # SelectingHand
+    with torch.no_grad():
+        out_pre = m(x_jf, extra=True)
+        lp_pre, _ = m.action_dist(out_pre[0], out_pre[3][:, 0], mask_jf)
+        pre_greedy = int(lp_pre[0].argmax().item())
+        unblock_joker_filters(m, 0.08)
+        out_post = m(x_jf, extra=True)
+        lp_post, _ = m.action_dist(out_post[0], out_post[3][:, 0], mask_jf)
+        p_jf = float(lp_post[0, m.jmove_mask].exp().sum().item())
+        post_greedy = int(lp_post[0].argmax().item())
+    assert abs(p_jf - 0.08) < 0.005, f"expected P(TRIGGER_JOKER)~0.08, got {p_jf:.4f}"
+    assert post_greedy == pre_greedy, f"greedy argmax changed: {pre_greedy} -> {post_greedy}"
+    print(f"PASS: test_unblock_joker_filters_and_rc_skip_gate (p_skip_rc={p_skip_rc:.4f}, p_jf={p_jf:.4f})")
+
+
+def test_custom_mechanic_start_pool_load() -> None:
+    import json
+    from training.sim.pool_builder import POOL_SCHEMA_VERSION, build_scraped_start_pool
+
+    env = BalatroEnv(deck="b_red", stake=8, reorder_mask=True)
+    env.reset(seed=7)
+    sj = env.state_json()
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        row = {
+            "run_id": "test_run",
+            "step_idx": 2,
+            "ante": 1,
+            "round": 1,
+            "deck": "b_red",
+            "stake": 8,
+            "location": "BLIND_SELECT",
+            "state_json": sj,
+        }
+        (tdir / "pool_states.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+        (tdir / "manifest.json").write_text(
+            json.dumps({"schema_version": POOL_SCHEMA_VERSION, "custom": True, "count": 1}),
+            encoding="utf-8",
+        )
+        pool, metas = build_scraped_start_pool(cache_dir=tdir)
+        assert len(pool) == 1 and len(metas) == 1
+    print("PASS: test_custom_mechanic_start_pool_load")
+
+
 if __name__ == "__main__":
     test_gumbel_mcts_operators()
     test_symbolic_macro_candidates_and_utility_reorders()
@@ -3786,4 +3906,6 @@ if __name__ == "__main__":
     test_joker_filters_end_to_end_and_migration()
     test_deck_seal_tokens_joker_filters_rolemat_roundtrip()
     test_rolemat_cache_invalidates_after_fused_adam_step()
+    test_unblock_joker_filters_and_rc_skip_gate()
+    test_custom_mechanic_start_pool_load()
     print("ALL PHASE 4 TESTS PASSED!")

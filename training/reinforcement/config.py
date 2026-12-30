@@ -301,6 +301,8 @@ class RLConfig:
     unneeded_reorder_penalty: float = 0.0
     lethal_generic_play_penalty: float = 0.0
     unblock_skip_prob: float = 0.0
+    unblock_joker_filters_prob: float = 0.0
+    rc_skip_gate: bool = False
     skip_explore_prob: float = 0.0
 
     bf16: bool = True

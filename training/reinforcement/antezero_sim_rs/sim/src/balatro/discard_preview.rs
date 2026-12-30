@@ -4,7 +4,7 @@
 use super::hand_eval::{MAX_HAND, core_ctx};
 use super::ids::center_id;
 use crate::card::{Kind, SuitTest};
-use crate::data::{ALL_PLANETS, Center, Enhancement, HandType, Joker, Rank, Seal, Suit};
+use crate::data::{ALL_PLANETS, Center, Edition, Enhancement, HandType, Joker, Rank, Seal, Suit};
 use crate::game::{Game, State};
 use crate::num;
 use crate::obs::unseen_pool;
@@ -145,6 +145,7 @@ pub(super) fn write_discard_preview(
 	// Count face-up hand cards by suit and rank.
 	let nh = g.areas.hand.cards.len().min(MAX_HAND);
 	let mut hand_suit_cnt = [0usize; 4];
+	let mut hand_suit_chips = [0usize; 4];
 	let mut hand_rank_cnt = [0usize; 13];
 	let mut hand_rank_mask = 0u16;
 	let mut purple_in_hand = 0usize;
@@ -158,24 +159,41 @@ pub(super) fn write_discard_preview(
 		}
 		if !c.is_stone() {
 			let ri = usize::from(c.rank.id() - 2);
+			let rank_id = c.rank.id();
+			let mut ch = if rank_id == 14 {
+				11
+			} else {
+				usize::from(rank_id.min(10))
+			};
+			if c.enhancement == Enhancement::Bonus {
+				ch += 30;
+			}
+			if c.core.edition == Some(Edition::Foil) {
+				ch += 50;
+			}
 			hand_rank_cnt[ri] += 1;
 			hand_rank_mask |= 1u16 << ri;
 			for (si, &suit) in Suit::ALL.iter().enumerate() {
 				if c.is_suit(suit, SuitTest::IgnoreDebuff, smeared) {
 					hand_suit_cnt[si] += 1;
+					hand_suit_chips[si] += ch;
 				}
 			}
 		}
 	}
 
-	// Best flush target (maximize cards held, tiebreak by remaining deck outs).
+	// Best flush target (maximize cards held, require live suit outs >= 4 when possible,
+	// then prefer higher held-card chip sum + outs weighting).
 	let mut best_suit_idx = 0usize;
+	let mut best_suit_key = (0usize, 0usize, 0usize, 0usize);
 	let mut best_suit_held = 0usize;
 	let mut best_suit_outs = 0usize;
 	for si in 0..4 {
 		let held = hand_suit_cnt[si];
 		let outs = deck_suit_cnt[si];
-		if (held, outs) > (best_suit_held, best_suit_outs) {
+		let key = (held, usize::from(outs >= 4), hand_suit_chips[si] + outs * 6, outs);
+		if key > best_suit_key {
+			best_suit_key = key;
 			best_suit_idx = si;
 			best_suit_held = held;
 			best_suit_outs = outs;
@@ -459,5 +477,38 @@ mod tests {
 		// Hypergeometric boundary sanity check.
 		assert!((p_at_least_one(10, 0, 5) - 0.0).abs() < 1e-12);
 		assert!((p_at_least_one(10, 6, 5) - 1.0).abs() < 1e-12);
+	}
+
+	#[test]
+	fn discard_preview_prefers_high_chip_flush_target_on_tie() {
+		let mut g = Game::new_run("DISCCHIP", Back::Black, Stake::Gold);
+		g.step(Action::SelectBlind).expect("enter combat");
+		assert_eq!(g.flow.state, State::SelectingHand);
+
+		// Give equal remaining outs (9 Diamonds, 9 Clubs) in deck.
+		g.areas.deck.clear();
+		for i in 0..9u32 {
+			g.areas.deck.push(PlayingCard::new(100 + i, Suit::Diamonds, Rank::Three));
+			g.areas.deck.push(PlayingCard::new(200 + i, Suit::Clubs, Rank::Three));
+		}
+
+		// Hand: 4 high Diamonds (AD TD 7D 4D) vs 4 low Clubs (2C 3C 4C 5C).
+		g.areas.hand.cards.clear();
+		for (i, r) in [Rank::Ace, Rank::Ten, Rank::Seven, Rank::Four].into_iter().enumerate() {
+			g.areas.hand.cards.push(PlayingCard::new(i as u32, Suit::Diamonds, r));
+		}
+		for (i, r) in [Rank::Two, Rank::Three, Rank::Four, Rank::Five].into_iter().enumerate() {
+			g.areas.hand.cards.push(PlayingCard::new(4 + i as u32, Suit::Clubs, r));
+		}
+
+		let mut ctx = [0.0f32; DISCARD_CTX_F];
+		let mut cards = [0.0f32; MAX_HAND * DISCARD_CARD_F];
+		write_discard_preview(&g, true, &mut ctx, &mut cards);
+
+		// Diamonds (high chips) must be marked as flush keepers (cards[slot*4 + 0] == 1.0), not Clubs.
+		assert_eq!(cards[0], 1.0, "AD should be flush keeper");
+		assert_eq!(cards[4], 1.0, "TD should be flush keeper");
+		assert_eq!(cards[16], 0.0, "2C should not be flush keeper");
+		assert_eq!(cards[28], 0.0, "5C should not be flush keeper");
 	}
 }

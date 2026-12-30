@@ -56,8 +56,9 @@ fn resolve_copy_target(jokers: &[crate::card::Card], start: usize) -> Option<Jok
 /// Detects sub-optimal joker ordering in O(nj) without breaking `BuildPreview` caching:
 /// - `+Mult` / Holographic sitting right of `xMult` / Polychrome
 /// - `Blueprint` at rightmost / `Brainstorm` at leftmost
-/// - `BlindSelect` with `Burglar`/`Cartomancer`/`Marble` not copied by active `Blueprint`/`Brainstorm`
+/// - `BlindSelect` with `Burglar`/`Cartomancer`/`Certificate`/`Marble` not copied by active `Blueprint`/`Brainstorm`
 /// - `Shop` with `Perkeo` (+ held consumable) not copied by active `Blueprint`/`Brainstorm`
+/// - Active `Brainstorm` (not at index 0) copying a non-scoring joker when an `xMult`/`Polychrome` joker exists elsewhere
 fn structural_order_suboptimal(g: &Game) -> f32 {
 	let jokers = &g.areas.jokers;
 	if jokers.len() < 2 {
@@ -65,9 +66,12 @@ fn structural_order_suboptimal(g: &Game) -> f32 {
 	}
 	let mut has_burglar = false;
 	let mut has_cartomancer = false;
+	let mut has_certificate = false;
 	let mut has_marble = false;
 	let mut has_perkeo = false;
+	let mut has_scoring_mul = false;
 	let mut copiers: Vec<usize> = Vec::new();
+	let mut brainstorms: Vec<usize> = Vec::new();
 
 	let mut seen_mul = false;
 	for (i, c) in jokers.iter().enumerate() {
@@ -83,20 +87,27 @@ fn structural_order_suboptimal(g: &Game) -> f32 {
 			}
 			if !c.core.debuff {
 				copiers.push(i);
+				if j == Joker::Brainstorm {
+					brainstorms.push(i);
+				}
 			}
 			continue;
 		}
+		let is_mul = c.core.edition == Some(Edition::Polychrome)
+			|| matches!(role.mult, Some((Pass::Main, Op::Mul)));
 		if !c.core.debuff {
 			match j {
 				Joker::Burglar => has_burglar = true,
 				Joker::Cartomancer => has_cartomancer = true,
+				Joker::Certificate => has_certificate = true,
 				Joker::Marble => has_marble = true,
 				Joker::Perkeo => has_perkeo = true,
 				_ => {}
 			}
+			if is_mul {
+				has_scoring_mul = true;
+			}
 		}
-		let is_mul = c.core.edition == Some(Edition::Polychrome)
-			|| matches!(role.mult, Some((Pass::Main, Op::Mul)));
 		let is_add = !is_mul
 			&& (c.core.edition == Some(Edition::Holo)
 				|| matches!(role.mult, Some((Pass::Main, Op::Add))));
@@ -108,35 +119,45 @@ fn structural_order_suboptimal(g: &Game) -> f32 {
 		}
 	}
 
+	let want_cart = has_cartomancer
+		&& num::float(g.areas.consumables.len()) < g.areas.limits.consumables.limit;
+	let has_blind_copier_target =
+		g.flow.state == State::BlindSelect && (has_burglar || want_cart || has_certificate || has_marble);
+	let has_shop_perkeo_target =
+		g.flow.state == State::Shop && has_perkeo && !g.areas.consumables.is_empty();
+
 	if !copiers.is_empty() {
-		match g.flow.state {
-			State::BlindSelect => {
-				let want_cart = has_cartomancer
-					&& num::float(g.areas.consumables.len()) < g.areas.limits.consumables.limit;
-				if has_burglar || want_cart || has_marble {
-					for &ci in &copiers {
-						let ok = match resolve_copy_target(jokers, ci) {
-							Some(Joker::Burglar) => true,
-							Some(Joker::Cartomancer) => want_cart && !has_burglar,
-							Some(Joker::Marble) => !has_burglar && !want_cart,
-							_ => false,
-						};
-						if !ok {
-							return 1.0;
-						}
-					}
+		if has_blind_copier_target {
+			for &ci in &copiers {
+				let ok = match resolve_copy_target(jokers, ci) {
+					Some(Joker::Burglar) => true,
+					Some(Joker::Cartomancer) => want_cart && !has_burglar,
+					Some(Joker::Certificate) => !has_burglar && !want_cart,
+					Some(Joker::Marble) => !has_burglar && !want_cart && !has_certificate,
+					_ => false,
+				};
+				if !ok {
+					return 1.0;
 				}
 			}
-			State::Shop => {
-				if has_perkeo && !g.areas.consumables.is_empty() {
-					for &ci in &copiers {
-						if resolve_copy_target(jokers, ci) != Some(Joker::Perkeo) {
-							return 1.0;
-						}
-					}
+		} else if has_shop_perkeo_target {
+			for &ci in &copiers {
+				if resolve_copy_target(jokers, ci) != Some(Joker::Perkeo) {
+					return 1.0;
 				}
 			}
-			_ => {}
+		} else if has_scoring_mul && !brainstorms.is_empty() {
+			let lead_ed = jokers[0].core.edition;
+			let lead_is_ed_scoring = matches!(lead_ed, Some(Edition::Polychrome | Edition::Holo));
+			for &bi in &brainstorms {
+				let target_is_scoring = match resolve_copy_target(jokers, bi) {
+					Some(t) => order_role(t).mult.is_some() || lead_is_ed_scoring,
+					None => false,
+				};
+				if !target_is_scoring {
+					return 1.0;
+				}
+			}
 		}
 	}
 	0.0
@@ -381,7 +402,27 @@ fn est_econ_joker_ev(g: &Game, c: &crate::card::Card, _hide_face_down: bool) -> 
 pub(super) fn write_shop_econ(g: &Game, hide_face_down: bool, out: &mut [f32]) {
 	out[..SHOP_ECON_TOTAL_F].fill(0.0);
 	let in_macro = matches!(g.flow.state, State::Shop | State::BlindSelect) || g.pack.open.is_some();
-	if !in_macro || (hide_face_down && g.areas.jokers.iter().any(|j| j.core.face_down)) {
+	if !in_macro {
+		if g.flow.state == State::SelectingHand
+			&& g.blind.is_boss()
+			&& !g.blind.disabled
+			&& !(hide_face_down && g.areas.jokers.iter().any(|j| j.core.face_down))
+		{
+			let joker_off = SHOP_ECON_CTX_F
+				+ MAX_SHOP * SHOP_ECON_ITEM_F
+				+ MAX_BOOST * BOOSTER_ECON_F;
+			let joker_out = &mut out[joker_off..SHOP_ECON_TOTAL_F];
+			for (i, j) in g.areas.jokers.iter().take(MAX_JOKERS).enumerate() {
+				if !j.core.debuff && !j.ab.eternal() && j.is_joker(Joker::Luchador) {
+					let row = &mut joker_out[i * JOKER_ECON_F..(i + 1) * JOKER_ECON_F];
+					row[0] = 1.0;
+					row[3] = 1.0;
+				}
+			}
+		}
+		return;
+	}
+	if hide_face_down && g.areas.jokers.iter().any(|j| j.core.face_down) {
 		return;
 	}
 
@@ -794,5 +835,61 @@ mod tests {
 		let info_swap = env_b.step_select(ACT_REORDER_JOKERS as i32, &[1, 0]);
 		assert_eq!(info_swap.illegal, 0);
 		assert_eq!(info_swap.reorder_unneeded, 0, "actual swap [1, 0] with Blueprint -> unneeded=0");
+	}
+
+	#[test]
+	fn certificate_copier_and_brainstorm_scoring_suboptimal_checks() {
+		let mut gs = shop_game();
+		gs.areas.jokers.clear();
+		gs.inject(Inject::joker(Joker::Blueprint));
+		gs.inject(Inject::joker(Joker::Joker));
+		gs.inject(Inject::joker(Joker::Certificate));
+		gs.step(Action::EndShop).expect("enter blind select");
+		assert_eq!(super::structural_order_suboptimal(&gs), 1.0, "Blueprint not copying Certificate at BlindSelect");
+
+		// Move Blueprint immediately left of Certificate.
+		gs.areas.jokers.swap(0, 1);
+		assert_eq!(super::structural_order_suboptimal(&gs), 0.0, "Blueprint copying Certificate at BlindSelect");
+
+		// Brainstorm copying non-scoring Joker while Cavendish exists elsewhere.
+		gs.areas.jokers.clear();
+		gs.inject(Inject::joker(Joker::Golden));
+		gs.inject(Inject::joker(Joker::Cavendish));
+		gs.inject(Inject::joker(Joker::Brainstorm));
+		assert_eq!(super::structural_order_suboptimal(&gs), 1.0, "Brainstorm copying Golden instead of Cavendish");
+		gs.areas.jokers.swap(0, 1);
+		assert_eq!(super::structural_order_suboptimal(&gs), 0.0, "Brainstorm copying Cavendish");
+	}
+
+	#[test]
+	fn luchador_active_boss_indicator_in_selecting_hand() {
+		let mut g = Game::new_run("LUCH001", Back::Red, Stake::Gold);
+		g.inject(Inject::joker(Joker::Joker));
+		g.inject(Inject::joker(Joker::Luchador));
+		// Skip Small and Big to reach the Boss Blind.
+		g.step(Action::SkipBlind).expect("skip small");
+		g.step(Action::SkipBlind).expect("skip big");
+		g.step(Action::SelectBlind).expect("select boss");
+		assert_eq!(g.flow.state, State::SelectingHand);
+		assert!(g.blind.is_boss() && !g.blind.disabled);
+
+		let mut out = [0.0f32; super::SHOP_ECON_TOTAL_F];
+		super::write_shop_econ(&g, true, &mut out);
+		assert!(out[..super::SHOP_ECON_CTX_F].iter().all(|&v| v == 0.0), "shop_econ_ctx stays zero");
+		assert!(out[88..92].iter().all(|&v| v == 0.0), "non-Luchador slot stays zero");
+		assert_eq!(&out[92..96], &[1.0, 0.0, 0.0, 1.0], "Luchador signals active boss sell");
+
+		// Once boss is disabled, indicator clears to exact zeros.
+		g.blind.disabled = true;
+		super::write_shop_econ(&g, true, &mut out);
+		assert!(out.iter().all(|&v| v == 0.0), "disabled boss clears Luchador indicator");
+
+		// On a non-boss blind, indicator stays exact zeros.
+		let mut g_sm = Game::new_run("LUCH002", Back::Red, Stake::Gold);
+		g_sm.inject(Inject::joker(Joker::Luchador));
+		g_sm.step(Action::SelectBlind).expect("select small");
+		assert!(!g_sm.blind.is_boss());
+		super::write_shop_econ(&g_sm, true, &mut out);
+		assert!(out.iter().all(|&v| v == 0.0), "non-boss blind leaves Luchador indicator zero");
 	}
 }
