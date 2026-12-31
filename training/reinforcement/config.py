@@ -182,6 +182,7 @@ class RLConfig:
     pwin_mode: bool = False          # Phase 3 convenience preset (P(win) objective + transition guardrails)
     reorder_mask: bool = True
     joker_filters: bool = False
+    joker_filter_direct: bool = False
     disable_softlocks: bool = True
     obs_hide_face_down: bool = True
 
@@ -304,6 +305,10 @@ class RLConfig:
     unblock_joker_filters_prob: float = 0.0
     rc_skip_gate: bool = False
     skip_explore_prob: float = 0.0
+    # Temporary annealed mechanic shaping bonuses (applied after dyn_reward, strictly capped inside hl_gauss_pwin)
+    mech_bonus_coef: float = 0.0
+    mech_bonus_anneal_updates: int = 2500
+    mech_bonus_ep_cap: float = 0.03
 
     bf16: bool = True
     len_buckets: int = 4
@@ -363,6 +368,15 @@ class RLConfig:
             return float(self.ent_target)
         t = min(1.0, max(0.0, float(update) / float(self.ent_target_anneal_updates)))
         return float(self.ent_target + t * (self.ent_target_end - self.ent_target))
+
+    def mech_bonus_at(self, update: int) -> float:
+        """Linearly anneals `mech_bonus_coef` toward 0.0 over `mech_bonus_anneal_updates`."""
+        if self.mech_bonus_coef <= 0.0:
+            return 0.0
+        if self.mech_bonus_anneal_updates <= 0:
+            return float(self.mech_bonus_coef)
+        t = min(1.0, max(0.0, float(update) / float(self.mech_bonus_anneal_updates)))
+        return max(0.0, float(self.mech_bonus_coef * (1.0 - t)))
 
     def uses_dynamic_reward_shaping(self) -> bool:
         """True when Python scales Rust blind rewards dynamically mid-run (`reward_blind -> reward_blind_end`)."""

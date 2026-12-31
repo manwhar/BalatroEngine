@@ -30,9 +30,12 @@ JF_JOKERS: tuple[str, ...] = (
     "j_sixth_sense",
     "j_square",
     "j_obelisk",
-    "j_wee",
-    "j_hit_the_road",
+    "j_ride_the_bus",
+    "j_blackboard",
+    "j_trousers",
+    "j_card_sharp",
 )
+JOKER_FRONT_IDS = [ACTIONS.index(f"JOKER_FRONT_{i}") for i in range(16)]
 SKIP_PACK_ID = ACTIONS.index("SKIP_PACK")
 OPEN_IDS = [ACTIONS.index(f"OPEN_{i}") for i in range(4)]
 SELL_JOKER_IDS = [ACTIONS.index(f"SELL_JOKER_{i}") for i in range(20)]
@@ -62,6 +65,7 @@ def probe_checkpoint(
     net = build_policy(groups, dev, weights=weights, compile_model=False)
     model = net.model.eval()
     use_jf = bool(getattr(model, "joker_filters", False))
+    use_jfd = bool(getattr(model, "joker_filter_direct", False))
     env = BalatroEnv(reorder_mask=True, joker_filters=use_jf, obs_hide_face_down=True, disable_softlocks=True)
 
     # Deduplicate pool rows deterministically so upsampled rows aren't double-counted.
@@ -104,21 +108,30 @@ def probe_checkpoint(
                         continue
                     x = torch.from_numpy(_flat_obs(obs, groups)).unsqueeze(0).to(dev)
                     mask = torch.from_numpy(msk_np).unsqueeze(0).to(dev)
-                    if bool((mask & model.jmove_mask).any().item()):
+                    if bool((mask & model.jfront_mask).any().item()):
                         out = model(x, extra=True)
                         ro = out[3][:, 0]
-                        g_val = float(model.jmove_gate(ro).item())
                         lp, _ = model.action_dist(out[0], ro, mask)
-                        p_jf = float(lp[0, model.jmove_mask].exp().sum().item())
                         greedy_a = int(lp[0].argmax().item())
-                        is_greedy_jf = bool(model.jmove_mask[greedy_a].item())
-                        # Count 10 Bernoulli draws from p_jf as fast stochastic activation check
-                        n_s = int(rng.binomial(10, min(1.0, max(0.0, p_jf))))
+                        g_shared = float(model.jmove_gate(ro).item())
                         for jk in need_jks:
+                            # Probe the exact slot(s) holding `jk` so co-occurring jokers never blur stats.
+                            jk_aids = [
+                                JOKER_FRONT_IDS[j_i]
+                                for j_i, j_key in enumerate(jks)
+                                if j_key == jk and j_i < len(JOKER_FRONT_IDS) and msk_np[JOKER_FRONT_IDS[j_i]]
+                            ]
+                            if not jk_aids:
+                                continue
+                            aid0 = jk_aids[0]
+                            p_jf_k = float(sum(lp[0, aid].exp().item() for aid in jk_aids))
+                            g_val = float(out[0][0, aid0].item()) if use_jfd else g_shared
+                            is_greedy_jf = greedy_a in jk_aids
+                            n_s = int(rng.binomial(10, min(1.0, max(0.0, p_jf_k))))
                             s = jf_stats[jk]
                             s["n"] += 1
                             s["gate"].append(g_val)
-                            s["p_jf"].append(p_jf)
+                            s["p_jf"].append(p_jf_k)
                             s["greedy_jf"] += int(is_greedy_jf)
                             s["sample_jf"] += n_s
                             s["n_sample_trials"] += 10
@@ -194,6 +207,7 @@ def probe_checkpoint(
     return {
         "weights": str(weights),
         "joker_filters": use_jf,
+        "joker_filter_direct": use_jfd,
         "rc_skip_gate": rc_skip_gate_on,
         "overall_jf": {
             "n_obs": len(all_p_jf),
@@ -221,11 +235,12 @@ def probe_checkpoint(
 
 def _print_summary(res: dict[str, Any]) -> None:
     oj = res["overall_jf"]
-    print(f"\n[Probe] {res['weights']} | jf={res['joker_filters']} rc_skip_gate={res['rc_skip_gate']}")
-    print(f"  Overall TRIGGER_JOKER (n={oj['n_obs']}): gate={oj['gate_mean']:.3f}  p_mean={oj['p_jf_mean']:.5f}  p_med={oj['p_jf_median']:.5f}")
+    gate_lbl = "logit" if res.get("joker_filter_direct") else "gate"
+    print(f"\n[Probe] {res['weights']} | jf={res['joker_filters']} direct={res.get('joker_filter_direct', False)} rc_skip_gate={res['rc_skip_gate']}")
+    print(f"  Overall TRIGGER_JOKER (n={oj['n_obs']}): {gate_lbl}={oj['gate_mean']:.3f}  p_mean={oj['p_jf_mean']:.5f}  p_med={oj['p_jf_median']:.5f}")
     for jk, s in res["joker_filters_by_joker"].items():
         print(
-            f"    {jk:<16s} n={s['n']:>2d} | gate={s['gate_mean']:>6.2f} | "
+            f"    {jk:<16s} n={s['n']:>2d} | {gate_lbl}={s['gate_mean']:>6.2f} | "
             f"p_mean={s['p_jf_mean']:.5f} p_med={s['p_jf_median']:.5f} | "
             f"greedy={s['greedy_rate']*100:5.1f}% samp={s['sample_rate']*100:5.1f}%"
         )

@@ -69,6 +69,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         deck_seal_tokens=(True if cfg.deck_seal_tokens else None),
         ent_enc=(cfg.ent_enc if cfg.ent_enc != "id" else None),
         joker_filters=(True if cfg.joker_filters else None),
+        joker_filter_direct=(True if cfg.joker_filter_direct else None),
         rc_skip_gate=(True if cfg.rc_skip_gate else None),
         weights=init_weights,
         len_buckets=cfg.len_buckets,
@@ -102,14 +103,17 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             device,
             len_buckets=cfg.len_buckets,
             multi_glob_tokens=(True if cfg.multi_glob_tokens else None),
+            joker_filters=(True if cfg.joker_filters else None),
+            joker_filter_direct=(True if cfg.joker_filter_direct else None),
             rc_skip_gate=(True if cfg.rc_skip_gate else None),
             compile_model=cfg.compile_model,
             compile_mode=cfg.compile_mode,
         )
-        if cfg.unblock_skip_prob > 0.0 and resumed_payload is None:
+        anchor_is_fresh = Path(anchor_path).resolve() != ckpt_path.resolve()
+        if cfg.unblock_skip_prob > 0.0 and anchor_is_fresh:
             unblock_skip_blind(anchor.model, cfg.unblock_skip_prob)
             unblock_reroll_boss(anchor.model, min(0.05, cfg.unblock_skip_prob))
-        if cfg.unblock_joker_filters_prob > 0.0 and resumed_payload is None:
+        if cfg.unblock_joker_filters_prob > 0.0 and anchor_is_fresh:
             unblock_joker_filters(anchor.model, cfg.unblock_joker_filters_prob)
         print(
             f"[RL:{cfg.name}] Loaded frozen anchor policy from {anchor_path} "
@@ -266,7 +270,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         )
         env = env_a
         curriculum = cur_a
-        print(f"[RL:{cfg.name}] Async double-buffered collector ON (2x{e_half} envs, threads={cfg.env_threads}, compile_mode={cfg.compile_mode})", flush=True)
+        print(f"[RL:{cfg.name}] Async double-buffered collector ON (2x{e_half} envs, threads={async_threads}, compile_mode={cfg.compile_mode})", flush=True)
     else:
         env = BalatroVecEnv(
             cfg.num_envs,
@@ -385,6 +389,8 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             unneeded_reorder_penalty=cfg.unneeded_reorder_penalty,
             lethal_generic_play_penalty=cfg.lethal_generic_play_penalty,
             skip_explore_prob=cfg.skip_explore_prob,
+            mech_bonus_coef=cfg.mech_bonus_at(start_update),
+            mech_bonus_ep_cap=cfg.mech_bonus_ep_cap,
         )
         async_collector.reset()
         batch_steps = cfg.num_envs * cfg.num_steps
@@ -405,6 +411,8 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             unneeded_reorder_penalty=cfg.unneeded_reorder_penalty,
             lethal_generic_play_penalty=cfg.lethal_generic_play_penalty,
             skip_explore_prob=cfg.skip_explore_prob,
+            mech_bonus_coef=cfg.mech_bonus_at(start_update),
+            mech_bonus_ep_cap=cfg.mech_bonus_ep_cap,
             combat_solver=cfg.combat_solver,
             full_combat=cfg.full_combat,
             fast_guard=cfg.fast_guard,
@@ -442,6 +450,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             t0 = time.perf_counter()
             curriculum.set_start_frac(cfg.start_frac_at(update - 1))
             r_blind_now = cfg.reward_blind_at(update - 1)
+            mech_bonus_now = cfg.mech_bonus_at(update - 1)
             lr_now = trainer.begin_update(update - 1, total_steps)
 
             if crn_collector is not None:
@@ -453,6 +462,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             elif async_collector is not None:
                 async_collector.set_start_frac(cfg.start_frac_at(update - 1))
                 async_collector.set_reward_blind(r_blind_now)
+                async_collector.set_mech_bonus(mech_bonus_now)
                 roll = async_collector.collect(trainer.buffer, cfg.num_steps, update)  # type: ignore[arg-type]
                 step_inc = batch_steps
                 total_steps += step_inc
@@ -460,6 +470,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             else:
                 assert collector is not None
                 collector.set_reward_blind(r_blind_now)
+                collector.set_mech_bonus(mech_bonus_now)
                 roll = collector.collect(trainer.buffer, cfg.num_steps, update)  # type: ignore[arg-type]
                 step_inc = batch_steps
                 total_steps += step_inc
@@ -507,6 +518,13 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                 "pool_b_games": roll.get("pool_b_games", 0.0),
                 "solver_override_share": roll.get("solver_override_share", 0.0),
                 "actor_active_share": roll.get("actor_active_share", 1.0),
+                "mech_bonus_coef": mech_bonus_now,
+                "mech_bonus_mean": roll.get("mech_bonus_mean", 0.0),
+                "mech_dna": roll.get("mech_dna", 0.0),
+                "mech_rc": roll.get("mech_rc", 0.0),
+                "mech_dag": roll.get("mech_dag", 0.0),
+                "mech_trd": roll.get("mech_trd", 0.0),
+                "mech_six": roll.get("mech_six", 0.0),
             }
 
             if cfg.eval_episodes > 0 and cfg.eval_every > 0 and (update % cfg.eval_every == 0 or update == max_updates):
@@ -814,6 +832,10 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--share-start", type=int, default=0)
     p.add_argument("--no-reorder-mask", action="store_true", help="Disable static joker reorder masking.")
     p.add_argument("--joker-filters", action="store_true", help="Enable zero-cost TRIGGER_JOKER play/discard filters.")
+    p.add_argument("--joker-filter-direct", action="store_true", help="Replace global jmove_gate with per-joker lse_other-centered direct logits (requires --joker-filters).")
+    p.add_argument("--mech-bonus-coef", type=float, default=0.0, help="Temporary per-trigger mechanic shaping bonus (e.g. 0.005, annealed to 0).")
+    p.add_argument("--mech-bonus-anneal-updates", type=int, default=2500, help="Updates to linearly anneal --mech-bonus-coef to 0.0.")
+    p.add_argument("--mech-bonus-ep-cap", type=float, default=0.03, help="Hard per-episode cap on total mechanic shaping bonus (<=0.03 keeps hl_gauss_pwin unclipped).")
     p.add_argument("--save-every", type=int, default=50)
     p.add_argument("--eval-every", type=int, default=100)
     p.add_argument("--eval-episodes", type=int, default=300)
@@ -947,6 +969,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         pwin_mode=bool(ns.pwin_mode),
         reorder_mask=not ns.no_reorder_mask,
         joker_filters=bool(ns.joker_filters),
+        joker_filter_direct=bool(ns.joker_filter_direct and ns.joker_filters),
         total_steps=ns.total_steps,
         epochs=ns.epochs,
         minibatch_size=ns.minibatch_size,
@@ -977,6 +1000,9 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         unblock_joker_filters_prob=ns.unblock_joker_filters_prob,
         rc_skip_gate=bool(ns.rc_skip_gate),
         skip_explore_prob=ns.skip_explore_prob,
+        mech_bonus_coef=float(ns.mech_bonus_coef),
+        mech_bonus_anneal_updates=int(ns.mech_bonus_anneal_updates),
+        mech_bonus_ep_cap=float(ns.mech_bonus_ep_cap),
         vf_coef=ns.vf_coef,
         critic_type=critic_type,
         critic_folds=int(ns.critic_folds),

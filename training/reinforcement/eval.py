@@ -74,6 +74,7 @@ def run_eval_episodes(
     combat_weights: bool = False,
     combat_net: Any | None = None,
     combat_ante_max: int = 0,
+    deck_nets: dict[str, Any] | None = None,
     progress: bool = True,
 ) -> EvalResult:
     """Runs `episodes` complete games across `decks` at `stake` in parallel `BalatroVecEnv`."""
@@ -84,6 +85,13 @@ def run_eval_episodes(
         decks_list = list(decks)
     n_envs = int(num_envs if num_envs is not None else min(max(len(decks_list), episodes), 256))
     use_jf = bool(getattr(net.model, "joker_filters", False) if joker_filters is None else joker_filters)
+    if deck_nets and joker_filters is None:
+        for dk_k, dn in deck_nets.items():
+            if dk_k in decks_list and bool(getattr(dn.model, "joker_filters", False)) != use_jf:
+                raise ValueError(
+                    f"Deck specialist {dk_k!r} has joker_filters={getattr(dn.model, 'joker_filters', False)} "
+                    f"which mismatches default model joker_filters={use_jf}; pass --joker-filters explicitly or align checkpoints."
+                )
     vec = BalatroVecEnv(
         n_envs,
         deck=decks_list[0],
@@ -107,6 +115,24 @@ def run_eval_episodes(
     model = net.model
     was_training = model.training
     model.eval()
+    # Precompute deck-routed slot groups when specialist models are supplied (`--deck-weights`).
+    routed_groups: list[tuple[Any, np.ndarray, torch.Tensor]] = []
+    routed_was_training: list[tuple[Any, bool]] = []
+    if deck_nets:
+        by_id: dict[int, tuple[Any, list[int]]] = {}
+        for i, d in enumerate(env_decks):
+            snet = deck_nets.get(d, net)
+            sid = id(snet)
+            if sid not in by_id:
+                by_id[sid] = (snet, [])
+            by_id[sid][1].append(i)
+        if len(by_id) > 1 or next(iter(by_id.values()))[0] is not net:
+            for snet, idxs in by_id.values():
+                if snet is not net:
+                    routed_was_training.append((snet.model, snet.model.training))
+                    snet.model.eval()
+                idx_np = np.asarray(idxs, dtype=np.int64)
+                routed_groups.append((snet, idx_np, torch.from_numpy(idx_np).to(device)))
     gmap = dict(getattr(model, "g", {}))
     use_amp = bool(amp and device.type == "cuda")
 
@@ -177,7 +203,24 @@ def run_eval_episodes(
             hctx_t = torch.from_numpy(info["hand_ctx"]).to(device)
 
             cm_target = combat_net if combat_net is not None else (net if getattr(model, "combat_scorer", None) is not None else None)
-            if cm_target is not None and "scalars" in gmap:
+            if routed_groups:
+                bsz_ev = obs_t.shape[0]
+                a = torch.zeros(bsz_ev, dtype=torch.long, device=device)
+                pk = torch.full((bsz_ev, 5), -1, dtype=torch.long, device=device)
+                for snet, idx_np, idx_t in routed_groups:
+                    s_a, _, _, s_pk, _, _ = snet.model.act(
+                        obs_t.index_select(0, idx_t),
+                        mask_t.index_select(0, idx_t),
+                        spec_t.index_select(0, idx_t),
+                        hctx_t.index_select(0, idx_t),
+                        info["hand_ctx"][idx_np],
+                        amp=use_amp,
+                        pick_fn=snet.pick_roll,
+                        greedy=greedy,
+                    )
+                    a[idx_t] = s_a
+                    pk[idx_t] = s_pk
+            elif cm_target is not None and "scalars" in gmap:
                 sc_off_ev = gmap["scalars"][0]
                 is_sh_ev = np.argmax(vec.obs_buffer[:, sc_off_ev : sc_off_ev + 10], axis=1) == 1
                 if combat_ante_max > 0:
@@ -309,6 +352,9 @@ def run_eval_episodes(
         vec.close()
         if was_training:
             model.train()
+        for r_mod, r_was in routed_was_training:
+            if r_was:
+                r_mod.train()
 
     wins = int(sum(v["wins"] for v in deck_stats.values()))
     games = int(sum(v["games"] for v in deck_stats.values()))
@@ -372,6 +418,7 @@ def evaluate_policy(
     combat_weights: bool = False,
     combat_net: Any | None = None,
     combat_ante_max: int = 0,
+    deck_nets: dict[str, Any] | None = None,
     include_sampled: bool = True,
 ) -> dict[str, Any]:
     """Evaluates greedy (and optionally sampled) Gold-Stake performance across `decks`."""
@@ -394,6 +441,7 @@ def evaluate_policy(
         combat_weights=combat_weights,
         combat_net=combat_net,
         combat_ante_max=combat_ante_max,
+        deck_nets=deck_nets,
     )
     out: dict[str, Any] = {
         "greedy_win": greedy_res.win_rate,
@@ -420,11 +468,15 @@ def evaluate_policy(
             seed=seed + 50_000,
             amp=amp,
             reorder_mask=reorder_mask,
+            joker_filters=joker_filters,
             tactical_assist=tactical_assist,
             combat_solver=combat_solver,
             full_combat=full_combat,
             fast_guard=fast_guard,
             combat_weights=combat_weights,
+            combat_net=combat_net,
+            combat_ante_max=combat_ante_max,
+            deck_nets=deck_nets,
         )
         out["sampled_win"] = samp_res.win_rate
         out["sampled_ci"] = (samp_res.ci_low, samp_res.ci_high)
@@ -950,6 +1002,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--episodes", type=int, default=300, help="Episodes per mode (or per stake with --all-stakes).")
     p.add_argument("--stake", type=int, default=8, help="Balatro stake 1..8 (8 = Gold).")
     p.add_argument("--decks", default="", help="Optional comma-separated deck filter (e.g. b_black,b_nebula).")
+    p.add_argument("--deck-weights", default="", help="Optional deck-routed specialist map: 'b_black=path1.pt,b_plasma=path2.pt'.")
     p.add_argument("--all-stakes", action="store_true", help="Evaluate greedy performance across all 8 stakes (White..Gold).")
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--seed", type=int, default=200_000)
@@ -1041,6 +1094,38 @@ def main(argv: list[str] | None = None) -> None:
         if args.combat_weights_path
         else None
     )
+    deck_nets: dict[str, Any] | None = None
+    if str(args.deck_weights).strip():
+        deck_nets = {}
+        loaded_by_path: dict[str, Any] = {}
+        for item in str(args.deck_weights).split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if "=" not in item:
+                raise ValueError(f"Expected 'deck=path' in --deck-weights, got {item!r}")
+            dk_name, dk_path = (x.strip() for x in item.split("=", 1))
+            if dk_name not in DECKS:
+                raise ValueError(f"Unknown deck {dk_name!r} in --deck-weights")
+            if dk_path not in loaded_by_path:
+                loaded_by_path[dk_path] = build_policy(
+                    groups,
+                    dev,
+                    weights=dk_path,
+                    len_buckets=4,
+                    joker_filters=(True if args.joker_filters else None),
+                    compile_model=bool(args.compile),
+                )
+            deck_nets[dk_name] = loaded_by_path[dk_path]
+        if args.all_stakes:
+            raise ValueError("--deck-weights is not supported with --all-stakes.")
+        if args.combat_weights_path:
+            raise ValueError("--deck-weights cannot be combined with --combat-weights-path.")
+        if args.search or args.search_shop or args.shop_beam or args.search_batched or args.macro_vine_search or args.combat_vine_search:
+            raise ValueError("--deck-weights is only supported for greedy/sampled policy eval (not search).")
+        if args.combat_weights:
+            print("[Eval WARNING] --combat-weights uses the base model's critic for CombatEconWeights across all slots.", flush=True)
+        print(f"[Eval] Deck-routed specialists active: {sorted(deck_nets.keys())}", flush=True)
     if args.all_stakes:
         ares = evaluate_all_stakes(
             net,
@@ -1112,6 +1197,7 @@ def main(argv: list[str] | None = None) -> None:
         combat_weights=args.combat_weights,
         combat_net=combat_net,
         combat_ante_max=int(args.combat_ante_max),
+        deck_nets=deck_nets,
         include_sampled=not args.greedy_only,
     )
     lo, hi = res["greedy_ci"]
@@ -1166,6 +1252,7 @@ def main(argv: list[str] | None = None) -> None:
             dev,
             episodes=args.episodes,
             stake=args.stake,
+            decks=eval_decks,
             seed=args.seed,
             gate=args.search_gate,
             final=args.search_final,
@@ -1193,7 +1280,7 @@ def main(argv: list[str] | None = None) -> None:
             risk_gate=not args.no_risk_gate,
             search_rounds=not args.no_search_rounds,
             gumbel_m=args.search_m,
-            batched=args.search_batched or args.shop_beam or args.search_shop,
+            batched=args.search_batched or args.shop_beam or args.search_shop or args.macro_vine_search or args.combat_vine_search,
             batch_games=args.search_batch_games,
             reorder_mask=args.reorder_mask,
             threads=args.threads,

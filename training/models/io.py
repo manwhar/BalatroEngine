@@ -66,6 +66,7 @@ def model_config(
     emb_fix: bool = False,
     ent_enc: str = "id",
     joker_filters: bool = False,
+    joker_filter_direct: bool = False,
     rc_skip_gate: bool = False,
 ) -> dict[str, Any]:
     """Returns canonical model config dict stored alongside checkpoints."""
@@ -88,6 +89,7 @@ def model_config(
         "emb_fix": bool(emb_fix),
         "ent_enc": str(ent_enc or "id"),
         "joker_filters": bool(joker_filters),
+        "joker_filter_direct": bool(joker_filter_direct and joker_filters),
         "rc_skip_gate": bool(rc_skip_gate),
     }
 
@@ -111,6 +113,7 @@ def make_policy_from_config(mc: dict[str, Any], groups) -> Policy:
         emb_fix=bool(mc.get("emb_fix", False)),
         ent_enc=str(mc.get("ent_enc", "id")),
         joker_filters=bool(mc.get("joker_filters", False)),
+        joker_filter_direct=bool(mc.get("joker_filter_direct", False)),
         rc_skip_gate=bool(mc.get("rc_skip_gate", False)),
     )
 
@@ -155,7 +158,7 @@ def unblock_reroll_boss(model: Policy, target_prob: float = 0.05) -> None:
 
 
 def unblock_joker_filters(model: Policy, target_prob: float = 0.08) -> None:
-    """Re-initializes `jmove_gate` and `verb_head[JOKER_FRONT_]` so `TRIGGER_JOKER` samples at `target_prob`."""
+    """Re-initializes `TRIGGER_JOKER` priors (`verb_head[JOKER_FRONT_]` or legacy `jmove_gate`) to `target_prob`."""
     p = float(target_prob)
     if not (0.0 < p < 0.5):
         raise ValueError(f"target_prob must lie in (0.0, 0.5), got {target_prob!r}")
@@ -164,11 +167,16 @@ def unblock_joker_filters(model: Policy, target_prob: float = 0.08) -> None:
     offset = math.log(p / (1.0 - p))
     jf_v = next(i for i, (pref, _) in enumerate(VERBS) if pref == "JOKER_FRONT_")
     with torch.no_grad():
-        model.jmove_gate.weight.zero_()
-        model.jmove_gate.bias.fill_(offset)
-        model.verb_head.weight[jf_v].zero_()
-        if model.verb_head.bias is not None:
-            model.verb_head.bias[jf_v].zero_()
+        if getattr(model, "joker_filter_direct", False):
+            model.verb_head.weight[jf_v].zero_()
+            if model.verb_head.bias is not None:
+                model.verb_head.bias[jf_v].fill_(offset)
+        else:
+            model.jmove_gate.weight.zero_()
+            model.jmove_gate.bias.fill_(offset)
+            model.verb_head.weight[jf_v].zero_()
+            if model.verb_head.bias is not None:
+                model.verb_head.bias[jf_v].zero_()
 
 
 def copy_text_embeddings(
@@ -237,6 +245,7 @@ def load_checkpoint(
     emb_fix: bool | None = None,
     ent_enc: str | None = None,
     joker_filters: bool | None = None,
+    joker_filter_direct: bool | None = None,
     rc_skip_gate: bool | None = None,
 ) -> tuple[Policy, dict[str, Any], dict[str, Any]]:
     """Loads `Policy`, model config, and raw checkpoint payload from a `.pt` file or run dir.
@@ -311,6 +320,11 @@ def load_checkpoint(
         mc["joker_filters"] = bool(joker_filters)
     else:
         mc.setdefault("joker_filters", src_jf)
+    src_jfd = bool(mc.get("joker_filter_direct", False))
+    if joker_filter_direct is not None:
+        mc["joker_filter_direct"] = bool(joker_filter_direct and mc["joker_filters"])
+    else:
+        mc["joker_filter_direct"] = bool(src_jfd and mc["joker_filters"])
     src_rcg = bool(mc.get("rc_skip_gate", False))
     if rc_skip_gate is not None:
         mc["rc_skip_gate"] = bool(rc_skip_gate)
@@ -387,6 +401,8 @@ def load_checkpoint(
         "combat_scorer.",
         "center_enc.",
         "rc_skip_gate.",
+        "seal_tok_proj.",
+        "seal_tok_emb.",
     )
     bad_missing = [
         k
@@ -396,8 +412,18 @@ def load_checkpoint(
     ]
     if bad_missing:
         raise RuntimeError(f"Unexpected missing keys loading {p}: {bad_missing}")
-    if (not src_jf) and bool(mc.get("joker_filters", False)):
-        jf_v = next(i for i, (pref, _) in enumerate(VERBS) if pref == "JOKER_FRONT_")
+    jf_v = next(i for i, (pref, _) in enumerate(VERBS) if pref == "JOKER_FRONT_")
+    if (not src_jfd) and bool(mc.get("joker_filter_direct", False)):
+        with torch.no_grad():
+            model.verb_head.weight[jf_v].zero_()
+            if model.verb_head.bias is not None:
+                model.verb_head.bias[jf_v].fill_(-3.5)
+        print(
+            f"[Checkpoint] Migrated joker_filter_direct=False -> True on {p.name} "
+            f"(verb_head[{jf_v}].weight=0, bias=-3.5, jmove_gate frozen)",
+            flush=True,
+        )
+    elif (not src_jf) and bool(mc.get("joker_filters", False)):
         with torch.no_grad():
             model.jmove_gate.weight.zero_()
             model.jmove_gate.bias.fill_(-3.0)
@@ -451,6 +477,7 @@ def build_policy(
     emb_fix: bool | None = None,
     ent_enc: str | None = None,
     joker_filters: bool | None = None,
+    joker_filter_direct: bool | None = None,
     rc_skip_gate: bool | None = None,
     embed_from: str | Path | None = None,
     weights: str | Path | None = None,
@@ -477,6 +504,7 @@ def build_policy(
             emb_fix=emb_fix,
             ent_enc=ent_enc,
             joker_filters=joker_filters,
+            joker_filter_direct=joker_filter_direct,
             rc_skip_gate=rc_skip_gate,
         )
         emb: list[nn.Parameter] = [
@@ -502,6 +530,7 @@ def build_policy(
             emb_fix=bool(emb_fix) if emb_fix is not None else False,
             ent_enc=str(ent_enc or "id"),
             joker_filters=bool(joker_filters) if joker_filters is not None else False,
+            joker_filter_direct=bool(joker_filter_direct) if joker_filter_direct is not None else False,
             rc_skip_gate=bool(rc_skip_gate) if rc_skip_gate is not None else False,
         )
         model = make_policy_from_config(mc, groups).to(device)

@@ -396,6 +396,7 @@ def _collect_search_games(
     batch_iter = 0
 
     try:
+        use_jf = bool(getattr(engine.model, "joker_filters", False))
         for s in range(n_conc):
             dk, st = sample_combo()
             ev = BalatroEnv(
@@ -404,6 +405,7 @@ def _collect_search_games(
                 max_steps=cfg.max_steps_per_game,
                 endless_ante=8,
                 reorder_mask=cfg.reorder_mask,
+                joker_filters=use_jf,
                 obs_hide_face_down=cfg.obs_hide_face_down,
                 disable_softlocks=cfg.disable_softlocks,
             )
@@ -779,6 +781,7 @@ def _interleaved_ppo_tune(
         reward_lose=0.0,
         reward_lose_partial=False,
         reorder_mask=ppo_cfg.reorder_mask,
+        joker_filters=bool(getattr(net.model, "joker_filters", False)),
         disable_softlocks=ppo_cfg.disable_softlocks,
         obs_hide_face_down=ppo_cfg.obs_hide_face_down,
         threads=ppo_cfg.env_threads,

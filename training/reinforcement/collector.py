@@ -54,6 +54,7 @@ _STRONG_SKIP_TAG_IDS: frozenset[int] = frozenset(
 _JOKER_FRONT_IDS = np.array(
     [i for i, a in enumerate(ACTIONS) if a.startswith("JOKER_FRONT_")], dtype=np.int32
 )
+_MECH_BIT_CAPS = np.array([5, 5, 5, 5, 3], dtype=np.int32)  # DNA, RedCard, Ceremonial, Trading, SixthSense
 _ACTION_CAT = np.zeros(len(ACTIONS), dtype=np.int32)
 for _aid, _aname in enumerate(ACTIONS):
     if _aname == "PLAY" or _aname.startswith("PLAY_"):
@@ -64,6 +65,44 @@ for _aid, _aname in enumerate(ACTIONS):
         _ACTION_CAT[_aid] = 3
     elif _aname.startswith(("BUY", "REROLL", "END_SHOP", "REDEEM", "OPEN", "PICK", "SKIP_PACK")):
         _ACTION_CAT[_aid] = 4
+
+
+def _apply_mech_bonus(
+    r: np.ndarray,
+    mech_flags: np.ndarray | None,
+    ep_mech_counts: np.ndarray,
+    ep_mech_bonus: np.ndarray,
+    coef: float,
+    ep_cap: float,
+    bit_totals: np.ndarray,
+) -> tuple[np.ndarray, float]:
+    """Adds strictly-capped mechanic bonuses after `dyn_reward` and tracks raw per-bit trigger totals."""
+    if mech_flags is None:
+        return r, 0.0
+    flags = np.asarray(mech_flags, dtype=np.uint8)
+    if not flags.any():
+        return r, 0.0
+    added_sum = 0.0
+    do_pay = coef > 0.0 and ep_cap > 0.0
+    coef_f = np.float32(coef)
+    cap_f = np.float32(ep_cap)
+    for b in range(5):
+        fired = ((flags >> b) & 1) != 0
+        if not fired.any():
+            continue
+        bit_totals[b] += int(fired.sum())
+        if do_pay:
+            elig = fired & (ep_mech_counts[:, b] < _MECH_BIT_CAPS[b])
+            if elig.any():
+                rem = np.maximum(np.float32(0.0), cap_f - ep_mech_bonus)
+                add = np.where(elig, np.minimum(coef_f, rem), np.float32(0.0))
+                paid = add > 0.0
+                if paid.any():
+                    r = (r + add).astype(np.float32)
+                    ep_mech_bonus += add
+                    ep_mech_counts[paid, b] += 1
+                    added_sum += float(add.sum())
+    return r, added_sum
 
 
 class RolloutCollector:
@@ -87,6 +126,8 @@ class RolloutCollector:
         unneeded_reorder_penalty: float = 0.0,
         lethal_generic_play_penalty: float = 0.0,
         skip_explore_prob: float = 0.0,
+        mech_bonus_coef: float = 0.0,
+        mech_bonus_ep_cap: float = 0.03,
         combat_solver: bool = False,
         full_combat: bool = False,
         combat_weights_estimator=None,
@@ -112,6 +153,8 @@ class RolloutCollector:
         self.unneeded_reorder_penalty = float(unneeded_reorder_penalty)
         self.lethal_generic_play_penalty = float(lethal_generic_play_penalty)
         self.skip_explore_prob = float(skip_explore_prob)
+        self.mech_bonus_coef = float(mech_bonus_coef)
+        self.mech_bonus_ep_cap = float(mech_bonus_ep_cap)
         self.combat_solver = bool(combat_solver)
         self.full_combat = bool(full_combat)
         self.combat_weights_estimator = combat_weights_estimator
@@ -143,6 +186,8 @@ class RolloutCollector:
         self.ep_won_seen = np.zeros(env.n, dtype=bool)
         self.ep_blinds = np.zeros(env.n, dtype=np.int32)
         self.ep_ret = np.zeros(env.n, dtype=np.float32)
+        self.ep_mech_bonus = np.zeros(env.n, dtype=np.float32)
+        self.ep_mech_counts = np.zeros((env.n, 5), dtype=np.int32)
         self.completed_blinds: list[int] = []
         self.completed_returns: list[float] = []
         self.o: dict[str, np.ndarray] = {}
@@ -196,6 +241,8 @@ class RolloutCollector:
         self.ep_won_seen.fill(False)
         self.ep_blinds.fill(0)
         self.ep_ret.fill(0.0)
+        self.ep_mech_bonus.fill(0.0)
+        self.ep_mech_counts.fill(0)
         self.inputs = self._build_inputs(self.o, self.info)
         if not bool(torch.isfinite(self.inputs[0]).all().item()):
             self._raise_nonfinite(self.env.obs_buffer, 0)
@@ -208,6 +255,10 @@ class RolloutCollector:
     def set_reward_blind(self, value: float) -> None:
         """Updates blind-beaten reward multiplier for dynamic shaped -> P(win) annealing."""
         self.reward_blind = float(value)
+
+    def set_mech_bonus(self, value: float) -> None:
+        """Updates temporary annealed mechanic shaping bonus coefficient."""
+        self.mech_bonus_coef = float(value)
 
     def collect(self, buf: RolloutBuffer, T: int, update: int) -> dict[str, float]:
         model = self.net.model
@@ -227,6 +278,8 @@ class RolloutCollector:
         total_actions = 0
         solver_overrides = 0
         actor_active_steps = 0
+        mech_bit_totals = np.zeros(5, dtype=np.int64)
+        mech_bonus_sum = 0.0
 
         self.completed_blinds.clear()
         self.completed_returns.clear()
@@ -462,6 +515,16 @@ class RolloutCollector:
                 ).astype(np.float32)
             if lethal_pen_mask is not None:
                 r = (r - np.float32(self.lethal_generic_play_penalty) * lethal_pen_mask).astype(np.float32)
+            r, mb_add = _apply_mech_bonus(
+                r,
+                info.get("mech_flags"),
+                self.ep_mech_counts,
+                self.ep_mech_bonus,
+                self.mech_bonus_coef,
+                self.mech_bonus_ep_cap,
+                mech_bit_totals,
+            )
+            mech_bonus_sum += mb_add
 
             delta_b = np.maximum(0, info["round"] - self.prev_round)
             blinds_step += int(delta_b.sum())
@@ -478,6 +541,8 @@ class RolloutCollector:
                 self.completed_returns.append(float(self.ep_ret[i]))
                 self.ep_blinds[i] = 0
                 self.ep_ret[i] = 0.0
+                self.ep_mech_bonus[i] = 0.0
+                self.ep_mech_counts[i, :] = 0
             buf.store_outcome(t, r, done)
             if buf.track_aux:
                 done_win = done | now_won
@@ -524,6 +589,12 @@ class RolloutCollector:
             "skip_rate": float(skip_blinds / skip_opps) if skip_opps > 0 else 0.0,
             "solver_override_share": float(solver_overrides / denom),
             "actor_active_share": float(actor_active_steps / denom),
+            "mech_bonus_mean": float(mech_bonus_sum / denom),
+            "mech_dna": float(mech_bit_totals[0]),
+            "mech_rc": float(mech_bit_totals[1]),
+            "mech_dag": float(mech_bit_totals[2]),
+            "mech_trd": float(mech_bit_totals[3]),
+            "mech_six": float(mech_bit_totals[4]),
         }
 
 
@@ -552,6 +623,8 @@ class DoubleBufferedRolloutCollector:
         unneeded_reorder_penalty: float = 0.0,
         lethal_generic_play_penalty: float = 0.0,
         skip_explore_prob: float = 0.0,
+        mech_bonus_coef: float = 0.0,
+        mech_bonus_ep_cap: float = 0.03,
     ) -> None:
         self.envs = envs
         self.curricula = curricula
@@ -567,6 +640,8 @@ class DoubleBufferedRolloutCollector:
         self.unneeded_reorder_penalty = float(unneeded_reorder_penalty)
         self.lethal_generic_play_penalty = float(lethal_generic_play_penalty)
         self.skip_explore_prob = float(skip_explore_prob)
+        self.mech_bonus_coef = float(mech_bonus_coef)
+        self.mech_bonus_ep_cap = float(mech_bonus_ep_cap)
         self.n_half = envs[0].n
         assert envs[1].n == self.n_half
         self.slices = (slice(0, self.n_half), slice(self.n_half, 2 * self.n_half))
@@ -600,6 +675,8 @@ class DoubleBufferedRolloutCollector:
         self.ep_won_seen = [np.zeros(self.n_half, dtype=bool) for _ in range(2)]
         self.ep_blinds = [np.zeros(self.n_half, dtype=np.int32) for _ in range(2)]
         self.ep_ret = [np.zeros(self.n_half, dtype=np.float32) for _ in range(2)]
+        self.ep_mech_bonus = [np.zeros(self.n_half, dtype=np.float32) for _ in range(2)]
+        self.ep_mech_counts = [np.zeros((self.n_half, 5), dtype=np.int32) for _ in range(2)]
         self.completed_blinds: list[int] = []
         self.completed_returns: list[float] = []
         self.os: list[dict[str, np.ndarray]] = [{}, {}]
@@ -646,6 +723,8 @@ class DoubleBufferedRolloutCollector:
             self.ep_won_seen[h].fill(False)
             self.ep_blinds[h].fill(0)
             self.ep_ret[h].fill(0.0)
+            self.ep_mech_bonus[h].fill(0.0)
+            self.ep_mech_counts[h].fill(0)
             self.os[h], self.infos[h] = o, info
             self.inputs[h] = self._build_inputs(h, o, info)
         self._last_x = torch.cat([self.inputs[0][0], self.inputs[1][0]], dim=0)
@@ -658,6 +737,9 @@ class DoubleBufferedRolloutCollector:
 
     def set_reward_blind(self, value: float) -> None:
         self.reward_blind = float(value)
+
+    def set_mech_bonus(self, value: float) -> None:
+        self.mech_bonus_coef = float(value)
 
     def set_start_frac(self, value: float) -> None:
         for cur in self.curricula:
@@ -718,6 +800,8 @@ class DoubleBufferedRolloutCollector:
         illegal = dead_ends = softlocks = reorder_unneeded = 0
         lethal_generic_misses = skip_blinds = skip_opps = blinds_step = games = 0
         act_play = act_disc = act_shop = act_jmove = act_jfilter = total_actions = 0
+        mech_bit_totals = np.zeros(5, dtype=np.int64)
+        mech_bonus_sum = 0.0
         self.completed_blinds.clear()
         self.completed_returns.clear()
 
@@ -732,7 +816,7 @@ class DoubleBufferedRolloutCollector:
         pending_meta: list[tuple[int, np.ndarray, np.ndarray | None, np.ndarray | None] | None] = [None, None]
 
         def _finish_half(h: int) -> None:
-            nonlocal illegal, dead_ends, softlocks, reorder_unneeded, blinds_step, games
+            nonlocal illegal, dead_ends, softlocks, reorder_unneeded, blinds_step, games, mech_bonus_sum
             fut = futs[h]
             if fut is None:
                 return
@@ -769,6 +853,16 @@ class DoubleBufferedRolloutCollector:
                 r = (r - np.float32(self.unneeded_reorder_penalty) * info["reorder_unneeded"].astype(np.float32)).astype(np.float32)
             if lethal_prev is not None:
                 r = (r - np.float32(self.lethal_generic_play_penalty) * lethal_prev).astype(np.float32)
+            r, mb_add = _apply_mech_bonus(
+                r,
+                info.get("mech_flags"),
+                self.ep_mech_counts[h],
+                self.ep_mech_bonus[h],
+                self.mech_bonus_coef,
+                self.mech_bonus_ep_cap,
+                mech_bit_totals,
+            )
+            mech_bonus_sum += mb_add
 
             delta_b = np.maximum(0, info["round"] - self.prev_round[h])
             blinds_step += int(delta_b.sum())
@@ -784,6 +878,8 @@ class DoubleBufferedRolloutCollector:
                 self.completed_returns.append(float(self.ep_ret[h][i]))
                 self.ep_blinds[h][i] = 0
                 self.ep_ret[h][i] = 0.0
+                self.ep_mech_bonus[h][i] = 0.0
+                self.ep_mech_counts[h][i, :] = 0
 
             sl = self.slices[h]
             buf.stage_outcome_slice(t_prev, sl, r, done.astype(np.float32))
@@ -839,6 +935,23 @@ class DoubleBufferedRolloutCollector:
                             lethal_pen_mask = np.zeros(len(a_np), dtype=np.float32)
                             for i in np.flatnonzero(suspect):
                                 row = pre_obs_np[i]
+                                # Exempt Hand-1 DNA / Sixth Sense (parity with RolloutCollector)
+                                exempt = False
+                                if sc_off >= 0 and jk_info is not None and float(row[sc_off + 34]) <= 0.5:
+                                    jk_off, jk_r, jk_c = jk_info
+                                    jmat = row[jk_off : jk_off + jk_r * jk_c].reshape(jk_r, jk_c)
+                                    cids = {int(round(float(jr[1]))) for jr in jmat if jr[0] > 0.5 and jr[6] < 0.5}
+                                    if _DNA_CID in cids:
+                                        exempt = True
+                                    elif _SIXTH_CID in cids and hd_info is not None:
+                                        hd_off, hd_r, hd_c = hd_info
+                                        hmat = row[hd_off : hd_off + hd_r * hd_c].reshape(hd_r, hd_c)
+                                        for hr in hmat:
+                                            if hr[0] > 0.5 and hr[6] < 0.5 and hr[7] < 0.5 and int(round(float(hr[1]))) != _STONE_CID and int(round(float(hr[2]))) == 6:
+                                                exempt = True
+                                                break
+                                if exempt:
+                                    continue
                                 pp = row[pp_off : pp_off + pp_r * pp_c].reshape(pp_r, pp_c)
                                 if any(pp[ht, 3] > 0.5 and bool(pre_mask_np[i, _PLAY_HAND_IDS[ht]]) for ht in range(12)):
                                     lethal_pen_mask[i] = 1.0
@@ -911,4 +1024,10 @@ class DoubleBufferedRolloutCollector:
             "skip_rate": float(skip_blinds / skip_opps) if skip_opps > 0 else 0.0,
             "solver_override_share": 0.0,
             "actor_active_share": 1.0,
+            "mech_bonus_mean": float(mech_bonus_sum / denom),
+            "mech_dna": float(mech_bit_totals[0]),
+            "mech_rc": float(mech_bit_totals[1]),
+            "mech_dag": float(mech_bit_totals[2]),
+            "mech_trd": float(mech_bit_totals[3]),
+            "mech_six": float(mech_bit_totals[4]),
         }

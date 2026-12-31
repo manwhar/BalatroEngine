@@ -39,7 +39,7 @@ use self::script::{Header, Step, skip_refused};
 pub use self::script::{ScriptError, StartPoint, load_starts};
 use crate::actions::Action;
 use crate::card::{AnyCard, Card, CardLike, CardMask, Kind, PlayingCard};
-use crate::data::{Back, Edition, Seal, Spectral, Tarot};
+use crate::data::{Back, Edition, Enhancement, Joker, Rank, Seal, Spectral, Tarot};
 use crate::game::{Area, BlindSlot, Game, Phase, State};
 use crate::obs::BuildPreview;
 use crate::solver::{
@@ -395,7 +395,18 @@ pub struct BalStepInfo {
 	/// At a round start, the deck's rank, suit and card entropy and its
 	/// unreachable cards ([`DeckMetrics`]); 0 on any other step.
 	pub deck_metrics: [f32; 4],
+	/// Bitmask of verified positive mechanic triggers on this step (bits 0..4:
+	/// DNA quality clone, Red Card non-softlock pack skip, Ceremonial Dagger
+	/// slice, Trading Card non-precious destroy, Sixth Sense spectral destroy).
+	pub mech_flags: u8,
 }
+
+/// Verified mechanic trigger bitmask flags for [`BalStepInfo::mech_flags`].
+pub const MECH_FLAG_DNA: u8 = 1 << 0;
+pub const MECH_FLAG_RED_CARD: u8 = 1 << 1;
+pub const MECH_FLAG_CEREMONIAL: u8 = 1 << 2;
+pub const MECH_FLAG_TRADING: u8 = 1 << 3;
+pub const MECH_FLAG_SIXTH_SENSE: u8 = 1 << 4;
 
 /// One environment: a game, and the rewards and the episode around it.
 #[derive(Clone)]
@@ -1580,12 +1591,45 @@ impl BalEnv {
 		info
 	}
 
+	#[inline]
+	fn playing_cards_total(&self) -> usize {
+		self.g.areas.deck.len()
+			+ self.g.areas.hand.cards.len()
+			+ self.g.areas.play.len()
+			+ self.g.areas.discard.len()
+	}
+
+	#[inline]
+	fn active_joker_mult_sum(&self, target: Joker) -> f64 {
+		self.g
+			.areas
+			.jokers
+			.iter()
+			.filter(|j| !j.core.debuff && j.is_joker(target))
+			.map(|j| j.ab.mult)
+			.sum()
+	}
+
 	fn step_valid_action(
 		&mut self, a: usize, sel_order: Option<Selection<'_>>, info: &mut BalStepInfo,
 	) {
 		let prev_state = self.g.flow.state;
 		let prev_chips = self.g.round.chips;
 		let hands0 = self.g.run.hands_played;
+		let round_hands0 = self.g.round.hands_played;
+		let cards0 = self.playing_cards_total();
+		let cons0 = self.g.areas.consumables.len();
+		let spectrals0 = self
+			.g
+			.areas
+			.consumables
+			.iter()
+			.filter(|c| matches!(c.kind, Kind::Spectral(_)))
+			.count();
+		let sort_id0 = self.g.areas.next_sort_id;
+		let softlocks0 = self.softlocks;
+		let rc_mult0 = self.active_joker_mult_sum(Joker::RedCard);
+		let cerem_mult0 = self.active_joker_mult_sum(Joker::Ceremonial);
 		let mut is_hand_play = false;
 
 		let sim_act = if let Some((v, order)) = sel_order {
@@ -1638,12 +1682,115 @@ impl BalEnv {
 			decode_non_select_action(a)
 		};
 
+		let has_dna_active = self
+			.g
+			.areas
+			.jokers
+			.iter()
+			.any(|j| !j.core.debuff && j.is_joker(Joker::Dna));
+		let mut dna_cand = false;
+		let mut dna_glass_or_sixth = false;
+		let mut trading_cand = false;
+		let mut sixth_cand = false;
+		if prev_state == State::SelectingHand {
+			match sim_act {
+				Some(Action::Play(mask)) if mask.len() == 1 && round_hands0 < 0.5 => {
+					if let Some(idx) = mask.lowest()
+						&& let Some(pc) = self.g.areas.hand.cards.get(idx)
+					{
+						let hidden = self.cfg.hide_face_down && pc.core.face_down;
+						if !hidden && !pc.core.debuff {
+							let has_wee = self
+								.g
+								.areas
+								.jokers
+								.iter()
+								.any(|j| !j.core.debuff && j.is_joker(Joker::Wee));
+							dna_cand = has_dna_active
+								&& (pc.enhancement != Enhancement::Base
+									|| pc.core.edition.is_some()
+									|| pc.seal.is_some()
+									|| pc.rank >= Rank::Queen
+									|| (pc.rank == Rank::Two && has_wee));
+							let has_sixth = self
+								.g
+								.areas
+								.jokers
+								.iter()
+								.any(|j| !j.core.debuff && j.is_joker(Joker::SixthSense));
+							let cons_room0 =
+								num::float(cons0) < self.g.areas.limits.consumables.limit;
+							sixth_cand =
+								has_sixth && cons_room0 && !pc.is_stone() && pc.rank == Rank::Six;
+							dna_glass_or_sixth = pc.enhancement == Enhancement::Glass || sixth_cand;
+						}
+					}
+				}
+				Some(Action::Discard(mask))
+					if mask.len() == 1 && self.g.round.discards_used < 0.5 =>
+				{
+					let has_trading = self
+						.g
+						.areas
+						.jokers
+						.iter()
+						.any(|j| !j.core.debuff && j.is_joker(Joker::Trading));
+					if has_trading
+						&& let Some(idx) = mask.lowest()
+						&& let Some(pc) = self.g.areas.hand.cards.get(idx)
+					{
+						let hidden = self.cfg.hide_face_down && pc.core.face_down;
+						trading_cand = !hidden
+							&& pc.seal.is_none()
+							&& pc.core.edition.is_none()
+							&& !matches!(
+								pc.enhancement,
+								Enhancement::Glass | Enhancement::Steel | Enhancement::Gold
+							);
+					}
+				}
+				_ => {}
+			}
+		}
+
 		let executed = match sim_act {
 			Some(act) => self.exec_action(act),
 			None => false,
 		};
 		if executed {
 			self.jokers_reordered = false;
+			let cards_after = self.playing_cards_total();
+			let spectrals_after = self
+				.g
+				.areas
+				.consumables
+				.iter()
+				.filter(|c| matches!(c.kind, Kind::Spectral(_)))
+				.count();
+			let played_hand_inc = (self.g.run.hands_played - hands0).abs() > f64::EPSILON;
+			if dna_cand
+				&& played_hand_inc
+				&& (cards_after > cards0
+					|| (dna_glass_or_sixth && self.g.areas.next_sort_id > sort_id0))
+			{
+				info.mech_flags |= MECH_FLAG_DNA;
+			}
+			if matches!(sim_act, Some(Action::SkipPack))
+				&& self.softlocks == softlocks0
+				&& self.active_joker_mult_sum(Joker::RedCard) > rc_mult0 + 0.5
+			{
+				info.mech_flags |= MECH_FLAG_RED_CARD;
+			}
+			if trading_cand && cards_after < cards0 {
+				info.mech_flags |= MECH_FLAG_TRADING;
+			}
+			if sixth_cand
+				&& played_hand_inc
+				&& spectrals_after > spectrals0
+				&& (cards_after < cards0 || has_dna_active)
+			{
+				info.mech_flags |= MECH_FLAG_SIXTH_SENSE;
+			}
 		} else {
 			info.illegal = 1;
 		}
@@ -1676,6 +1823,12 @@ impl BalEnv {
 				* num::feat((self.g.round.chips - prev_chips) / self.g.blind.chips.max(1.0));
 		}
 		self.auto_advance(info);
+		if executed
+			&& matches!(sim_act, Some(Action::SelectBlind))
+			&& self.active_joker_mult_sum(Joker::Ceremonial) > cerem_mult0 + 0.5
+		{
+			info.mech_flags |= MECH_FLAG_CEREMONIAL;
+		}
 	}
 
 	fn finalize_step_info(&mut self, earned0: f64, softlocks0: i32, info: &mut BalStepInfo) {
@@ -1778,6 +1931,9 @@ impl BalEnv {
 	pub fn solve_combat(
 		&self, policy_action: i32, weights: Option<CombatEconWeights>,
 	) -> Option<CombatDecision> {
+		if self.active_joker_filters != 0 {
+			return None;
+		}
 		let mut m = [0u8; N_ACTIONS];
 		self.mask(&mut m);
 		solve_combat_step(
@@ -1798,6 +1954,9 @@ impl BalEnv {
 		&self, policy_action: i32, policy_picks: Option<[i32; MAX_PICKS]>, full_combat: bool,
 		weights: Option<CombatEconWeights>, fast_guard: bool,
 	) -> Option<CombatDecision> {
+		if self.active_joker_filters != 0 {
+			return None;
+		}
 		let mut m = [0u8; N_ACTIONS];
 		self.mask(&mut m);
 		crate::solver::solve_combat_step_with_mode(
@@ -1840,5 +1999,148 @@ impl BalEnv {
 	) -> Option<CombatDecision> {
 		let w = weights_row.map(|s| CombatEconWeights::from_game_with_slice(&self.g, s));
 		self.solve_combat_with_picks_mode(policy_action, policy_picks, full_combat, w, fast_guard)
+	}
+}
+
+#[cfg(test)]
+mod mech_flag_and_solver_tests {
+	use super::*;
+	use crate::card::{Kind, make_card};
+	use crate::data::{Booster, Suit};
+
+	fn mk_env_selecting(jokers: &[Joker]) -> BalEnv {
+		let mut cfg = BalConfig::default();
+		cfg.joker_filters = true;
+		let mut env = BalEnv::new(cfg);
+		env.reset("42");
+		env.step_select(num::id(ACT_SELECT_BLIND), &[]);
+		env.g.areas.jokers.clear();
+		for &jk in jokers {
+			let mut c = make_card(&mut env.g, Kind::Joker(jk));
+			c.core.sell_cost = 2.0;
+			crate::card::add_to_deck(&mut env.g, &mut c);
+			env.g.areas.jokers.push(c);
+		}
+		env.refresh_core();
+		env
+	}
+
+	#[test]
+	fn test_mech_flags_dna_quality_vs_junk() {
+		// Quality card (King) -> MECH_FLAG_DNA set
+		let mut env_q = mk_env_selecting(&[Joker::Dna]);
+		env_q.g.areas.hand.cards[0].rank = Rank::King;
+		env_q.g.areas.hand.cards[0].enhancement = Enhancement::Base;
+		env_q.g.areas.hand.cards[0].seal = None;
+		env_q.g.areas.hand.cards[0].core.edition = None;
+		env_q.g.areas.hand.cards[0].core.debuff = false;
+		env_q.g.areas.hand.cards[0].core.face_down = false;
+		let info_q = env_q.step_select(num::id(ACT_PLAY), &[0]);
+		assert_eq!(info_q.illegal, 0);
+		assert_ne!(info_q.mech_flags & MECH_FLAG_DNA, 0, "DNA quality King must set MECH_FLAG_DNA");
+
+		// Junk card (plain 3) -> MECH_FLAG_DNA NOT set
+		let mut env_j = mk_env_selecting(&[Joker::Dna]);
+		env_j.g.areas.hand.cards[0].rank = Rank::Three;
+		env_j.g.areas.hand.cards[0].enhancement = Enhancement::Base;
+		env_j.g.areas.hand.cards[0].seal = None;
+		env_j.g.areas.hand.cards[0].core.edition = None;
+		env_j.g.areas.hand.cards[0].core.debuff = false;
+		env_j.g.areas.hand.cards[0].core.face_down = false;
+		let info_j = env_j.step_select(num::id(ACT_PLAY), &[0]);
+		assert_eq!(info_j.illegal, 0);
+		assert_eq!(info_j.mech_flags & MECH_FLAG_DNA, 0, "DNA plain 3 must NOT set MECH_FLAG_DNA");
+	}
+
+	#[test]
+	fn test_mech_flags_trading_non_precious_vs_blue_seal() {
+		// Non-precious plain 4 -> MECH_FLAG_TRADING set
+		let mut env_ok = mk_env_selecting(&[Joker::Trading]);
+		env_ok.g.areas.hand.cards[0].rank = Rank::Four;
+		env_ok.g.areas.hand.cards[0].enhancement = Enhancement::Base;
+		env_ok.g.areas.hand.cards[0].seal = None;
+		env_ok.g.areas.hand.cards[0].core.edition = None;
+		env_ok.g.areas.hand.cards[0].core.face_down = false;
+		let info_ok = env_ok.step_select(num::id(ACT_DISCARD), &[0]);
+		assert_eq!(info_ok.illegal, 0);
+		assert_ne!(info_ok.mech_flags & MECH_FLAG_TRADING, 0, "Trading plain 4 must set MECH_FLAG_TRADING");
+
+		// Precious Blue Seal card -> MECH_FLAG_TRADING NOT set
+		let mut env_bs = mk_env_selecting(&[Joker::Trading]);
+		env_bs.g.areas.hand.cards[0].rank = Rank::Four;
+		env_bs.g.areas.hand.cards[0].enhancement = Enhancement::Base;
+		env_bs.g.areas.hand.cards[0].seal = Some(Seal::Blue);
+		env_bs.g.areas.hand.cards[0].core.edition = None;
+		env_bs.g.areas.hand.cards[0].core.face_down = false;
+		let info_bs = env_bs.step_select(num::id(ACT_DISCARD), &[0]);
+		assert_eq!(info_bs.illegal, 0);
+		assert_eq!(info_bs.mech_flags & MECH_FLAG_TRADING, 0, "Trading Blue Seal must NOT set MECH_FLAG_TRADING");
+	}
+
+	#[test]
+	fn test_mech_flags_sixth_sense_and_ceremonial_and_red_card() {
+		// Sixth Sense on non-stone 6 with consumable room -> MECH_FLAG_SIXTH_SENSE set
+		let mut env_s = mk_env_selecting(&[Joker::SixthSense]);
+		env_s.g.areas.consumables.clear();
+		env_s.g.areas.hand.cards[0].rank = Rank::Six;
+		env_s.g.areas.hand.cards[0].suit = Suit::Spades;
+		env_s.g.areas.hand.cards[0].enhancement = Enhancement::Base;
+		env_s.g.areas.hand.cards[0].core.debuff = false;
+		env_s.g.areas.hand.cards[0].core.face_down = false;
+		let info_s = env_s.step_select(num::id(ACT_PLAY), &[0]);
+		assert_eq!(info_s.illegal, 0);
+		assert_ne!(info_s.mech_flags & MECH_FLAG_SIXTH_SENSE, 0, "Sixth Sense on 6 with room must set flag");
+
+		// Ceremonial Dagger slicing right-hand joker on SelectBlind -> MECH_FLAG_CEREMONIAL set
+		let mut env_c = BalEnv::new(BalConfig::default());
+		env_c.reset("7");
+		env_c.g.areas.jokers.clear();
+		let mut dag = make_card(&mut env_c.g, Kind::Joker(Joker::Ceremonial));
+		let mut vic = make_card(&mut env_c.g, Kind::Joker(Joker::Joker));
+		vic.core.sell_cost = 2.0;
+		crate::card::add_to_deck(&mut env_c.g, &mut dag);
+		crate::card::add_to_deck(&mut env_c.g, &mut vic);
+		env_c.g.areas.jokers.push(dag);
+		env_c.g.areas.jokers.push(vic);
+		let info_c = env_c.step_select(num::id(ACT_SELECT_BLIND), &[]);
+		assert_eq!(info_c.illegal, 0);
+		assert_ne!(info_c.mech_flags & MECH_FLAG_CEREMONIAL, 0, "Ceremonial slice on SelectBlind must set flag");
+
+		// Red Card skipping an open booster pack -> MECH_FLAG_RED_CARD set
+		let mut env_r = BalEnv::new(BalConfig::default());
+		env_r.reset("9");
+		env_r.g.areas.jokers.clear();
+		let mut rc = make_card(&mut env_r.g, Kind::Joker(Joker::RedCard));
+		crate::card::add_to_deck(&mut env_r.g, &mut rc);
+		env_r.g.areas.jokers.push(rc);
+		env_r.g.flow.phase = Phase::Shop;
+		env_r.g.flow.state = State::Shop;
+		env_r.g.areas.shop_boosters.clear();
+		let mut pk = make_card(&mut env_r.g, Kind::Booster(Booster::BuffoonNormal1));
+		pk.core.cost = 0.0;
+		env_r.g.areas.shop_boosters.push(pk);
+		env_r.cached_mask = None;
+		let open_info = env_r.step_select(num::id(ACT_OPEN), &[]);
+		assert_eq!(open_info.illegal, 0);
+		let skip_info = env_r.step_select(num::id(ACT_SKIP_PACK), &[]);
+		assert_eq!(skip_info.illegal, 0);
+		assert_ne!(skip_info.mech_flags & MECH_FLAG_RED_CARD, 0, "Red Card SkipPack must set flag");
+	}
+
+	#[test]
+	fn test_solve_combat_returns_none_when_joker_filter_active() {
+		let mut env = mk_env_selecting(&[Joker::Square]);
+		let info_f = env.step_select(num::id(ACT_JOKER_FRONT + 0), &[]);
+		assert_eq!(info_f.illegal, 0);
+		assert_ne!(env.active_joker_filters, 0);
+		assert!(
+			env.solve_combat(num::id(ACT_PLAY), None).is_none(),
+			"solve_combat must defer (return None) when active_joker_filters != 0"
+		);
+		assert!(
+			env.solve_combat_with_picks_mode(num::id(ACT_PLAY), None, false, None, true)
+				.is_none(),
+			"solve_combat_with_picks_mode must defer when active_joker_filters != 0"
+		);
 	}
 }

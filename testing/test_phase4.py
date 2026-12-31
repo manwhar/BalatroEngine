@@ -3868,6 +3868,193 @@ def test_custom_mechanic_start_pool_load() -> None:
     print("PASS: test_custom_mechanic_start_pool_load")
 
 
+def test_joker_filter_direct_lse_invariance_optim_and_anchor_parity() -> None:
+    import math
+    from training.models.io import save_checkpoint, unblock_joker_filters
+    from training.models.optim import muon_params
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, obs_size = obs_layout()
+    net = build_policy(
+        groups, dev, preset="d256", critic_type="hl_gauss_pwin", aux_heads=True,
+        joker_filters=True, joker_filter_direct=True, embed_from="", len_buckets=1,
+    )
+    m = net.model
+    assert m.joker_filters and m.joker_filter_direct
+    assert not m.jmove_gate.weight.requires_grad and not m.jmove_gate.bias.requires_grad
+
+    # Verify jmove_gate is excluded from muon_params even in legacy mode
+    net_leg = build_policy(
+        groups, dev, preset="d256", joker_filters=True, joker_filter_direct=False, embed_from="", len_buckets=1,
+    )
+    mp_ids = {id(p) for p in muon_params(net_leg.model)}
+    assert id(net_leg.model.jmove_gate.weight) not in mp_ids, "jmove_gate.weight must be excluded from muon_params"
+
+    # Verify exact lse_other scale invariance & zero cross-gradient into other_logits
+    m.eval()
+    mask = torch.zeros((2, len(ACTIONS)), device=dev, dtype=torch.bool)
+    mask[:, ACTION_INDEX["PLAY"]] = True
+    mask[:, ACTION_INDEX["DISCARD"]] = True
+    jf0 = ACTION_INDEX["JOKER_FRONT_0"]
+    jf1 = ACTION_INDEX["JOKER_FRONT_1"]
+    mask[0, jf0] = True
+    mask[1, jf0] = True
+    mask[1, jf1] = True
+
+    ro = torch.zeros((2, m.d), device=dev, dtype=torch.float32)
+    base_logits = torch.zeros((2, len(ACTIONS)), device=dev, dtype=torch.float32, requires_grad=True)
+    # Row 0: non-filter logits at +10.6 (live Leg 3 scale), single filter at -3.5 -> P(jf0) = exp(-3.5)/(1+exp(-3.5))
+    # Row 1: two filters at +3.0 and -6.0 -> independent per-joker probabilities!
+    delta = torch.zeros_like(base_logits)
+    delta[0, ACTION_INDEX["PLAY"]] = 10.6
+    delta[0, ACTION_INDEX["DISCARD"]] = 9.2
+    delta[0, jf0] = -3.5
+    delta[1, ACTION_INDEX["PLAY"]] = 11.4
+    delta[1, ACTION_INDEX["DISCARD"]] = 8.0
+    delta[1, jf0] = 3.0
+    delta[1, jf1] = -6.0
+    lg = base_logits + delta
+    lp, ent = m.action_dist(lg, ro, mask)
+    p0_jf0 = float(lp[0, jf0].exp().item())
+    exp_p = math.exp(-3.5) / (1.0 + math.exp(-3.5))
+    assert abs(p0_jf0 - exp_p) < 1e-5, f"lse_other invariance failed: got {p0_jf0:.6f}, expected {exp_p:.6f}"
+    assert float(lp[1, jf0].exp().item()) > 0.94 and float(lp[1, jf1].exp().item()) < 0.001
+    assert torch.isfinite(ent).all()
+    # Cross-gradient check: d log P(jf0) / d base_logits[PLAY/DISCARD] == 0 identically
+    lp[0, jf0].backward()
+    assert base_logits.grad is not None
+    assert abs(float(base_logits.grad[0, ACTION_INDEX["PLAY"]].item())) < 1e-6
+    assert abs(float(base_logits.grad[0, ACTION_INDEX["DISCARD"]].item())) < 1e-6
+
+    # Verify Leg-3 -> Leg-4 migration parity between Policy and AnchorPolicy (step-0 KL == 0)
+    with tempfile.TemporaryDirectory() as td:
+        p_leg = Path(td) / "leg3_mock.pt"
+        with torch.no_grad():
+            net_leg.model.jmove_gate.bias.fill_(-6.0)
+        save_checkpoint(p_leg, net_leg.model, net_leg.config)
+        net_mig = build_policy(groups, dev, weights=p_leg, joker_filters=True, joker_filter_direct=True, len_buckets=1)
+        anch = AnchorPolicy(p_leg, groups, dev, len_buckets=1, joker_filters=True, joker_filter_direct=True)
+        unblock_joker_filters(net_mig.model, 0.05)
+        unblock_joker_filters(anch.model, 0.05)
+        x_t = torch.zeros((2, obs_size + len(SEL_FEATURES)), device=dev, dtype=torch.float32)
+        a_t = torch.tensor([ACTION_INDEX["PLAY"], jf0], device=dev, dtype=torch.long)
+        sp_t = torch.full((2, 4), -1, device=dev, dtype=torch.long)
+        pk_t = torch.full((2, 5), -1, device=dev, dtype=torch.long)
+        pm_t = torch.zeros((2, 5), device=dev, dtype=torch.long)
+        net_mig.model.eval()
+        with torch.no_grad():
+            cur_lp, _, _ = net_mig.model.evaluate_actions(x_t, mask, a_t, sp_t, pk_t, pm_t, return_extras=False)
+            _, kl_val = anch.kl_penalty(x_t, mask, a_t, sp_t, pk_t, pm_t, cur_lp)
+        assert kl_val < 1e-6, f"Expected step-0 anchor KL == 0 on direct filter migration, got {kl_val}"
+    print(f"PASS: test_joker_filter_direct_lse_invariance_optim_and_anchor_parity (p0={p0_jf0:.5f}, kl0={kl_val:.2e})")
+
+
+def test_mech_flags_and_capped_collector_bonus() -> None:
+    from training.reinforcement.collector import _apply_mech_bonus
+    from training.reinforcement.config import RLConfig
+
+    # 1. Verify RLConfig.mech_bonus_at annealing schedule
+    cfg = RLConfig(mech_bonus_coef=0.005, mech_bonus_anneal_updates=2500, mech_bonus_ep_cap=0.03)
+    assert abs(cfg.mech_bonus_at(0) - 0.005) < 1e-9
+    assert abs(cfg.mech_bonus_at(1250) - 0.0025) < 1e-9
+    assert cfg.mech_bonus_at(2500) == 0.0 and cfg.mech_bonus_at(5000) == 0.0
+
+    # 2. Verify strict per-bit caps [5,5,5,5,3] and global B_max=0.03 cap
+    ep_counts = np.zeros((2, 5), dtype=np.int32)
+    ep_bonus = np.zeros(2, dtype=np.float32)
+    totals = np.zeros(5, dtype=np.int64)
+    # Fire SixthSense (bit 4, cap=3) 5 times on env 0, and DNA+RedCard (bits 0,1) 10 times on env 1
+    for _ in range(5):
+        r = np.zeros(2, dtype=np.float32)
+        flags = np.array([1 << 4, (1 << 0) | (1 << 1)], dtype=np.uint8)
+        r, _ = _apply_mech_bonus(r, flags, ep_counts, ep_bonus, 0.005, 0.03, totals)
+    assert int(ep_counts[0, 4]) == 3, f"SixthSense cap=3 violated: {ep_counts[0, 4]}"
+    assert abs(float(ep_bonus[0]) - 0.015) < 1e-6
+    assert float(ep_bonus[1]) <= 0.03 + 1e-6, f"Global episode cap 0.03 violated: {ep_bonus[1]}"
+    assert abs(float(ep_bonus[1]) - 0.03) < 1e-6
+    assert int(totals[4]) == 5 and int(totals[0]) == 5 and int(totals[1]) == 5
+
+    # When coef == 0.0, rewards are untouched while raw totals still accumulate
+    r0 = np.zeros(2, dtype=np.float32)
+    r_after, added0 = _apply_mech_bonus(r0, np.array([1 << 0, 1 << 2], dtype=np.uint8), ep_counts, ep_bonus, 0.0, 0.03, totals)
+    assert added0 == 0.0 and float(r_after.sum()) == 0.0
+    assert int(totals[0]) == 6 and int(totals[2]) == 1
+
+    # 3. Verify Rust BalatroEnv & BalatroVecEnv emit mech_flags in info dict
+    ev = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, joker_filters=True)
+    try:
+        ev.reset(seed=11)
+        _, _, _, _, inf = ev.step((ACTION_INDEX["SELECT_BLIND"], []))
+        assert "mech_flags" in inf, "Expected mech_flags in BalatroEnv.step info"
+    finally:
+        ev.close()
+    vec = BalatroVecEnv(2, stake=8, threads=2, reorder_mask=True, joker_filters=True)
+    try:
+        vec.reset()
+        _, _, _, _, vinf = vec.step(np.array([ACTION_INDEX["SELECT_BLIND"]] * 2, dtype=np.int32))
+        assert "mech_flags" in vinf and vinf["mech_flags"].shape == (2,)
+    finally:
+        vec.close()
+    print("PASS: test_mech_flags_and_capped_collector_bonus")
+
+
+def test_curriculum_empty_deck_fallback_search_skip_pack_and_eval_deck_routing() -> None:
+    from training.reinforcement.curriculum import TaskCurriculum
+    from training.reinforcement.eval import evaluate_policy
+
+    # 1. TaskCurriculum with empty deck filter must fall back to 100% fresh starts (zero cross-deck pollution)
+    vec = BalatroVecEnv(2, stake=8, threads=2, reorder_mask=True)
+    try:
+        dummy_pool = object()
+        fake_pts = [{"sid": 0, "deck": "b_red", "stake": 8, "ante": 2}]
+        cur = TaskCurriculum(
+            vec, seed=0, stake=8, stake_only=8, decks="b_black", start_frac=0.5,
+            pool_override=(dummy_pool, fake_pts),  # type: ignore[arg-type]
+        )
+        assert cur.points == [], f"Expected empty filtered points for b_black-only, got {cur.points}"
+        assert cur.start_frac == 0.0
+    finally:
+        vec.close()
+
+    # 2. Macro-Vine Pack state must always include SKIP_PACK arm when legal
+    m_pk = np.zeros(len(ACTIONS), dtype=bool)
+    m_pk[ACTION_INDEX["PICK_0"]] = True
+    m_pk[ACTION_INDEX["PICK_1"]] = True
+    m_pk[ACTION_INDEX["PICK_2"]] = True
+    m_pk[ACTION_INDEX["SKIP_PACK"]] = True
+    lp_pk = np.full(len(ACTIONS), -10.0, dtype=np.float32)
+    lp_pk[ACTION_INDEX["PICK_0"]] = -0.1
+    lp_pk[ACTION_INDEX["PICK_1"]] = -0.5
+    lp_pk[ACTION_INDEX["PICK_2"]] = -0.9
+    lp_pk[ACTION_INDEX["SKIP_PACK"]] = -20.0
+    arms = BatchedSearchEngine._select_macro_vine_actions(
+        m_pk, lp_pk, "Pack", max_arms=3, greedy_a=ACTION_INDEX["PICK_0"]
+    )
+    assert ACTION_INDEX["SKIP_PACK"] in arms, f"Expected SKIP_PACK forced in Pack arms, got {arms}"
+
+    # 3. eval.py deck-routed specialist path runs cleanly on both greedy & sampled passes
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, _ = obs_layout()
+    net_base = build_policy(groups, dev, preset="d256", joker_filters=True, joker_filter_direct=True, embed_from="", len_buckets=1)
+    net_spec = build_policy(groups, dev, preset="d256", joker_filters=True, joker_filter_direct=True, embed_from="", len_buckets=1)
+    ev_res = evaluate_policy(
+        net_base,
+        dev,
+        episodes=2,
+        stake=1,
+        decks=("b_red", "b_black"),
+        threads=2,
+        seed=123,
+        amp=False,
+        reorder_mask=True,
+        deck_nets={"b_black": net_spec},
+        include_sampled=True,
+    )
+    assert ev_res["greedy_games"] == 2 and "sampled_win" in ev_res
+    assert set(ev_res["greedy_per_deck"].keys()) == {"b_red", "b_black"}
+    print("PASS: test_curriculum_empty_deck_fallback_search_skip_pack_and_eval_deck_routing")
+
+
 if __name__ == "__main__":
     test_gumbel_mcts_operators()
     test_symbolic_macro_candidates_and_utility_reorders()
@@ -3908,4 +4095,7 @@ if __name__ == "__main__":
     test_rolemat_cache_invalidates_after_fused_adam_step()
     test_unblock_joker_filters_and_rc_skip_gate()
     test_custom_mechanic_start_pool_load()
+    test_joker_filter_direct_lse_invariance_optim_and_anchor_parity()
+    test_mech_flags_and_capped_collector_bonus()
+    test_curriculum_empty_deck_fallback_search_skip_pack_and_eval_deck_routing()
     print("ALL PHASE 4 TESTS PASSED!")

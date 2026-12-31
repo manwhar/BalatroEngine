@@ -550,19 +550,14 @@ def evaluate_combat_probes_crn(
         if own_vec and branch_vec is not None:
             branch_vec.close()
 
-    # Batch evaluate V(post_cashout) on all surviving blind leaves
+    # Batch evaluate V(post_cashout) on all surviving blind leaves (honors _detached_critic_blend identically to Macro-Vine)
     if leaf_eval_obs:
-        dc = getattr(model, "_detached_critic", None)
+        from .combat_weights import predict_pwin_tensor
+
         dc_beta = float(getattr(model, "_detached_critic_lcb_beta", 0.5))
-        val_fn = model.predict_value_oof if hasattr(model, "predict_value_oof") else model.predict_value
         for i0 in range(0, len(leaf_eval_obs), 512):
             bx = torch.from_numpy(np.stack(leaf_eval_obs[i0 : i0 + 512])).to(dev)
-            if dc is not None:
-                with torch.autocast("cuda", torch.bfloat16, enabled=amp):
-                    ro = model(bx, extra=True)[3][:, 0].float()
-                vals = dc.predict_lcb(ro, bx, lcb_beta=dc_beta).float().clamp(0.0, 1.0).cpu().numpy()
-            else:
-                vals = val_fn(bx, amp=amp).float().clamp(0.0, 1.0).cpu().numpy()
+            vals = predict_pwin_tensor(model, bx, amp=amp, lcb_beta=dc_beta).float().clamp(0.0, 1.0).cpu().numpy()
             for j, v_j in enumerate(vals):
                 pi, ai, wi = leaf_eval_loc[i0 + j]
                 returns_per_probe[pi][ai, wi] = float(v_j)

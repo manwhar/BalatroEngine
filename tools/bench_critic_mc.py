@@ -41,7 +41,9 @@ def _batched_full_rollout_crn(
     *,
     batch_size: int = 1024,
     threads: int = 16,
+    combat_solver: bool = False,
     fast_guard: bool = True,
+    greedy: bool = True,
     max_ep_steps: int = 750,
     amp: bool = True,
 ) -> np.ndarray:
@@ -83,10 +85,11 @@ def _batched_full_rollout_crn(
             hctx_np = vec._hctx
             hctx_t = torch.from_numpy(hctx_np).to(dev, non_blocking=True)
             with torch.inference_mode():
-                a, _, _, pk, _, _ = model.act(x, m, sp, hctx_t, hctx_np, amp=amp, pick_fn=net.pick_roll)
+                a, _, _, pk, _, _ = model.act(x, m, sp, hctx_t, hctx_np, amp=amp, pick_fn=net.pick_roll, greedy=greedy)
             a_np = a.cpu().numpy().astype(np.int32)
             pk_np = pk.cpu().numpy().astype(np.int32)
-            vec.apply_combat_solver(a_np, pk_np, active_slots, full_combat=False, fast_guard=fast_guard)
+            if combat_solver:
+                vec.apply_combat_solver(a_np, pk_np, active_slots, full_combat=False, fast_guard=fast_guard)
             o, _, term, trunc, info = vec.step(a_np, pk_np)
             slot_steps += 1
             won_now = info["won"].astype(bool) | (info["ante"] > 8)
@@ -180,7 +183,9 @@ def run_benchmark(
     worlds: int = 16,
     seed: int = 77_000,
     threads: int = 16,
+    combat_solver: bool = False,
     fast_guard: bool = True,
+    greedy: bool = True,
     include_bu: bool = True,
     device_str: str = "cuda" if torch.cuda.is_available() else "cpu",
     out_json: str = "",
@@ -231,10 +236,11 @@ def run_benchmark(
             hctx_np = col_vec._hctx
             hctx_t = torch.from_numpy(hctx_np).to(dev)
             with torch.inference_mode():
-                a, _, _, pk, _, _ = model.act(x, m, sp, hctx_t, hctx_np, amp=amp, pick_fn=net.pick_roll)
+                a, _, _, pk, _, _ = model.act(x, m, sp, hctx_t, hctx_np, amp=amp, pick_fn=net.pick_roll, greedy=greedy)
             a_np = a.cpu().numpy().astype(np.int32)
             pk_np = pk.cpu().numpy().astype(np.int32)
-            col_vec.apply_combat_solver(a_np, pk_np, None, full_combat=False, fast_guard=fast_guard)
+            if combat_solver:
+                col_vec.apply_combat_solver(a_np, pk_np, None, full_combat=False, fast_guard=fast_guard)
 
             # Inspect statuses on a stride to harvest Ante 1-6 Shop/BlindSelect states
             if steps_col >= 6 and steps_col % 5 == 0:
@@ -252,7 +258,12 @@ def run_benchmark(
                     elif (len(off_items) < n_off_target or len(cf_pairs) < 40) and u >= 0.45:
                         snap = col_vec.snapshot_slot(si)
                         # Pick 2 distinct parameter-free macro arms (e.g. policy argmax vs alt legal BUY/REROLL/END_SHOP/SKIP)
-                        no_pick_legal = [int(ai) for ai in legal if int(col_vec._specs[si, max(0, int(model.sel_vmap[ai].item())), 1]) < 0]
+                        no_pick_legal = [
+                            int(ai)
+                            for ai in legal
+                            if int(model.sel_vmap[ai].item()) < 0
+                            or int(col_vec._specs[si, int(model.sel_vmap[ai].item()), 1]) < 0
+                        ]
                         if len(no_pick_legal) >= 2:
                             arm1 = int(a_np[si]) if int(a_np[si]) in no_pick_legal else no_pick_legal[0]
                             alts = [ai for ai in no_pick_legal if ai != arm1]
@@ -261,6 +272,7 @@ def run_benchmark(
                             _, _, t1, _, i1 = e1.step(arm1)
                             e2 = snap.clone_env()
                             _, _, t2, _, i2 = e2.step(arm2)
+                            snap.close()
                             if (not t1 and not i1["illegal"]) and (not t2 and not i2["illegal"]):
                                 if len(off_items) < n_off_target:
                                     off_items.append({"env": e2.clone_env(), "source": "off_policy", "ante": int(ante)})
@@ -271,6 +283,9 @@ def run_benchmark(
                                             {"env": e2, "source": "cf_arm2", "ante": int(ante), "act": ACTIONS[arm2]},
                                         )
                                     )
+                                else:
+                                    e1.close()
+                                    e2.close()
                             else:
                                 e1.close()
                                 e2.close()
@@ -343,7 +358,9 @@ def run_benchmark(
         dev,
         batch_size=min(1024, max(256, len(roll_envs))),
         threads=threads,
+        combat_solver=combat_solver,
         fast_guard=fast_guard,
+        greedy=greedy,
         amp=amp,
     ).reshape(n_eval, worlds)
     r_bar = outcomes.mean(axis=1)
@@ -443,6 +460,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--worlds", type=int, default=16)
     p.add_argument("--seed", type=int, default=77_000)
     p.add_argument("--threads", type=int, default=16)
+    p.add_argument("--combat-solver", action="store_true", help="Enable Rust combat solver during benchmark rollouts (default off to match raw greedy).")
+    p.add_argument("--no-greedy", action="store_true", help="Use sampled rollouts instead of greedy rollouts.")
     p.add_argument("--no-fast-guard", action="store_true")
     p.add_argument("--no-bu-states", action="store_true")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -456,7 +475,9 @@ def main(argv: list[str] | None = None) -> None:
         worlds=ns.worlds,
         seed=ns.seed,
         threads=ns.threads,
+        combat_solver=bool(ns.combat_solver),
         fast_guard=not ns.no_fast_guard,
+        greedy=not ns.no_greedy,
         include_bu=not ns.no_bu_states,
         device_str=ns.device,
         out_json=ns.out_json,

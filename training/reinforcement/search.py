@@ -3310,6 +3310,9 @@ class BatchedSearchEngine:
         elif st_name == "Shop":
             if bool(mask_1d[_END_SHOP_ID]):
                 add(_END_SHOP_ID)
+        elif st_name == "Pack":
+            if bool(mask_1d[_SKIP_PACK_ID]):
+                add(_SKIP_PACK_ID)
 
         legal = np.flatnonzero(mask_1d)
         for aid_np in legal[np.argsort(-lp_1d[legal])]:
@@ -3351,7 +3354,6 @@ class BatchedSearchEngine:
         n_m = len(envs)
         proposer_aids_list: list[list[int]] = [[] for _ in range(n_m)]
         if self.proposer_model is not None and n_m > 0:
-            prev_p_buckets = getattr(self.model, "len_buckets", 1) if hasattr(self.proposer_model, "len_buckets") else 1
             prev_p_buckets = getattr(self.proposer_model, "len_buckets", 1)
             try:
                 if hasattr(self.proposer_model, "len_buckets"):

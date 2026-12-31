@@ -208,6 +208,7 @@ fn step_info_to_dict<'py>(py: Python<'py>, s: &BalStepInfo) -> PyResult<Bound<'p
 	d.set_item("deck_drop", s.deck_drop)?;
 	d.set_item("round_start", s.round_start != 0)?;
 	d.set_item("deck_metrics", s.deck_metrics.to_vec())?;
+	d.set_item("mech_flags", s.mech_flags)?;
 	Ok(d)
 }
 
@@ -1429,6 +1430,7 @@ fn infos_vec_to_dict<'py>(py: Python<'py>, infos: &[BalStepInfo]) -> PyResult<Bo
 	d.set_item("hand_score", f64_col(|s| s.hand_score))?;
 	d.set_item("deck_drop", f32_col(|s| s.deck_drop))?;
 	d.set_item("round_start", u8_col(|s| s.round_start))?;
+	d.set_item("mech_flags", u8_col(|s| s.mech_flags))?;
 	let metrics: Vec<f32> = infos.iter().flat_map(|s| s.deck_metrics).collect();
 	d.set_item(
 		"deck_metrics",

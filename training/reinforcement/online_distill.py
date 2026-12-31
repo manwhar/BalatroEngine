@@ -58,6 +58,7 @@ class OnlineDistillConfig:
     emb_fix: bool = False            # Initialize/rescale nn.Embedding tables to std=0.02 (student only)
     ent_enc: str = "id"              # "id" | "rolemat" declarative entity encoder (student only)
     joker_filters: bool = False      # Enable zero-cost TRIGGER_JOKER_i play/discard filters
+    joker_filter_direct: bool = False # Use lse_other-centered direct per-joker logits instead of global jmove_gate
     run_root: str = ""               # Optional override base dir (defaults to training/{weights,metrics})
     resume: bool = False
     seed: int = 0
@@ -521,6 +522,7 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
         emb_fix=(True if cfg.emb_fix else None),
         ent_enc=(cfg.ent_enc if cfg.ent_enc != "id" else None),
         joker_filters=(True if cfg.joker_filters else None),
+        joker_filter_direct=(True if cfg.joker_filter_direct else None),
         weights=student_init,
         len_buckets=cfg.len_buckets,
         compile_model=cfg.compile_model,
@@ -567,7 +569,7 @@ def train_online_distill(cfg: OnlineDistillConfig) -> dict[str, Any]:
         reward_win=1.0,
         reward_lose=0.0,
         reorder_mask=cfg.reorder_mask,
-        joker_filters=cfg.joker_filters,
+        joker_filters=bool(cfg.joker_filters or getattr(s_raw, "joker_filters", False)),
         disable_softlocks=cfg.disable_softlocks,
         obs_hide_face_down=cfg.obs_hide_face_down,
         threads=cfg.env_threads,
@@ -980,6 +982,7 @@ def parse_args(argv: list[str] | None = None) -> OnlineDistillConfig:
     p.add_argument("--emb-fix", action="store_true", help="Init/rescale student nn.Embedding tables to std=0.02 (excludes zero-init embs).")
     p.add_argument("--ent-enc", choices=("id", "rolemat"), default="id", help="Student entity encoder: plain id table or declarative rolemat.")
     p.add_argument("--joker-filters", action="store_true", help="Enable zero-cost TRIGGER_JOKER_i play/discard filters.")
+    p.add_argument("--joker-filter-direct", action="store_true", help="Use lse_other-centered direct per-joker logits instead of global jmove_gate.")
     p.add_argument("--run-root", default="")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--seed", type=int, default=0)
@@ -1046,6 +1049,7 @@ def parse_args(argv: list[str] | None = None) -> OnlineDistillConfig:
         emb_fix=bool(ns.emb_fix),
         ent_enc=str(ns.ent_enc),
         joker_filters=bool(ns.joker_filters),
+        joker_filter_direct=bool(ns.joker_filter_direct and ns.joker_filters),
         run_root=ns.run_root,
         resume=ns.resume,
         seed=ns.seed,

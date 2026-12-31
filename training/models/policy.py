@@ -160,6 +160,7 @@ class Policy(nn.Module):
         emb_fix: bool = False,
         ent_enc: str = "id",
         joker_filters: bool = False,
+        joker_filter_direct: bool = False,
         rc_skip_gate: bool = False,
     ):
         super().__init__()
@@ -176,6 +177,7 @@ class Policy(nn.Module):
         self.emb_fix = bool(emb_fix)
         self.ent_enc = str(ent_enc or "id")
         self.joker_filters = bool(joker_filters)
+        self.joker_filter_direct = bool(joker_filter_direct and self.joker_filters)
         self.rc_skip_gate_enabled = bool(rc_skip_gate)
         if self.ent_enc not in ("id", "rolemat"):
             raise ValueError(f"Unknown ent_enc: {self.ent_enc!r} (expected 'id' or 'rolemat')")
@@ -308,6 +310,11 @@ class Policy(nn.Module):
             torch.tensor([a.startswith(JOKER_MOVES) for a in self.actions]),
             persistent=False,
         )
+        self.register_buffer(
+            "jfront_mask",
+            torch.tensor([a.startswith("JOKER_FRONT_") for a in self.actions]),
+            persistent=False,
+        )
         _ent_excl = ("JOKER_RIGHT_", "JOKER_BACK_") if self.joker_filters else JOKER_MOVES
         self.register_buffer(
             "reorder_ent_mask",
@@ -354,6 +361,13 @@ class Policy(nn.Module):
         nn.init.zeros_(self.jmove_gate.bias)
         if self.joker_filters:
             nn.init.constant_(self.jmove_gate.bias, -3.0)
+        if self.joker_filter_direct:
+            # Direct lse_other-centered per-joker logits replace the single shared jmove_gate.
+            self.jmove_gate.requires_grad_(False)
+            jf_v = next(i for i, (pref, _) in enumerate(VERBS) if pref == "JOKER_FRONT_")
+            nn.init.zeros_(self.verb_head.weight[jf_v])
+            if self.verb_head.bias is not None:
+                nn.init.constant_(self.verb_head.bias[jf_v], -3.5)
         if self.rc_skip_gate_enabled:
             self.rc_skip_gate: nn.Linear | None = nn.Linear(d, 1)
             nn.init.zeros_(self.rc_skip_gate.weight)
@@ -781,23 +795,35 @@ class Policy(nn.Module):
     def action_dist(self, logits: torch.Tensor, ro: torch.Tensor, mask: torch.Tensor):
         if ro.dim() == 3:
             ro = ro[:, 0]
-        m_jm = mask & self.jmove_mask
-        m_other = mask & ~self.jmove_mask
-        any_jm = m_jm.any(1, keepdim=True)
-        other_logits = logits.float().masked_fill(~m_other, -1e9)
-        if self.joker_filters:
+        if self.joker_filters and self.joker_filter_direct:
+            m_other = mask & ~self.jfront_mask
             has_other = m_other.any(1, keepdim=True)
+            other_logits = logits.float().masked_fill(~m_other, -1e9)
             safe_other = torch.where(has_other, other_logits, torch.zeros_like(other_logits))
             lse_other = torch.logsumexp(safe_other, dim=-1, keepdim=True)
-            gate_raw = torch.where(has_other, lse_other + self.jmove_gate(ro).float(), self.jmove_gate(ro).float())
+            jf_logits = torch.where(has_other, lse_other + logits.float(), logits.float())
+            combined = torch.where(self.jfront_mask, jf_logits, logits.float()).masked_fill(~mask, -1e9)
+            lp_all = F.log_softmax(combined, dim=-1)
+            p_all = lp_all.exp()
+            ent_full = -(p_all * lp_all).sum(-1)
         else:
-            gate_raw = self.jmove_gate(ro).float()
-        gate_l = gate_raw.masked_fill(~any_jm, -1e9)
-        lp_top = F.log_softmax(torch.cat([other_logits, gate_l], dim=1), -1)
-        lp_sub = F.log_softmax(logits.float().masked_fill(~m_jm, -1e9), -1)
-        lp_all = torch.where(self.jmove_mask, lp_top[:, -1:] + lp_sub, lp_top[:, :-1]).masked_fill(~mask, -1e9)
-        p_top, p_sub = lp_top.exp(), lp_sub.exp()
-        ent_full = -(p_top * lp_top).sum(-1) + p_top[:, -1].detach() * (-(p_sub * lp_sub).sum(-1)) * any_jm.squeeze(1)
+            m_jm = mask & self.jmove_mask
+            m_other = mask & ~self.jmove_mask
+            any_jm = m_jm.any(1, keepdim=True)
+            other_logits = logits.float().masked_fill(~m_other, -1e9)
+            if self.joker_filters:
+                has_other = m_other.any(1, keepdim=True)
+                safe_other = torch.where(has_other, other_logits, torch.zeros_like(other_logits))
+                lse_other = torch.logsumexp(safe_other, dim=-1, keepdim=True)
+                gate_raw = torch.where(has_other, lse_other + self.jmove_gate(ro).float(), self.jmove_gate(ro).float())
+            else:
+                gate_raw = self.jmove_gate(ro).float()
+            gate_l = gate_raw.masked_fill(~any_jm, -1e9)
+            lp_top = F.log_softmax(torch.cat([other_logits, gate_l], dim=1), -1)
+            lp_sub = F.log_softmax(logits.float().masked_fill(~m_jm, -1e9), -1)
+            lp_all = torch.where(self.jmove_mask, lp_top[:, -1:] + lp_sub, lp_top[:, :-1]).masked_fill(~mask, -1e9)
+            p_top, p_sub = lp_top.exp(), lp_sub.exp()
+            ent_full = -(p_top * lp_top).sum(-1) + p_top[:, -1].detach() * (-(p_sub * lp_sub).sum(-1)) * any_jm.squeeze(1)
         # Exclude REORDER_JOKERS / JOKER_* and SELL_* from the action entropy bonus so PPO cannot farm
         # no-op reorders or dump 50-60% of the shop entropy bonus onto 5-7 SELL_* slots over END_SHOP/REROLL.
         m_non_ro = mask & ~(self.reorder_ent_mask | self.sell_ent_mask)

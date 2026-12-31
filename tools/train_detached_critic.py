@@ -71,6 +71,8 @@ def _batched_rollout_outcomes(
     threads: int = 16,
     max_ep_steps: int = 650,
     amp: bool = True,
+    greedy: bool = True,
+    combat_solver: bool = False,
     desc: str = "CRN Rollouts",
 ) -> np.ndarray:
     total = len(snapshots)
@@ -114,11 +116,12 @@ def _batched_rollout_outcomes(
             hctx_t = torch.from_numpy(hctx_np).to(dev, non_blocking=True)
             with torch.inference_mode():
                 a, _, _, pk, _, _ = model.act(
-                    x, m, sp, hctx_t, hctx_np, amp=amp, pick_fn=net.pick_roll, greedy=True
+                    x, m, sp, hctx_t, hctx_np, amp=amp, pick_fn=net.pick_roll, greedy=greedy
                 )
             a_np = a.cpu().numpy().astype(np.int32)
             pk_np = pk.cpu().numpy().astype(np.int32)
-            vec.apply_combat_solver(a_np, pk_np, active, full_combat=False, fast_guard=True)
+            if combat_solver:
+                vec.apply_combat_solver(a_np, pk_np, active, full_combat=False, fast_guard=True)
             o, _, term, trunc, info = vec.step(a_np, pk_np)
             slot_steps += 1
             slot_won |= info["won"].astype(bool) | (info["ante"] > 8)
@@ -218,6 +221,8 @@ def _collect_mc_and_pairs(
     threads: int,
     batch_games: int = 256,
     amp: bool = True,
+    greedy: bool = True,
+    combat_solver: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Collects on/off-policy full-game MC trajectories + counterfactual sibling CRN pairs."""
     rng = np.random.default_rng(seed + 4242)
@@ -239,7 +244,6 @@ def _collect_mc_and_pairs(
     ep_gid: list[int] = list(range(cap))
     ep_steps = np.zeros(cap, dtype=np.int32)
     ep_won = np.zeros(cap, dtype=bool)
-    ep_offpol = np.array([i % 2 == 1 for i in range(cap)], dtype=bool)
     next_gid = cap
     done_games = 0
     wins = 0
@@ -284,7 +288,8 @@ def _collect_mc_and_pairs(
                         no_pick = [
                             int(ai)
                             for ai in legal
-                            if int(vec._specs[s_i, max(0, int(model.sel_vmap[ai].item())), 1]) < 0
+                            if int(model.sel_vmap[ai].item()) < 0
+                            or int(vec._specs[s_i, int(model.sel_vmap[ai].item()), 1]) < 0
                         ]
                         if len(no_pick) < 2:
                             continue
@@ -317,16 +322,15 @@ def _collect_mc_and_pairs(
                 hctx_np = vec._hctx
                 hctx_t = torch.from_numpy(hctx_np).to(dev, non_blocking=True)
                 with torch.inference_mode():
-                    # Half greedy, half T=1.0 sampled for off-policy coverage
-                    a_g, _, _, pk_g, _, _ = model.act(x_t, m_t, sp_t, hctx_t, hctx_np, amp=amp, pick_fn=net.pick_roll, greedy=True)
-                    a_s, _, _, pk_s, _, _ = model.act(x_t, m_t, sp_t, hctx_t, hctx_np, amp=amp, pick_fn=net.pick_roll, greedy=False, action_temp=1.0)
-                a_np = a_g.cpu().numpy().astype(np.int32)
-                pk_np = pk_g.cpu().numpy().astype(np.int32)
-                a_s_np = a_s.cpu().numpy().astype(np.int32)
-                pk_s_np = pk_s.cpu().numpy().astype(np.int32)
-                use_s = ep_offpol & is_macro
-                a_np[use_s] = a_s_np[use_s]
-                pk_np[use_s] = pk_s_np[use_s]
+                    a_t, _, _, pk_t, _, _ = model.act(
+                        x_t, m_t, sp_t, hctx_t, hctx_np,
+                        amp=amp, pick_fn=net.pick_roll, greedy=greedy,
+                        action_temp=(1.0 if not greedy else 1.0),
+                    )
+                a_np = a_t.cpu().numpy().astype(np.int32)
+                pk_np = pk_t.cpu().numpy().astype(np.int32)
+                if combat_solver:
+                    vec.apply_combat_solver(a_np, pk_np, None, full_combat=False, fast_guard=True)
 
                 o, _, term, trunc, info = vec.step(a_np, pk_np)
                 ep_steps += 1
@@ -354,7 +358,6 @@ def _collect_mc_and_pairs(
                     ep_steps[si] = 0
                     ep_won[si] = False
                     ep_gid[si] = next_gid
-                    ep_offpol[si] = (next_gid % 2 == 1)
                     ndk = decks_cycle[next_gid % len(decks_cycle)]
                     vec.set_deck(si, ndk, 8)
                     ev_r = BalatroEnv(deck=ndk, stake=8, max_steps=650, endless_ante=8, reorder_mask=True, joker_filters=use_jf, obs_hide_face_down=True, disable_softlocks=True)
@@ -390,6 +393,8 @@ def _collect_mc_and_pairs(
             batch_size=min(1024, len(p_envs)),
             threads=threads,
             amp=amp,
+            greedy=greedy,
+            combat_solver=combat_solver,
             desc="Pair CRN Rollouts",
         ).reshape(len(cf_pairs), 2, pair_worlds)
         p_q = p_out.mean(axis=2)
@@ -439,6 +444,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--lambda-rank", type=float, default=0.35)
     p.add_argument("--rank-margin", type=float, default=0.02)
     p.add_argument("--cal-ql-alpha", type=float, default=0.0, help="Optional conservative offset penalty on BU states (<=0.10).")
+    p.add_argument("--combat-solver", action="store_true", help="Enable Rust combat solver during MC/CRN rollouts (default off to match raw greedy).")
+    p.add_argument("--no-greedy", action="store_true", help="Use sampled rollouts instead of greedy rollouts for CRN target estimation.")
     p.add_argument("--seed", type=int, default=12345)
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -464,9 +471,18 @@ def main(argv: list[str] | None = None) -> None:
     ).to(dev)
 
     cache_p = Path(args.cache) if args.cache else None
+    req_greedy = not bool(args.no_greedy)
+    req_solver = bool(args.combat_solver)
     if cache_p is not None and cache_p.exists():
         print(f"[DetachedCritic] Loading cached features from {cache_p}", flush=True)
         cache = torch.load(cache_p, map_location="cpu", weights_only=False)
+        c_greedy = cache.get("greedy")
+        c_solver = cache.get("combat_solver")
+        if (c_greedy is not None and bool(c_greedy) != req_greedy) or (c_solver is not None and bool(c_solver) != req_solver):
+            raise ValueError(
+                f"Cached features at {cache_p} have greedy={c_greedy}, combat_solver={c_solver}, "
+                f"which mismatches CLI greedy={req_greedy}, combat_solver={req_solver}. Delete cache or pass a new --cache path."
+            )
     else:
         rng = np.random.default_rng(args.seed)
         print(f"[DetachedCritic] Collecting BU Reanalyze ({args.n_bu} x K={args.bu_worlds}) + MC ({args.n_games}g) + Pairs ({args.n_pairs} x K={args.pair_worlds})...", flush=True)
@@ -487,6 +503,8 @@ def main(argv: list[str] | None = None) -> None:
                 batch_size=min(1024, len(bu_roll_envs)),
                 threads=args.threads,
                 amp=amp,
+                greedy=not args.no_greedy,
+                combat_solver=bool(args.combat_solver),
                 desc="BU Reanalyze",
             ).reshape(len(bu_envs), args.bu_worlds)
             bu_y = bu_out.mean(axis=1).astype(np.float32)
@@ -507,6 +525,8 @@ def main(argv: list[str] | None = None) -> None:
             seed=args.seed,
             threads=args.threads,
             amp=amp,
+            greedy=not args.no_greedy,
+            combat_solver=bool(args.combat_solver),
         )
         mc_ro, mc_ctx = _extract_ro_ctx_batched(net.model, critic, mc_obs, dev, amp=amp)
         if len(p_q) > 0:
@@ -520,6 +540,8 @@ def main(argv: list[str] | None = None) -> None:
 
         cache = {
             "weights": str(args.weights),
+            "greedy": req_greedy,
+            "combat_solver": req_solver,
             "bu_ro": torch.from_numpy(bu_ro),
             "bu_ctx": torch.from_numpy(bu_ctx),
             "bu_y": torch.from_numpy(bu_y),
