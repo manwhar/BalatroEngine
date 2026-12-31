@@ -335,7 +335,7 @@
 ## 5. Narrow List of Likely Benign Playstyle Differences
 
 *(Kept strictly conservative — assuming divergence from BU is a leak unless clearly proven otherwise.)*
-1. **`j_mail` Discard Hit Rate (`95.5%` Bot vs `51.1%` BU):** Bot plays Mail-In Rebate cleaner than BU in raw matching rate (though we should still watch that it doesn't greed Mail money when lethal/survival is at stake — see `notes/early_fail_human_audit.txt`).
+1. **`j_mail` Discard Hit Rate (`95.5%` Bot vs `51.1%` BU):** Bot plays Mail-In Rebate cleaner than BU in raw matching rate (though we should still watch that it doesn't greed Mail money when lethal/survival is at stake — see [`early_loss_human_audit.txt`](early_loss_human_audit.txt)).
 2. **`purple_disc` (`98.7%` vs `79.9%`) & `steel_all` (`89.3%` vs `81.9%`):** Bot strictly outperforms or matches BU on Purple Seal discarding and Steel/Blue retention.
 3. **`j_green_joker` (`+2.14/r` vs `+1.98/r`), `j_flash` (`+3.37/r` vs `+2.93/r`), `j_constellation` (`+0.183/r` vs `+0.146/r`), `j_campfire` (`+0.651/r` vs `+0.550/r`):** Valid high-consistency Pair-era scaling engine that got Bot from `60%` to `73.6%` — the bug is NOT using `Pair`, it's *refusing* to pivot off `Pair` or trigger `j_dna`/`j_trading`/`j_sixth_sense`/`j_square`/`4oaK` when the seed offers them!
 4. **Skipping `v_magic_trick`, `v_planet_merchant`, `v_planet_tycoon` (`0.0%` Bot vs `0.5–1.3%` BU):** Optimal consensus.
