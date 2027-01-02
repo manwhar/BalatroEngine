@@ -1076,12 +1076,47 @@ Every prior attempt to fine-tune the `43M` shared trunk on macro overrides suffe
 
    - **Key finding:** PPO eliminated `97%` of `ws_v7b`'s spurious `j_ride_the_bus` clicks (`219 → 6`, which caused `-10` of `ws_v7b`'s `-21` net losses!) while yielding `j_dna +9`, `j_trousers +9`, `j_superposition +7`, `j_runner +5`, `j_sixth_sense +4`, `j_hit_the_road +3`, `j_red_card +2`, `j_ceremonial +2`.
 
-4. **Finalized Ready-to-Launch Full `750M`-Step Leg 4 Command (`rl_d512_rolemat_v4_leg4_750m`, ~`58h–90h` depending on system load):**
+4. **Finalized Ready-to-Launch Full `750M`-Step Leg 4 Command (`rl_d512_rolemat_v4_leg4_750m`):**
+   - *(Superseded by §4.22 below, which eliminates the `-2.0` `d_h` trunk drift on Tier 2 filter jokers via `v4` pruned 7-outlier filters + per-joker `jf_joker_bias` + compact `||verb_head[9]||`.)*
+
+### 4.22 Eliminating the `-2.0` Trunk-Drift Bottleneck (`v4` Wheel, `jf_joker_bias`, `warmstart_mechanics_v8`, & `v4_ws8_pilot`) (`01/02/2027`)
+
+1. **Exact Root-Cause Diagnosis of `v4_ws7_pilot` Tier 2 Decay:**
+   - Exact logit-shift decomposition (`warmstart_mechanics_v7b → v4_ws7_pilot`) proved that `verb_head[9].bias` barely moved (`-0.0017`) and `verb_head[9].weight` had `cos=0.9999`, yet **every filter joker dropped by `-1.90` to `-2.26` logits** — **`78%` (`d_h = -1.65`) came from the 12-layer Muon Transformer trunk shifting all joker embeddings `h_joker` along `-verb_head[9].weight`!**
+   - **Cause:** `~90%` of `JOKER_FRONT` legal masks came from 12 common/already-native jokers (`RideTheBus`, `Blackboard`, `CardSharp`, `Trousers`, `Half`, `Baron`, `ShootTheMoon`, `ReservedParking`, `Square`, `TodoList`, `Runner`, `Castle`) where PPO pushed negative gradients through an oversized `||verb_head[9].weight|| = 1.63` into the shared Muon trunk, dragging rare outliers (`DNA`, `Trading Card`, `Sixth Sense`, `Faceless`, `Hit the Road`, `Superposition`, `Obelisk`) down by `-2.0` logits.
+
+2. **3-Part Architectural & Engine Fix (`v4` Release Wheel, `79+66` Rust tests passed, `OBS_SIZE=9487` unchanged):**
+   - **Pruned [joker_filters.rs](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/reinforcement/antezero_sim_rs/sim/src/balatro/joker_filters.rs) to ONLY the 7 true outlier jokers:** `Dna`, `Trading`, `SixthSense`, `Faceless`, `HitTheRoad`, `Superposition`, `Obelisk`. *(Removed the 12 native/trap jokers — `Castle`/`Square`/`Runner`/`TodoList`/`Wee` already improved natively via `v3` `discard_preview` + `tactical_preview`.)*
+   - **Added per-joker `jf_joker_bias` (`nn.Embedding(N_CENTER+1, 1)`, zero-init, Adam-routed)** in [policy.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/models/policy.py), [io.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/models/io.py), and [optim.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/training/models/optim.py), so each filter joker has an independent threshold with zero cross-joker interference and zero backprop into `h_joker`.
+   - **Compact `verb_head[9]` L2 (`0.05 * ||w_9||²`) in `--heads-only` [warmstart_mechanics.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/warmstart_mechanics.py):** Reduced `||verb_head.weight[9]||` by **`3.55×`** (`1.6326 → 0.4603`) while `jf_joker_bias` absorbed per-joker baselines cleanly (`j_dna +0.47`, `j_sixth_sense +0.50`, `j_hit_the_road +0.17`, `j_obelisk -0.55`).
+
+3. **`warmstart_mechanics_v8/best.pt` Validation — ✅ NEW RECORD ZERO-SHOT WARM-START:**
+   - **Exact `1,024`-seed paired vs `leg3_v4` ([paired_leg3_vs_ws_v8_1024.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/paired_leg3_vs_ws_v8_1024.json)):** **`-0.20pp`** (`78.03%` vs `78.22%`, `ante=7.90`, `gain=1, reg=3, net=-2, McNemar_z=-1.00`), **`0` spurious non-target clicks**.
+   - **Official `10,000g` fresh Gold Stake (`seed=300000`, [warmstart_mechanics_v8_10000.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/warmstart_mechanics_v8_10000.json)):** **`75.91% [75.06%..76.74%]`**, `mean_ante=7.82`, `blinds=21.36` (**`+0.80pp` above `v7b`, `+0.62pp` above Leg 3 `100k`**; `b_abandoned 79.46%`, `b_red 79.46%`, `b_painted 78.68%`, `b_plasma 70.57%`, `b_black 43.18%`).
+   - **Probe ([probe_mechanics_warmstart_v8.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/probe_mechanics_warmstart_v8.json)):** `j_dna 100%`, `j_trading 90%`, `j_hit_the_road 78.9%`, `j_superposition 68.4%`, `j_faceless 62.5%`, `j_sixth_sense 60.0%`, `j_obelisk 17.5%`, `RedCard 30.0%`, `Luchador 75.0%`.
+
+4. **Apples-to-Apples `20M`-Step `T=128` PPO Retention Pilot (`rl_d512_rolemat_v4_ws8_pilot`, `u=306`) — ✅ `55×` LESS DRIFT, `97%` GREEDY FILTER RETENTION:**
+   - **Exact trunk-drift reduction (`v8 → v4_ws8_pilot`):** `d_h` collapsed **`-1.65 → -0.03` (`55×` reduction)**; `d_tot` collapsed **`-2.05 → -0.17` (`12×` reduction)**.
+   - **Post-20M probe ([probe_mechanics_v4_ws8_pilot.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/probe_mechanics_v4_ws8_pilot.json)):** `j_dna 97.5%` greedy (`p=60.6%`), `j_trading 87.5%` (`p=50.6%`), `j_hit_the_road 73.7%` (`p=50.1%`), `j_sixth_sense 60.0%` (`p=59.2%`), `j_faceless 53.1%` (`p=49.2%`), `j_superposition 52.6%` (`p=44.6%`), `j_obelisk 12.5%` (`p=31.8%`), `RedCard 23.3%`, `Luchador 75.0%` (`p=57.7%`).
+   - **Early → Mid → Late `metrics.csv` trends:** `mech_trd 9.80 → 10.17 → 9.08` (`2,834` total, `3.2×` `v4_ws7_pilot` Late), `mech_six 1.96 → 2.35 → 2.25` (`714` total, `3.2×`), `mech_face 14.72 → 13.08 → 10.15` (`3,637` total, `3.0×`), `mech_dna 0.56 → 0.97 → 0.63` (`199` total, `1.6×`), `mech_htr 12.22 → 10.37 → 10.92` (`3,320` total), `mech_cas 249 → 261` (`80,319`), `mech_todo 59 → 65` (`19,008`), `mech_sq 27 → 29` (`8,347`), `mech_bp 11.8 → 13.7` (`4,124`), `mech_luch 21.0` (`6,375`), `mech_rc 23.1 → 19.6` (`6,336`); `act_jfilter_share` rock steady at `0.0008 → 0.0008 → 0.0006`.
+   - **Official `10,000g` fresh Gold Stake (`seed=300000`, [v4_ws8_pilot_10000.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/v4_ws8_pilot_10000.json)):** **`75.57% [74.72%..76.40%]`**, `mean_ante=7.82`, `blinds=21.41`, **`b_black=45.73%`** (`+3.97pp` vs Leg 3 `100k`, `+4.65pp` vs `v4_ws7_pilot`!), `b_red=80.66%`, `b_blue=89.21%`, `b_yellow=88.16%`, `b_zodiac=82.58%`, `b_checkered=79.31%`.
+   - **`3,000g` Exact Paired Activation Audit (`seed=300000`, [paired_3000_leg3_ws8_pilot.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/paired_3000_leg3_ws8_pilot.json)):**
+
+| Model | Win Rate (`n=3,000`) | `jf_clicks` (non-tgt) | `mech_trd` | `mech_six` | `mech_face` | `mech_dna` (`jf`) | `mech_htr` (`jf`) | `jf[sup/ob]` | `mech_rc` | `mech_cas` | `mech_todo` | `mech_luch` | `mech_bp` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `leg3_v4` | `76.33%` (`2,290`) | `0` (`0`) | `0` | `0` | `16` | `0` (`0`) | `95` (`0`) | `0 / 0` | `26` | `3,957` | `859` | `342` | `249` |
+| `v4_ws7_pilot` (pre-fix) | `76.47%` (`2,294`) | `26` (`7`) | `1` | `1` | `18` | `0` (`1`) | `85` (`4`) | `0 / 0` | `161` | `4,229` | `885` | `302` | `343` |
+| `ws_v8` | `76.13%` (`2,284`) | `387` (`0`) | `39` | `45` | `175` | `2` (`16`) | `106` (`26`) | `34 / 48` | `186` | `4,014` | `853` | `344` | `265` |
+| **`v4_ws8_pilot` (post-fix)** | **`76.20%` (`2,286`)** | **`375` (`0`)** | **`56`** | **`31`** | **`154`** | **`2` (`23`)** | **`107` (`24`)** | **`33 / 54`** | **`165`** | **`4,321`** | **`886`** | **`338`** | **`267`** |
+
+   - **PPO *grew* live greedy `j_trading` (`39 → 56` triggers, `47 → 66` clicks, `net=+5`), `j_dna` (`16 → 23` clicks, `net=+4`), `j_obelisk` (`48 → 54`), while `j_todo_list (+12)`, `j_superposition (+8)`, `j_runner (+7)`, `j_hit_the_road (+5)`, `j_castle (+3)`, `j_luchador (+3)` all turned winrate-positive on exact paired seeds.**
+
+5. **Finalized Ready-to-Launch Full `750M`-Step Leg 4 Command (`rl_d512_rolemat_v4_leg4_750m`):**
    ```bash
    python -m training.reinforcement \
      --name d512_rolemat_v4_leg4_750m \
-     --weights training/weights/rl_d512_rolemat_v4_ws7_pilot/ckpt.pt \
-     --anchor-weights training/weights/warmstart_mechanics_v7b/best.pt \
+     --weights training/weights/rl_d512_rolemat_v4_ws8_pilot/ckpt.pt \
+     --anchor-weights training/weights/warmstart_mechanics_v8/best.pt \
      --preset d512 --ent-enc rolemat --multi-glob-tokens --deck-seal-tokens \
      --critic-type hl_gauss_pwin --aux-heads --aux-version 2 --aux-coef 0.25 \
      --critic-warmup-updates 0 --vf-coef 0.166667 \
@@ -1099,3 +1134,9 @@ Every prior attempt to fine-tune the `43M` shared trunk on macro overrides suffe
      --total-steps 750000000 --eval-every 500 --eval-episodes 300 --eval-seed 200000 --save-every 250 \
      --seed 11 --compile --async-collect
    ```
+
+6. **Queued Post-Leg-4 / Leg 5 Clean Isolated Ablations (Keep Out of Leg 4 for Experimental Hygiene):**
+   - **Frontier Seed Mining + Search-Solved Hard Seeds (ExIt/CRN):** Mine `10–70%` stochastic WR frontier seeds (especially `b_black`/`b_nebula`/`b_plasma` Ante 1–3) + distill hybrid-search wins on Leg 4 losses.
+   - **Ante-Scheduled Entropy:** Higher entropy in Ante 1–3 (`~1.5×`) with tapered low floor (`~0.15–0.25×` or low-temp sampling, decoupled from global `ent_target` controller) in Ante 7–8 to cut late-Ante stochastic blunders without killing Ante 8 Boss adaptation.
+   - **Ceremonial Dagger Full Fix (if Leg 4 `shop_preview` carry-protection + `mech_dag` isn't sufficient):** Add `+2 × sell_cost` permanent Mult fodder valuation to `shop_preview.rs` `item_feats` when holding active Dagger with a free slot + one-click `BlindSelect` placement (or `REORDER_JOKERS`-only LoRA without touching combat `PickLoop`).
+   - **Deck-Routed Specialists (`b_black`, `b_nebula`, `b_plasma`)** & **Pre-First-Shop Voucher Obs Leak Fix** (cleanest at a fresh obs/checkpoint boundary).
