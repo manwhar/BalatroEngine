@@ -1240,30 +1240,30 @@ def _build_sampler_buckets(train_buf: dict[str, torch.Tensor]) -> list[tuple[str
     }
 
     s1_weights = {
-        "dna_pos": 1.6,
-        "trading_pos": 1.6,
-        "sixth_pos": 1.8,
-        "square_pos": 0.60,
-        "obelisk_pos": 0.35,
-        "faceless_pos": 1.25,
-        "todo_pos": 1.25,
-        "runner_pos": 1.05,
-        "htr_pos": 1.20,
-        "castle_pos": 1.15,
-        "superposition_pos": 1.05,
+        "dna_pos": 1.60,
+        "trading_pos": 1.60,
+        "sixth_pos": 1.80,
+        "square_pos": 0.25,
+        "obelisk_pos": 0.25,
+        "faceless_pos": 1.00,
+        "todo_pos": 0.05,
+        "runner_pos": 0.30,
+        "htr_pos": 1.10,
+        "castle_pos": 0.15,
+        "superposition_pos": 0.75,
     }
     neg_weights = {
         "dna_neg": 0.55,
         "trading_neg": 0.55,
         "sixth_neg": 0.55,
-        "square_neg": 1.00,
-        "obelisk_neg": 0.85,
-        "faceless_neg": 0.75,
-        "todo_neg": 0.75,
-        "runner_neg": 0.70,
-        "htr_neg": 0.75,
-        "castle_neg": 0.70,
-        "superposition_neg": 0.70,
+        "square_neg": 1.50,
+        "obelisk_neg": 1.10,
+        "faceless_neg": 0.90,
+        "todo_neg": 2.20,
+        "runner_neg": 1.40,
+        "htr_neg": 0.85,
+        "castle_neg": 1.80,
+        "superposition_neg": 1.00,
     }
 
     buckets: list[tuple[str, np.ndarray, float]] = []
@@ -1284,9 +1284,9 @@ def _build_sampler_buckets(train_buf: dict[str, torch.Tensor]) -> list[tuple[str
         elif cname in neg_cats:
             buckets.append((cname, idxs, neg_weights[cname] * min(1.0, math.sqrt(len(idxs) / 60.0))))
         elif cname == "red_card_skip":
-            buckets.append((cname, idxs, 1.0 * min(1.0, math.sqrt(len(idxs) / 60.0))))
+            buckets.append((cname, idxs, 0.95 * min(1.0, math.sqrt(len(idxs) / 60.0))))
         elif cname == "red_card_pick":
-            buckets.append((cname, idxs, 1.1 * min(1.0, math.sqrt(len(idxs) / 60.0))))
+            buckets.append((cname, idxs, 1.25 * min(1.0, math.sqrt(len(idxs) / 60.0))))
         elif cname == "luchador_keep":
             buckets.append((cname, idxs, 1.1 * min(1.0, math.sqrt(len(idxs) / 60.0))))
         else:
