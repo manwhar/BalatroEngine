@@ -30,6 +30,12 @@ JF_JOKERS: tuple[str, ...] = (
     "j_sixth_sense",
     "j_square",
     "j_obelisk",
+    "j_faceless",
+    "j_todo_list",
+    "j_runner",
+    "j_hit_the_road",
+    "j_castle",
+    "j_superposition",
     "j_ride_the_bus",
     "j_blackboard",
     "j_trousers",
@@ -89,6 +95,7 @@ def probe_checkpoint(
 
     rng = np.random.default_rng(123)
     rc_skip_gate_on = getattr(model, "rc_skip_gate", None) is not None
+    luch_sell_gate_on = getattr(model, "luch_sell_gate", None) is not None
 
     with torch.no_grad():
         for row, st in rows:
@@ -209,6 +216,7 @@ def probe_checkpoint(
         "joker_filters": use_jf,
         "joker_filter_direct": use_jfd,
         "rc_skip_gate": rc_skip_gate_on,
+        "luch_sell_gate": luch_sell_gate_on,
         "overall_jf": {
             "n_obs": len(all_p_jf),
             "gate_mean": float(np.mean(all_gate)) if all_gate else 0.0,
@@ -236,7 +244,7 @@ def probe_checkpoint(
 def _print_summary(res: dict[str, Any]) -> None:
     oj = res["overall_jf"]
     gate_lbl = "logit" if res.get("joker_filter_direct") else "gate"
-    print(f"\n[Probe] {res['weights']} | jf={res['joker_filters']} direct={res.get('joker_filter_direct', False)} rc_skip_gate={res['rc_skip_gate']}")
+    print(f"\n[Probe] {res['weights']} | jf={res['joker_filters']} direct={res.get('joker_filter_direct', False)} rc_skip_gate={res['rc_skip_gate']} luch_sell_gate={res.get('luch_sell_gate', False)}")
     print(f"  Overall TRIGGER_JOKER (n={oj['n_obs']}): {gate_lbl}={oj['gate_mean']:.3f}  p_mean={oj['p_jf_mean']:.5f}  p_med={oj['p_jf_median']:.5f}")
     for jk, s in res["joker_filters_by_joker"].items():
         print(

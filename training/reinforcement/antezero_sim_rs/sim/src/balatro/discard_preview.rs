@@ -96,6 +96,9 @@ pub(super) fn write_discard_preview(
 	let has_baron = has_joker(Joker::Baron);
 	let has_stm = has_joker(Joker::ShootTheMoon);
 	let has_parking = has_joker(Joker::ReservedParking);
+	let has_hit_road = has_joker(Joker::HitTheRoad);
+	let has_castle = has_joker(Joker::Castle);
+	let has_faceless = has_joker(Joker::Faceless);
 	let pareidolia = g.areas.pareidolia();
 	let mail_rank = g.round.mail_rank.rank;
 	let core = core_ctx(g, hide_face_down);
@@ -144,6 +147,14 @@ pub(super) fn write_discard_preview(
 
 	// Count face-up hand cards by suit and rank.
 	let nh = g.areas.hand.cards.len().min(MAX_HAND);
+	let face_in_hand = g
+		.areas
+		.hand
+		.cards
+		.iter()
+		.take(nh)
+		.filter(|c| !(hide_face_down && c.core.face_down) && c.is_face(pareidolia))
+		.count();
 	let mut hand_suit_cnt = [0usize; 4];
 	let mut hand_suit_chips = [0usize; 4];
 	let mut hand_rank_cnt = [0usize; 13];
@@ -351,7 +362,11 @@ pub(super) fn write_discard_preview(
 			}
 		}
 		let want_discard = !c.core.debuff
-			&& (c.seal == Some(Seal::Purple) || (has_mail && c.effective_rank() == Some(mail_rank)));
+			&& (c.seal == Some(Seal::Purple)
+				|| (has_mail && c.effective_rank() == Some(mail_rank))
+				|| (has_hit_road && !c.is_stone() && c.rank == Rank::Jack)
+				|| (has_castle && c.is_suit(g.round.castle_suit, SuitTest::Scoring, smeared))
+				|| (has_faceless && face_in_hand >= 3 && c.is_face(pareidolia)));
 		let want_keep = !c.core.debuff
 			&& (c.seal == Some(Seal::Blue)
 				|| c.enhancement == Enhancement::Gold
@@ -510,5 +525,38 @@ mod tests {
 		assert_eq!(cards[4], 1.0, "TD should be flush keeper");
 		assert_eq!(cards[16], 0.0, "2C should not be flush keeper");
 		assert_eq!(cards[28], 0.0, "5C should not be flush keeper");
+	}
+
+	#[test]
+	fn discard_preview_marks_hit_road_castle_and_faceless() {
+		let mut g = Game::new_run("DISCOUTL", Back::Red, Stake::Gold);
+		g.step(Action::SelectBlind).expect("enter combat");
+		g.areas.jokers.clear();
+		g.inject(crate::inject::Inject::joker(Joker::HitTheRoad));
+		g.inject(crate::inject::Inject::joker(Joker::Castle));
+		g.inject(crate::inject::Inject::joker(Joker::Faceless));
+		g.round.castle_suit = Suit::Hearts;
+		g.areas.hand.cards.clear();
+		let cards_spec = [
+			(Suit::Clubs, Rank::Jack),   // 0: HitTheRoad + Faceless
+			(Suit::Hearts, Rank::Four),  // 1: Castle
+			(Suit::Spades, Rank::King),  // 2: Faceless
+			(Suit::Diamonds, Rank::Queen), // 3: Faceless
+			(Suit::Spades, Rank::Three), // 4: plain non-target
+		];
+		for (i, (s, r)) in cards_spec.into_iter().enumerate() {
+			g.areas.hand.cards.push(PlayingCard::new(i as u32, s, r));
+		}
+		// Give slot 2 a Blue Seal so want_keep balances want_discard -> 0.0 (never suggest discarding Blue Seal!).
+		g.areas.hand.cards[2].seal = Some(Seal::Blue);
+
+		let mut ctx = [0.0f32; DISCARD_CTX_F];
+		let mut out = [0.0f32; MAX_HAND * DISCARD_CARD_F];
+		write_discard_preview(&g, true, &mut ctx, &mut out);
+		assert_eq!(out[0 * 4 + 3], 1.0, "Jack must be marked want_discard");
+		assert_eq!(out[1 * 4 + 3], 1.0, "Castle suit Heart must be marked want_discard");
+		assert_eq!(out[2 * 4 + 3], 0.0, "Blue Seal King must cancel to 0.0");
+		assert_eq!(out[3 * 4 + 3], 1.0, "3rd face (Queen) must be marked want_discard for Faceless");
+		assert_eq!(out[4 * 4 + 3], 0.0, "Plain 3 must remain 0.0");
 	}
 }

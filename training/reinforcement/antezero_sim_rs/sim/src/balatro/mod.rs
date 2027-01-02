@@ -397,16 +397,27 @@ pub struct BalStepInfo {
 	pub deck_metrics: [f32; 4],
 	/// Bitmask of verified positive mechanic triggers on this step (bits 0..4:
 	/// DNA quality clone, Red Card non-softlock pack skip, Ceremonial Dagger
-	/// slice, Trading Card non-precious destroy, Sixth Sense spectral destroy).
-	pub mech_flags: u8,
+	/// slice, Trading Card non-precious destroy, Sixth Sense spectral destroy,
+	/// Square, Faceless, To-Do List, Runner, Hit the Road, Castle, Wee,
+	/// Luchador active-boss sell, and Blueprint/Brainstorm utility copies).
+	pub mech_flags: u16,
 }
 
 /// Verified mechanic trigger bitmask flags for [`BalStepInfo::mech_flags`].
-pub const MECH_FLAG_DNA: u8 = 1 << 0;
-pub const MECH_FLAG_RED_CARD: u8 = 1 << 1;
-pub const MECH_FLAG_CEREMONIAL: u8 = 1 << 2;
-pub const MECH_FLAG_TRADING: u8 = 1 << 3;
-pub const MECH_FLAG_SIXTH_SENSE: u8 = 1 << 4;
+pub const MECH_FLAG_DNA: u16 = 1 << 0;
+pub const MECH_FLAG_RED_CARD: u16 = 1 << 1;
+pub const MECH_FLAG_CEREMONIAL: u16 = 1 << 2;
+pub const MECH_FLAG_TRADING: u16 = 1 << 3;
+pub const MECH_FLAG_SIXTH_SENSE: u16 = 1 << 4;
+pub const MECH_FLAG_SQUARE: u16 = 1 << 5;
+pub const MECH_FLAG_FACELESS: u16 = 1 << 6;
+pub const MECH_FLAG_TODO_LIST: u16 = 1 << 7;
+pub const MECH_FLAG_RUNNER: u16 = 1 << 8;
+pub const MECH_FLAG_HIT_ROAD: u16 = 1 << 9;
+pub const MECH_FLAG_CASTLE: u16 = 1 << 10;
+pub const MECH_FLAG_WEE: u16 = 1 << 11;
+pub const MECH_FLAG_LUCHADOR: u16 = 1 << 12;
+pub const MECH_FLAG_BP_UTIL: u16 = 1 << 13;
 
 /// One environment: a game, and the rewards and the episode around it.
 #[derive(Clone)]
@@ -1610,6 +1621,28 @@ impl BalEnv {
 			.sum()
 	}
 
+	#[inline]
+	fn active_joker_chips_sum(&self, target: Joker) -> f64 {
+		self.g
+			.areas
+			.jokers
+			.iter()
+			.filter(|j| !j.core.debuff && j.is_joker(target))
+			.map(|j| j.ab.chips)
+			.sum()
+	}
+
+	#[inline]
+	fn active_joker_xmult_sum(&self, target: Joker) -> f64 {
+		self.g
+			.areas
+			.jokers
+			.iter()
+			.filter(|j| !j.core.debuff && j.is_joker(target))
+			.map(|j| j.ab.x_mult)
+			.sum()
+	}
+
 	fn step_valid_action(
 		&mut self, a: usize, sel_order: Option<Selection<'_>>, info: &mut BalStepInfo,
 	) {
@@ -1630,6 +1663,24 @@ impl BalEnv {
 		let softlocks0 = self.softlocks;
 		let rc_mult0 = self.active_joker_mult_sum(Joker::RedCard);
 		let cerem_mult0 = self.active_joker_mult_sum(Joker::Ceremonial);
+		let sq_chips0 = self.active_joker_chips_sum(Joker::Square);
+		let run_chips0 = self.active_joker_chips_sum(Joker::Runner);
+		let cas_chips0 = self.active_joker_chips_sum(Joker::Castle);
+		let wee_chips0 = self.active_joker_chips_sum(Joker::Wee);
+		let htr_xmult0 = self.active_joker_xmult_sum(Joker::HitTheRoad);
+		let blind_disabled0 = self.g.blind.disabled;
+		let was_active_boss = prev_state == State::SelectingHand
+			&& self.g.blind.is_boss()
+			&& !blind_disabled0;
+		let mut todo_targets: u16 = 0;
+		for j in &self.g.areas.jokers {
+			if !j.core.debuff
+				&& j.is_joker(Joker::TodoList)
+				&& let Some(ht) = j.ab.to_do
+			{
+				todo_targets |= 1u16 << (ht as u8);
+			}
+		}
 		let mut is_hand_play = false;
 
 		let sim_act = if let Some((v, order)) = sel_order {
@@ -1692,6 +1743,34 @@ impl BalEnv {
 		let mut dna_glass_or_sixth = false;
 		let mut trading_cand = false;
 		let mut sixth_cand = false;
+		let mut faceless_cand = false;
+		let bp_util_cand = {
+			let jokers = &self.g.areas.jokers;
+			let cons_room = num::float(cons0) < self.g.areas.limits.consumables.limit;
+			let has_cons = cons0 > 0;
+			let target_active = |t: Joker| jokers.iter().any(|jj| !jj.core.debuff && jj.is_joker(t));
+			match sim_act {
+				Some(Action::SelectBlind) => jokers.iter().enumerate().any(|(i, j)| {
+					!j.core.debuff
+						&& matches!(j.joker(), Some(Joker::Blueprint | Joker::Brainstorm))
+						&& match shop_preview::resolve_copy_target(jokers, i) {
+							Some(Joker::Burglar) => target_active(Joker::Burglar),
+							Some(Joker::Cartomancer) => cons_room && target_active(Joker::Cartomancer),
+							Some(Joker::Certificate) => target_active(Joker::Certificate),
+							Some(Joker::Marble) => target_active(Joker::Marble),
+							_ => false,
+						}
+				}),
+				Some(Action::EndShop) => jokers.iter().enumerate().any(|(i, j)| {
+					!j.core.debuff
+						&& matches!(j.joker(), Some(Joker::Blueprint | Joker::Brainstorm))
+						&& has_cons
+						&& shop_preview::resolve_copy_target(jokers, i) == Some(Joker::Perkeo)
+						&& target_active(Joker::Perkeo)
+				}),
+				_ => false,
+			}
+		};
 		if prev_state == State::SelectingHand {
 			match sim_act {
 				Some(Action::Play(mask)) if mask.len() == 1 && round_hands0 < 0.5 => {
@@ -1726,27 +1805,50 @@ impl BalEnv {
 						}
 					}
 				}
-				Some(Action::Discard(mask))
-					if mask.len() == 1 && self.g.round.discards_used < 0.5 =>
-				{
-					let has_trading = self
-						.g
-						.areas
-						.jokers
-						.iter()
-						.any(|j| !j.core.debuff && j.is_joker(Joker::Trading));
-					if has_trading
-						&& let Some(idx) = mask.lowest()
-						&& let Some(pc) = self.g.areas.hand.cards.get(idx)
-					{
-						let hidden = self.cfg.hide_face_down && pc.core.face_down;
-						trading_cand = !hidden
-							&& pc.seal.is_none()
-							&& pc.core.edition.is_none()
-							&& !matches!(
-								pc.enhancement,
-								Enhancement::Glass | Enhancement::Steel | Enhancement::Gold
-							);
+				Some(Action::Discard(mask)) => {
+					if mask.len() >= 3 {
+						let has_faceless = self
+							.g
+							.areas
+							.jokers
+							.iter()
+							.any(|j| !j.core.debuff && j.is_joker(Joker::Faceless));
+						if has_faceless {
+							let par = self.g.areas.pareidolia();
+							let n_faces = mask
+								.indices()
+								.filter(|&idx| {
+									self.g
+										.areas
+										.hand
+										.cards
+										.get(idx)
+										.is_some_and(|pc| pc.is_face(par))
+								})
+								.count();
+							faceless_cand = n_faces >= 3;
+						}
+					}
+					if mask.len() == 1 && self.g.round.discards_used < 0.5 {
+						let has_trading = self
+							.g
+							.areas
+							.jokers
+							.iter()
+							.any(|j| !j.core.debuff && j.is_joker(Joker::Trading));
+						if has_trading
+							&& let Some(idx) = mask.lowest()
+							&& let Some(pc) = self.g.areas.hand.cards.get(idx)
+						{
+							let hidden = self.cfg.hide_face_down && pc.core.face_down;
+							trading_cand = !hidden
+								&& pc.seal.is_none()
+								&& pc.core.edition.is_none()
+								&& !matches!(
+									pc.enhancement,
+									Enhancement::Glass | Enhancement::Steel | Enhancement::Gold
+								);
+						}
 					}
 				}
 				_ => {}
@@ -1791,6 +1893,33 @@ impl BalEnv {
 			{
 				info.mech_flags |= MECH_FLAG_SIXTH_SENSE;
 			}
+			if self.active_joker_chips_sum(Joker::Square) > sq_chips0 + 0.5 {
+				info.mech_flags |= MECH_FLAG_SQUARE;
+			}
+			if faceless_cand {
+				info.mech_flags |= MECH_FLAG_FACELESS;
+			}
+			if self.active_joker_chips_sum(Joker::Runner) > run_chips0 + 0.5 {
+				info.mech_flags |= MECH_FLAG_RUNNER;
+			}
+			if self.active_joker_xmult_sum(Joker::HitTheRoad) > htr_xmult0 + 0.25 {
+				info.mech_flags |= MECH_FLAG_HIT_ROAD;
+			}
+			if self.active_joker_chips_sum(Joker::Castle) > cas_chips0 + 0.5 {
+				info.mech_flags |= MECH_FLAG_CASTLE;
+			}
+			if self.active_joker_chips_sum(Joker::Wee) > wee_chips0 + 0.5 {
+				info.mech_flags |= MECH_FLAG_WEE;
+			}
+			if was_active_boss
+				&& self.g.blind.disabled
+				&& matches!(sim_act, Some(Action::SellJoker(_)))
+			{
+				info.mech_flags |= MECH_FLAG_LUCHADOR;
+			}
+			if bp_util_cand {
+				info.mech_flags |= MECH_FLAG_BP_UTIL;
+			}
 		} else {
 			info.illegal = 1;
 		}
@@ -1798,6 +1927,9 @@ impl BalEnv {
 		if (self.g.run.hands_played - hands0).abs() > f64::EPSILON {
 			let hand = self.g.history.last_hand_played;
 			info.hand_played = i32::from(hand.expect("the game names a played hand") as u8);
+			if executed && todo_targets != 0 && ((todo_targets >> info.hand_played) & 1) != 0 {
+				info.mech_flags |= MECH_FLAG_TODO_LIST;
+			}
 			info.hand_score = self.g.run.last_hand_score.floor();
 			if self.cfg.reward_best_score {
 				let sc = if info.hand_score.is_finite() {
@@ -2142,5 +2274,93 @@ mod mech_flag_and_solver_tests {
 				.is_none(),
 			"solve_combat_with_picks_mode must defer when active_joker_filters != 0"
 		);
+	}
+
+	#[test]
+	fn test_mech_flags_extended_outlier_bits() {
+		// Square (4-card play) + Wee (scoring 2) + TodoList (HighCard/Pair)
+		let mut env = mk_env_selecting(&[Joker::Square, Joker::Wee, Joker::TodoList]);
+		env.g.areas.jokers[2].ab.to_do = Some(crate::data::HandType::Pair);
+		env.g.areas.hand.cards.truncate(5);
+		for (i, r) in [Rank::Two, Rank::Two, Rank::Five, Rank::Seven, Rank::Nine].into_iter().enumerate() {
+			let c = &mut env.g.areas.hand.cards[i];
+			c.rank = r;
+			c.suit = Suit::ALL[i % 4];
+			c.enhancement = Enhancement::Base;
+			c.core.debuff = false;
+			c.core.face_down = false;
+		}
+		env.g.blind.chips = 1_000_000.0;
+		let inf_p = env.step_select(num::id(ACT_PLAY), &[0, 1, 2, 3]);
+		assert_eq!(inf_p.illegal, 0);
+		assert_ne!(inf_p.mech_flags & MECH_FLAG_SQUARE, 0, "Square 4-card play must set bit");
+		assert_ne!(inf_p.mech_flags & MECH_FLAG_WEE, 0, "Wee scoring 2s must set bit");
+		assert_ne!(inf_p.mech_flags & MECH_FLAG_TODO_LIST, 0, "TodoList Pair must set bit");
+
+		// Runner (Straight play)
+		let mut env_r = mk_env_selecting(&[Joker::Runner]);
+		env_r.g.areas.hand.cards.truncate(5);
+		for (i, r) in [Rank::Five, Rank::Six, Rank::Seven, Rank::Eight, Rank::Nine].into_iter().enumerate() {
+			let c = &mut env_r.g.areas.hand.cards[i];
+			c.rank = r;
+			c.suit = Suit::ALL[i % 4];
+			c.enhancement = Enhancement::Base;
+			c.core.debuff = false;
+			c.core.face_down = false;
+		}
+		env_r.g.blind.chips = 1_000_000.0;
+		let inf_r = env_r.step_select(num::id(ACT_PLAY), &[0, 1, 2, 3, 4]);
+		assert_eq!(inf_r.illegal, 0);
+		assert_ne!(inf_r.mech_flags & MECH_FLAG_RUNNER, 0, "Runner Straight must set bit");
+
+		// Faceless (3 faces) + HitTheRoad (Jack) + Castle (Hearts)
+		let mut env_d = mk_env_selecting(&[Joker::Faceless, Joker::HitTheRoad, Joker::Castle]);
+		env_d.g.round.castle_suit = Suit::Hearts;
+		env_d.g.round.discards_left = 2.0;
+		env_d.g.areas.hand.cards.truncate(4);
+		for (i, (s, r)) in [(Suit::Hearts, Rank::Jack), (Suit::Spades, Rank::Queen), (Suit::Clubs, Rank::King), (Suit::Diamonds, Rank::Three)].into_iter().enumerate() {
+			let c = &mut env_d.g.areas.hand.cards[i];
+			c.suit = s;
+			c.rank = r;
+			c.enhancement = Enhancement::Base;
+			c.core.debuff = false;
+			c.core.face_down = false;
+		}
+		let inf_d = env_d.step_select(num::id(ACT_DISCARD), &[0, 1, 2]);
+		assert_eq!(inf_d.illegal, 0);
+		assert_ne!(inf_d.mech_flags & MECH_FLAG_FACELESS, 0, "Faceless 3-face discard must set bit");
+		assert_ne!(inf_d.mech_flags & MECH_FLAG_HIT_ROAD, 0, "HitTheRoad Jack discard must set bit");
+		assert_ne!(inf_d.mech_flags & MECH_FLAG_CASTLE, 0, "Castle Heart discard must set bit");
+
+		// Luchador selling on active Boss Blind
+		let mut env_l = BalEnv::new(BalConfig::default());
+		env_l.reset("88");
+		env_l.step_select(num::id(ACT_SKIP_BLIND), &[]);
+		env_l.step_select(num::id(ACT_SKIP_BLIND), &[]);
+		env_l.step_select(num::id(ACT_SELECT_BLIND), &[]);
+		assert!(env_l.g.blind.is_boss() && !env_l.g.blind.disabled);
+		env_l.g.areas.jokers.clear();
+		let mut luch = make_card(&mut env_l.g, Kind::Joker(Joker::Luchador));
+		crate::card::add_to_deck(&mut env_l.g, &mut luch);
+		env_l.g.areas.jokers.push(luch);
+		env_l.cached_mask = None;
+		let inf_l = env_l.step_select(num::id(ACT_SELL_JOKER), &[]);
+		assert_eq!(inf_l.illegal, 0);
+		assert_ne!(inf_l.mech_flags & MECH_FLAG_LUCHADOR, 0, "Selling Luchador on active boss must set bit");
+
+		// Blueprint copying Burglar on SelectBlind -> MECH_FLAG_BP_UTIL set
+		let mut env_bp = BalEnv::new(BalConfig::default());
+		env_bp.reset("77");
+		env_bp.g.areas.jokers.clear();
+		let mut bp = make_card(&mut env_bp.g, Kind::Joker(Joker::Blueprint));
+		let mut bg = make_card(&mut env_bp.g, Kind::Joker(Joker::Burglar));
+		crate::card::add_to_deck(&mut env_bp.g, &mut bp);
+		crate::card::add_to_deck(&mut env_bp.g, &mut bg);
+		env_bp.g.areas.jokers.push(bp);
+		env_bp.g.areas.jokers.push(bg);
+		env_bp.cached_mask = None;
+		let inf_bp = env_bp.step_select(num::id(ACT_SELECT_BLIND), &[]);
+		assert_eq!(inf_bp.illegal, 0);
+		assert_ne!(inf_bp.mech_flags & MECH_FLAG_BP_UTIL, 0, "Blueprint copying Burglar on SelectBlind must set bit");
 	}
 }

@@ -162,6 +162,7 @@ class Policy(nn.Module):
         joker_filters: bool = False,
         joker_filter_direct: bool = False,
         rc_skip_gate: bool = False,
+        luch_sell_gate: bool = False,
     ):
         super().__init__()
         self.d = d
@@ -179,6 +180,7 @@ class Policy(nn.Module):
         self.joker_filters = bool(joker_filters)
         self.joker_filter_direct = bool(joker_filter_direct and self.joker_filters)
         self.rc_skip_gate_enabled = bool(rc_skip_gate)
+        self.luch_sell_gate_enabled = bool(luch_sell_gate)
         if self.ent_enc not in ("id", "rolemat"):
             raise ValueError(f"Unknown ent_enc: {self.ent_enc!r} (expected 'id' or 'rolemat')")
         self.prefix_tokens = (7 if self.multi_glob_tokens else 4) + (4 if self.deck_seal_tokens else 0)
@@ -381,6 +383,26 @@ class Policy(nn.Module):
             self.redcard_center_id = int(CENTER["j_red_card"]) + 1
         else:
             self.rc_skip_gate = None
+        if self.luch_sell_gate_enabled:
+            self.luch_sell_gate: nn.Linear | None = nn.Linear(d, 1)
+            nn.init.zeros_(self.luch_sell_gate.weight)
+            nn.init.constant_(self.luch_sell_gate.bias, math.log(0.15 / 0.85))
+            self.luchador_center_id = int(CENTER["j_luchador"]) + 1
+            self.register_buffer(
+                "luch_sell_ids",
+                torch.tensor([self.actions.index(f"SELL_JOKER_{i}") for i in range(20)], dtype=torch.long),
+                persistent=False,
+            )
+            self.register_buffer(
+                "luch_combat_ids",
+                torch.tensor(
+                    [self.actions.index(n) for n in PLAY_HAND_ACTIONS] + [self.play_action_id, self.disc_action_id],
+                    dtype=torch.long,
+                ),
+                persistent=False,
+            )
+        else:
+            self.luch_sell_gate = None
 
         card_hand = torch.full((N_CENTER + 1,), -1, dtype=torch.long)
         for k, h in PLANET_HANDS.items():
@@ -771,6 +793,32 @@ class Policy(nn.Module):
             rc_logit = (lse_pick + self.rc_skip_gate(ro).squeeze(-1).float()).to(logits.dtype)
             logits = logits.clone()
             logits[:, self.skip_pack_id] = torch.where(apply_rc, rc_logit, logits[:, self.skip_pack_id])
+        if self.luch_sell_gate is not None and ec_joker is not None and "play_preview" in self.g:
+            jok = self.part(x, "jokers")
+            in_sel = sc[:, 1] > 0.5
+            active_boss = (sc[:, 18] > 0.5) & (sc[:, 19] < 0.5)
+            luch_slots = (
+                (ec_joker[..., 0] > 0.5)
+                & (ec_joker[..., 3] > 0.5)
+                & (jok[..., 0] > 0.5)
+                & (jok[..., 1].long() == self.luchador_center_id)
+                & (jok[..., 6] < 0.5)
+                & (jok[..., 7] < 0.5)
+            )
+            apply_luch = in_sel[:, None] & active_boss[:, None] & luch_slots
+            pp_pres = self.part(x, "play_preview")[..., 0] > 0.5
+            c_ok = torch.cat([pp_pres[:, :11], pp_pres.any(dim=1, keepdim=True), sc[:, 14:15] > 0.5], dim=1)
+            has_c = c_ok.any(dim=1)
+            c_logits = logits[:, self.luch_combat_ids].float().masked_fill(~c_ok, -1e9)
+            safe_c = torch.where(has_c[:, None], c_logits, torch.zeros_like(c_logits))
+            lse_c = torch.logsumexp(safe_c, dim=-1)
+            luch_logit = (lse_c + self.luch_sell_gate(ro).squeeze(-1).float()).to(logits.dtype)
+            if self.rc_skip_gate is None:
+                logits = logits.clone()
+            cur_sell = logits[:, self.luch_sell_ids]
+            logits[:, self.luch_sell_ids] = torch.where(
+                apply_luch & has_c[:, None], luch_logit[:, None].expand_as(cur_sell), cur_sell
+            )
         fold_logits = self.critic_folds.forward_logits(h_mid, pad, ro) if use_folds else None
         if not extra:
             if return_folds:

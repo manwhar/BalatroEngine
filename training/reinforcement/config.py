@@ -304,6 +304,7 @@ class RLConfig:
     unblock_skip_prob: float = 0.0
     unblock_joker_filters_prob: float = 0.0
     rc_skip_gate: bool = False
+    luch_sell_gate: bool = False
     skip_explore_prob: float = 0.0
     # Temporary annealed mechanic shaping bonuses (applied after dyn_reward, strictly capped inside hl_gauss_pwin)
     mech_bonus_coef: float = 0.0

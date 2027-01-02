@@ -71,6 +71,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
         joker_filters=(True if cfg.joker_filters else None),
         joker_filter_direct=(True if cfg.joker_filter_direct else None),
         rc_skip_gate=(True if cfg.rc_skip_gate else None),
+        luch_sell_gate=(True if cfg.luch_sell_gate else None),
         weights=init_weights,
         len_buckets=cfg.len_buckets,
         compile_model=cfg.compile_model,
@@ -106,6 +107,7 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
             joker_filters=(True if cfg.joker_filters else None),
             joker_filter_direct=(True if cfg.joker_filter_direct else None),
             rc_skip_gate=(True if cfg.rc_skip_gate else None),
+            luch_sell_gate=(True if cfg.luch_sell_gate else None),
             compile_model=cfg.compile_model,
             compile_mode=cfg.compile_mode,
         )
@@ -525,6 +527,15 @@ def train_rl(cfg: RLConfig) -> dict[str, Any]:
                 "mech_dag": roll.get("mech_dag", 0.0),
                 "mech_trd": roll.get("mech_trd", 0.0),
                 "mech_six": roll.get("mech_six", 0.0),
+                "mech_sq": roll.get("mech_sq", 0.0),
+                "mech_face": roll.get("mech_face", 0.0),
+                "mech_todo": roll.get("mech_todo", 0.0),
+                "mech_run": roll.get("mech_run", 0.0),
+                "mech_htr": roll.get("mech_htr", 0.0),
+                "mech_cas": roll.get("mech_cas", 0.0),
+                "mech_wee": roll.get("mech_wee", 0.0),
+                "mech_luch": roll.get("mech_luch", 0.0),
+                "mech_bp": roll.get("mech_bp", 0.0),
             }
 
             if cfg.eval_episodes > 0 and cfg.eval_every > 0 and (update % cfg.eval_every == 0 or update == max_updates):
@@ -760,6 +771,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
     p.add_argument("--unblock-skip-prob", type=float, default=0.0)
     p.add_argument("--unblock-joker-filters-prob", type=float, default=0.0, help="Unblock jmove_gate & JOKER_FRONT_ on policy+anchor to target TRIGGER_JOKER probability.")
     p.add_argument("--rc-skip-gate", action="store_true", help="Enable learnable Red Card SKIP_PACK gate (p0=15%% when active j_red_card in OpenPack).")
+    p.add_argument("--luch-sell-gate", action="store_true", help="Enable learnable Luchador active-boss SELL_JOKER gate (p0=15%% when non-eternal j_luchador on active boss).")
     p.add_argument("--skip-explore-prob", type=float, default=0.0, help="Tag-targeted SKIP_BLIND exploration probability on Ante 1-3 strong tags.")
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument("--critic-type", choices=("scalar", "hl_gauss", "hl_gauss_pwin"), default=None)
@@ -999,6 +1011,7 @@ def parse_args(argv: list[str] | None = None) -> RLConfig:
         unblock_skip_prob=ns.unblock_skip_prob,
         unblock_joker_filters_prob=ns.unblock_joker_filters_prob,
         rc_skip_gate=bool(ns.rc_skip_gate),
+        luch_sell_gate=bool(ns.luch_sell_gate),
         skip_explore_prob=ns.skip_explore_prob,
         mech_bonus_coef=float(ns.mech_bonus_coef),
         mech_bonus_anneal_updates=int(ns.mech_bonus_anneal_updates),

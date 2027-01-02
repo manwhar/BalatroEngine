@@ -68,6 +68,7 @@ def model_config(
     joker_filters: bool = False,
     joker_filter_direct: bool = False,
     rc_skip_gate: bool = False,
+    luch_sell_gate: bool = False,
 ) -> dict[str, Any]:
     """Returns canonical model config dict stored alongside checkpoints."""
     base = dict(PRESETS[preset])
@@ -91,6 +92,7 @@ def model_config(
         "joker_filters": bool(joker_filters),
         "joker_filter_direct": bool(joker_filter_direct and joker_filters),
         "rc_skip_gate": bool(rc_skip_gate),
+        "luch_sell_gate": bool(luch_sell_gate),
     }
 
 
@@ -115,6 +117,7 @@ def make_policy_from_config(mc: dict[str, Any], groups) -> Policy:
         joker_filters=bool(mc.get("joker_filters", False)),
         joker_filter_direct=bool(mc.get("joker_filter_direct", False)),
         rc_skip_gate=bool(mc.get("rc_skip_gate", False)),
+        luch_sell_gate=bool(mc.get("luch_sell_gate", False)),
     )
 
 
@@ -247,6 +250,7 @@ def load_checkpoint(
     joker_filters: bool | None = None,
     joker_filter_direct: bool | None = None,
     rc_skip_gate: bool | None = None,
+    luch_sell_gate: bool | None = None,
 ) -> tuple[Policy, dict[str, Any], dict[str, Any]]:
     """Loads `Policy`, model config, and raw checkpoint payload from a `.pt` file or run dir.
 
@@ -330,6 +334,11 @@ def load_checkpoint(
         mc["rc_skip_gate"] = bool(rc_skip_gate)
     else:
         mc.setdefault("rc_skip_gate", src_rcg)
+    src_lsg = bool(mc.get("luch_sell_gate", False))
+    if luch_sell_gate is not None:
+        mc["luch_sell_gate"] = bool(luch_sell_gate)
+    else:
+        mc.setdefault("luch_sell_gate", src_lsg)
 
     model = make_policy_from_config(mc, groups).to(dev)
     dst_sd = model.state_dict()
@@ -401,6 +410,7 @@ def load_checkpoint(
         "combat_scorer.",
         "center_enc.",
         "rc_skip_gate.",
+        "luch_sell_gate.",
         "seal_tok_proj.",
         "seal_tok_emb.",
     )
@@ -479,6 +489,7 @@ def build_policy(
     joker_filters: bool | None = None,
     joker_filter_direct: bool | None = None,
     rc_skip_gate: bool | None = None,
+    luch_sell_gate: bool | None = None,
     embed_from: str | Path | None = None,
     weights: str | Path | None = None,
     len_buckets: int = 4,
@@ -506,6 +517,7 @@ def build_policy(
             joker_filters=joker_filters,
             joker_filter_direct=joker_filter_direct,
             rc_skip_gate=rc_skip_gate,
+            luch_sell_gate=luch_sell_gate,
         )
         emb: list[nn.Parameter] = [
             m.weight
@@ -532,6 +544,7 @@ def build_policy(
             joker_filters=bool(joker_filters) if joker_filters is not None else False,
             joker_filter_direct=bool(joker_filter_direct) if joker_filter_direct is not None else False,
             rc_skip_gate=bool(rc_skip_gate) if rc_skip_gate is not None else False,
+            luch_sell_gate=bool(luch_sell_gate) if luch_sell_gate is not None else False,
         )
         model = make_policy_from_config(mc, groups).to(device)
         emb_path = embed_from if embed_from is not None else PRESETS[preset]["embed_from"]

@@ -69,6 +69,12 @@ _FILTER_JOKER_KEYS: tuple[str, ...] = (
     "j_square",
     "j_obelisk",
     "j_ride_the_bus",
+    "j_faceless",
+    "j_todo_list",
+    "j_runner",
+    "j_superposition",
+    "j_hit_the_road",
+    "j_castle",
     "j_blackboard",
     "j_trousers",
     "j_card_sharp",
@@ -89,6 +95,11 @@ _ALL_TARGET_JOKERS: frozenset[str] = frozenset(
         "j_ceremonial",
         "j_wee",
         "j_hit_the_road",
+        "j_faceless",
+        "j_todo_list",
+        "j_runner",
+        "j_castle",
+        "j_superposition",
         "j_luchador",
         "j_blueprint",
         "j_brainstorm",
@@ -107,7 +118,20 @@ CATEGORIES: tuple[str, ...] = (
     "square_pos",
     "square_neg",
     "obelisk_pos",
+    "obelisk_neg",
     "rtb_pos",
+    "faceless_pos",
+    "faceless_neg",
+    "todo_pos",
+    "todo_neg",
+    "runner_pos",
+    "runner_neg",
+    "htr_pos",
+    "htr_neg",
+    "castle_pos",
+    "castle_neg",
+    "superposition_pos",
+    "superposition_neg",
     "red_card_skip",
     "red_card_pick",
     "ceremonial_reorder",
@@ -220,6 +244,9 @@ def _decompose_via_joker_filter(
     sel_ht: torch.Tensor,
     sel_pm_ht: torch.Tensor,
     gmap: dict[str, tuple[int, int, int]],
+    *,
+    allow_discard_subset: bool = False,
+    allow_hc_shrink: bool = False,
 ) -> list[dict[str, Any]] | None:
     """Decomposes `(exp_act, exp_picks)` into `[JOKER_FRONT_j, filtered_(act, picks)]` when exact."""
     jf_aid = _ACT_JOKER_FRONT_0 + int(joker_slot)
@@ -243,15 +270,37 @@ def _decompose_via_joker_filter(
                 cand_act = _ACT_PLAY
             else:
                 return None
-        # Verify legality of executing `(cand_act, exp_picks)` inside the filtered state
+        cand_picks = [int(p) for p in exp_picks if int(p) >= 0]
+        vi = int(sel_vmap[cand_act].item())
+        if vi >= 0:
+            specs1 = np.asarray(info1["sel_spec"], dtype=np.int32)
+            lo, hi, elig = int(specs1[vi, 0]), int(specs1[vi, 1]), int(specs1[vi, 2])
+            if allow_discard_subset and cand_act == _ACT_DISCARD:
+                sub = [p for p in cand_picks if (elig >> p) & 1]
+                if len(sub) < lo:
+                    return None
+                cand_picks = sub[:hi]
+            elif (
+                allow_hc_shrink
+                and exp_act == _ACT_PLAY
+                and cand_act == _ACT_PLAY
+                and lo == 1
+                and hi == 1
+                and len(cand_picks) > 1
+            ):
+                sub = [p for p in cand_picks if (elig >> p) & 1][:1]
+                if not sub:
+                    return None
+                cand_picks = sub
+        # Verify legality of executing `(cand_act, cand_picks)` inside the filtered state
         probe2 = probe.clone_env()
         try:
-            _, _, _, _, info2 = probe2.step((cand_act, exp_picks))
+            _, _, _, _, info2 = probe2.step((cand_act, cand_picks))
             if info2.get("illegal"):
                 return None
         finally:
             probe2.close()
-        s2 = _pack_sample(probe, info1, cand_act, exp_picks, cat, sel_vmap, sel_ht, sel_pm_ht, gmap)
+        s2 = _pack_sample(probe, info1, cand_act, cand_picks, cat, sel_vmap, sel_ht, sel_pm_ht, gmap)
         if s2 is None:
             return None
         return [s1, s2]
@@ -400,7 +449,7 @@ def _extract_bu_vod_mechanics(traj_str: str) -> tuple[str, bool, list[dict[str, 
                     })
                 continue
 
-            # 3. Luchador active Boss Blind sell (scalars[18]=is_boss, scalars[19]=disabled)
+            # 3. Luchador active Boss Blind sell vs keep contrast (scalars[18]=is_boss, scalars[19]=disabled)
             if st_id == 1 and "j_luchador" in obs_jk_set and float(tr.x[18]) > 0.5 and float(tr.x[19]) < 0.5:
                 luch_slots = [i for i, k in enumerate(obs_jkeys) if k == "j_luchador"]
                 if aid in (_ACT_SELL_JOKER_0 + s for s in luch_slots):
@@ -410,6 +459,14 @@ def _extract_bu_vod_mechanics(traj_str: str) -> tuple[str, bool, list[dict[str, 
                         "pick_masks": tr.pick_masks.copy(), "cat_id": CAT_TO_ID["luchador_sell"],
                     })
                     continue
+                elif any(bool(tr.mask[_ACT_SELL_JOKER_0 + s]) for s in luch_slots) and (
+                    aid in _PLAY_ACTION_IDS or aid == _ACT_DISCARD
+                ):
+                    out.append({
+                        "x": tr.x.copy(), "mask": tr.mask.copy(), "action": aid,
+                        "action_sp": tr.action_vec_sp.copy(), "picks": tr.picks.copy(),
+                        "pick_masks": tr.pick_masks.copy(), "cat_id": CAT_TO_ID["luchador_keep"],
+                    })
 
             # 4. SelectingHand Play / Discard mechanics
             if st_id == 1 and (aid in _PLAY_ACTION_IDS or aid == _ACT_DISCARD):
@@ -471,7 +528,105 @@ def _extract_bu_vod_mechanics(traj_str: str) -> tuple[str, bool, list[dict[str, 
                                 out.append(neg)
                                 decomposed = True
 
-                # Priority 4: Square Joker (exact 4-card play)
+                # Priority 4: Discard economy / scaling filters (Faceless, Hit the Road, Castle)
+                if (not decomposed) and "j_faceless" in obs_jk_set:
+                    jslot = obs_jkeys.index("j_faceless")
+                    if bool(re_mask[_ACT_JOKER_FRONT_0 + jslot]):
+                        if aid == _ACT_DISCARD:
+                            pair = _decompose_via_joker_filter(
+                                env, inf_re, jslot, aid, pks, "faceless_pos",
+                                sel_vmap, sel_ht, sel_pm_ht, gmap, allow_discard_subset=True,
+                            )
+                            if pair:
+                                out.extend(pair)
+                                decomposed = True
+                        if not decomposed:
+                            neg = _pack_sample(env, inf_re, aid, pks, "faceless_neg", sel_vmap, sel_ht, sel_pm_ht, gmap)
+                            if neg:
+                                out.append(neg)
+                                decomposed = True
+
+                if (not decomposed) and "j_hit_the_road" in obs_jk_set:
+                    jslot = obs_jkeys.index("j_hit_the_road")
+                    if bool(re_mask[_ACT_JOKER_FRONT_0 + jslot]):
+                        if aid == _ACT_DISCARD:
+                            pair = _decompose_via_joker_filter(
+                                env, inf_re, jslot, aid, pks, "htr_pos",
+                                sel_vmap, sel_ht, sel_pm_ht, gmap, allow_discard_subset=True,
+                            )
+                            if pair:
+                                out.extend(pair)
+                                decomposed = True
+                        if not decomposed:
+                            neg = _pack_sample(env, inf_re, aid, pks, "htr_neg", sel_vmap, sel_ht, sel_pm_ht, gmap)
+                            if neg:
+                                out.append(neg)
+                                decomposed = True
+
+                if (not decomposed) and "j_castle" in obs_jk_set:
+                    jslot = obs_jkeys.index("j_castle")
+                    if bool(re_mask[_ACT_JOKER_FRONT_0 + jslot]):
+                        if aid == _ACT_DISCARD:
+                            pair = _decompose_via_joker_filter(
+                                env, inf_re, jslot, aid, pks, "castle_pos",
+                                sel_vmap, sel_ht, sel_pm_ht, gmap, allow_discard_subset=True,
+                            )
+                            if pair:
+                                out.extend(pair)
+                                decomposed = True
+                        if not decomposed:
+                            neg = _pack_sample(env, inf_re, aid, pks, "castle_neg", sel_vmap, sel_ht, sel_pm_ht, gmap)
+                            if neg:
+                                out.append(neg)
+                                decomposed = True
+
+                # Priority 5: To-Do List, Superposition, Runner (exact play filters)
+                if (not decomposed) and "j_todo_list" in obs_jk_set:
+                    jslot = obs_jkeys.index("j_todo_list")
+                    if bool(re_mask[_ACT_JOKER_FRONT_0 + jslot]):
+                        if aid in _PLAY_ACTION_IDS:
+                            pair = _decompose_via_joker_filter(
+                                env, inf_re, jslot, aid, pks, "todo_pos",
+                                sel_vmap, sel_ht, sel_pm_ht, gmap, allow_hc_shrink=True,
+                            )
+                            if pair:
+                                out.extend(pair)
+                                decomposed = True
+                        if not decomposed:
+                            neg = _pack_sample(env, inf_re, aid, pks, "todo_neg", sel_vmap, sel_ht, sel_pm_ht, gmap)
+                            if neg:
+                                out.append(neg)
+                                decomposed = True
+
+                if (not decomposed) and "j_superposition" in obs_jk_set:
+                    jslot = obs_jkeys.index("j_superposition")
+                    if bool(re_mask[_ACT_JOKER_FRONT_0 + jslot]):
+                        if aid in _PLAY_ACTION_IDS:
+                            pair = _decompose_via_joker_filter(env, inf_re, jslot, aid, pks, "superposition_pos", sel_vmap, sel_ht, sel_pm_ht, gmap)
+                            if pair:
+                                out.extend(pair)
+                                decomposed = True
+                        if not decomposed:
+                            neg = _pack_sample(env, inf_re, aid, pks, "superposition_neg", sel_vmap, sel_ht, sel_pm_ht, gmap)
+                            if neg:
+                                out.append(neg)
+                                decomposed = True
+
+                if (not decomposed) and "j_runner" in obs_jk_set:
+                    jslot = obs_jkeys.index("j_runner")
+                    if bool(re_mask[_ACT_JOKER_FRONT_0 + jslot]):
+                        if aid in _PLAY_ACTION_IDS:
+                            pair = _decompose_via_joker_filter(env, inf_re, jslot, aid, pks, "runner_pos", sel_vmap, sel_ht, sel_pm_ht, gmap)
+                            if pair:
+                                out.extend(pair)
+                                decomposed = True
+                        if not decomposed:
+                            neg = _pack_sample(env, inf_re, aid, pks, "runner_neg", sel_vmap, sel_ht, sel_pm_ht, gmap)
+                            if neg:
+                                out.append(neg)
+                                decomposed = True
+
+                # Priority 6: Square Joker (exact 4-card play)
                 if (not decomposed) and "j_square" in obs_jk_set and aid in _PLAY_ACTION_IDS:
                     jslot = obs_jkeys.index("j_square")
                     if bool(re_mask[_ACT_JOKER_FRONT_0 + jslot]):
@@ -486,7 +641,7 @@ def _extract_bu_vod_mechanics(traj_str: str) -> tuple[str, bool, list[dict[str, 
                                 out.append(neg)
                                 decomposed = True
 
-                # Priority 5: Obelisk (non-resetting hand via filter)
+                # Priority 7: Obelisk (non-resetting hand via filter)
                 if (not decomposed) and "j_obelisk" in obs_jk_set and aid in _PLAY_ACTION_IDS:
                     jslot = obs_jkeys.index("j_obelisk")
                     if bool(re_mask[_ACT_JOKER_FRONT_0 + jslot]):
@@ -494,8 +649,13 @@ def _extract_bu_vod_mechanics(traj_str: str) -> tuple[str, bool, list[dict[str, 
                         if pair:
                             out.extend(pair)
                             decomposed = True
+                        else:
+                            neg = _pack_sample(env, inf_re, aid, pks, "obelisk_neg", sel_vmap, sel_ht, sel_pm_ht, gmap)
+                            if neg:
+                                out.append(neg)
+                                decomposed = True
 
-                # Priority 6: Ride the Bus (non-face play via filter)
+                # Priority 8: Ride the Bus (non-face play via filter — kept in cache for inspection, skipped during training)
                 if (not decomposed) and "j_ride_the_bus" in obs_jk_set and aid in _PLAY_ACTION_IDS:
                     jslot = obs_jkeys.index("j_ride_the_bus")
                     if bool(re_mask[_ACT_JOKER_FRONT_0 + jslot]):
@@ -504,7 +664,7 @@ def _extract_bu_vod_mechanics(traj_str: str) -> tuple[str, bool, list[dict[str, 
                             out.extend(pair)
                             decomposed = True
 
-                # Priority 7: Wee Joker (direct play with 2s) & Hit the Road (direct discard with Jacks)
+                # Priority 9: Wee Joker (direct play with 2s) & Hit the Road fallback (direct discard with Jacks)
                 if (not decomposed) and "j_wee" in obs_jk_set and aid in _PLAY_ACTION_IDS:
                     # Check if at least one picked card is rank 2
                     h_off, h_r, h_c = gmap["hand"]
@@ -556,7 +716,12 @@ def _collect_solver_mechanic_augmentation(
             seen_rk.add(rk)
             st = json.loads(row["state_json"])
             jks = set(_joker_keys_from_state_dict(st))
-            for jk in ("j_dna", "j_trading", "j_sixth_sense", "j_square", "j_brainstorm", "j_certificate", "j_perkeo", "j_luchador", "j_ceremonial"):
+            for jk in (
+                "j_dna", "j_trading", "j_sixth_sense", "j_square", "j_obelisk",
+                "j_faceless", "j_todo_list", "j_runner", "j_castle",
+                "j_hit_the_road", "j_superposition", "j_wee",
+                "j_brainstorm", "j_certificate", "j_perkeo", "j_luchador", "j_ceremonial",
+            ):
                 if jk in jks:
                     by_bk[jk].append(row)
 
@@ -584,7 +749,11 @@ def _collect_solver_mechanic_augmentation(
                 continue
 
             # Number of resamples scaled up for rarest high-value jokers, batched into 1 GPU call per step!
-            k_res = resamples_per_state if bk not in ("j_sixth_sense", "j_dna", "j_trading") else int(resamples_per_state * 1.5)
+            k_res = (
+                resamples_per_state
+                if bk not in ("j_sixth_sense", "j_dna", "j_trading", "j_superposition", "j_hit_the_road", "j_wee")
+                else int(resamples_per_state * 1.5)
+            )
             clones = [env.clone_env(resample_seed=int(rng.integers(1, 2**31 - 1))) for _ in range(k_res)]
             alive = [True] * k_res
             try:
@@ -659,27 +828,25 @@ def _collect_solver_mechanic_augmentation(
                             hands_played = float(ev.full_obs[34])
                             discards_used = float(ev.full_obs[35])
 
-                            # Luchador active Boss Blind check (non-eternal, active boss, no 1-hand lethal)
+                            # Luchador active Boss Blind check (non-eternal, active boss, sell vs lethal-keep contrast)
                             if "j_luchador" in jk_set and hands_played < 0.5:
                                 is_active_boss = float(ev.full_obs[18]) > 0.5 and float(ev.full_obs[19]) < 0.5
                                 luch_slots = [i for i, k in enumerate(jks) if k == "j_luchador"]
-                                if luch_slots:
+                                if is_active_boss and luch_slots:
                                     sell_aid = _ACT_SELL_JOKER_0 + luch_slots[0]
                                     if bool(mask_np[sell_aid]):
-                                        if is_active_boss:
-                                            tc_off = gmap["tactical_ctx"][0]
-                                            has_lethal = float(ev.full_obs[tc_off]) > 0.5
-                                            if not has_lethal:
-                                                s_l = _pack_sample(ev, inf, sell_aid, [], "luchador_sell", sel_vmap, sel_ht, sel_pm_ht, gmap)
-                                                if s_l is not None:
-                                                    samples.append(s_l)
-                                                    cat_counts["luchador_sell"] += 1
-                                        else:
-                                            if pol_a != sell_aid and cat_counts["luchador_keep"] < 1500:
-                                                s_lk = _pack_sample(ev, inf, pol_a, pol_pk, "luchador_keep", sel_vmap, sel_ht, sel_pm_ht, gmap)
-                                                if s_lk is not None:
-                                                    samples.append(s_lk)
-                                                    cat_counts["luchador_keep"] += 1
+                                        tc_off = gmap["tactical_ctx"][0]
+                                        has_lethal = float(ev.full_obs[tc_off]) > 0.5
+                                        if not has_lethal:
+                                            s_l = _pack_sample(ev, inf, sell_aid, [], "luchador_sell", sel_vmap, sel_ht, sel_pm_ht, gmap)
+                                            if s_l is not None:
+                                                samples.append(s_l)
+                                                cat_counts["luchador_sell"] += 1
+                                        elif pol_a != sell_aid and cat_counts["luchador_keep"] < 1500:
+                                            s_lk = _pack_sample(ev, inf, pol_a, pol_pk, "luchador_keep", sel_vmap, sel_ht, sel_pm_ht, gmap)
+                                            if s_lk is not None:
+                                                samples.append(s_lk)
+                                                cat_counts["luchador_keep"] += 1
 
                             # DNA Hand-1
                             if "j_dna" in jk_set and hands_played < 0.5:
@@ -762,6 +929,85 @@ def _collect_solver_mechanic_augmentation(
                                                 cat_counts["square_neg"] += 1
                                                 alive[ci] = False
                                                 continue
+
+                            # Outlier filter-joker solver augmentation (Faceless, To-Do List, Runner, Superposition, Hit the Road, Castle, Obelisk)
+                            outlier_specs = (
+                                ("j_faceless", "faceless_pos", "faceless_neg", True, True, False),
+                                ("j_hit_the_road", "htr_pos", "htr_neg", True, True, False),
+                                ("j_castle", "castle_pos", "castle_neg", True, True, False),
+                                ("j_todo_list", "todo_pos", "todo_neg", False, False, True),
+                                ("j_superposition", "superposition_pos", "superposition_neg", False, False, False),
+                                ("j_runner", "runner_pos", "runner_neg", False, False, False),
+                                ("j_obelisk", "obelisk_pos", "obelisk_neg", False, False, False),
+                            )
+                            handled_outlier = False
+                            stepped_reorder = False
+                            tc_off = gmap["tactical_ctx"][0]
+                            has_lethal = float(ev.full_obs[tc_off]) > 0.5
+                            for o_jk, o_pos, o_neg, o_is_disc, o_disc_sub, o_hc_shr in outlier_specs:
+                                if bk != o_jk or o_jk not in jk_set:
+                                    continue
+                                jslot = jks.index(o_jk)
+                                if not bool(mask_np[_ACT_JOKER_FRONT_0 + jslot]):
+                                    continue
+                                # Always record lethal-override negative if base policy has a lethal play that declines the filter
+                                if has_lethal and pol_a in _PLAY_ACTION_IDS and cat_counts[o_neg] < 1800:
+                                    sol_l = ev.solve_combat(pol_a, pol_pk, full_combat=True)
+                                    if sol_l is not None and sol_l[0] == _ACT_REORDER_JOKERS:
+                                        ev.step((int(sol_l[0]), [c for c in sol_l[1] if c >= 0]))
+                                        stepped_reorder = True
+                                        break
+                                    if sol_l is not None and sol_l[0] in _PLAY_ACTION_IDS:
+                                        s_l_pks = [c for c in sol_l[1] if c >= 0]
+                                        try_f = _decompose_via_joker_filter(
+                                            ev, inf, jslot, sol_l[0], s_l_pks, o_pos,
+                                            sel_vmap, sel_ht, sel_pm_ht, gmap,
+                                            allow_discard_subset=o_disc_sub, allow_hc_shrink=o_hc_shr,
+                                        )
+                                        if try_f is None:
+                                            neg = _pack_sample(ev, inf, sol_l[0], s_l_pks, o_neg, sel_vmap, sel_ht, sel_pm_ht, gmap)
+                                            if neg:
+                                                samples.append(neg)
+                                                cat_counts[o_neg] += 1
+                                                handled_outlier = True
+                                                break
+                                        else:
+                                            samples.extend(try_f)
+                                            cat_counts[o_pos] += 1
+                                            handled_outlier = True
+                                            break
+                                # Non-lethal: check solver recommendation against exact filter
+                                sol_o = ev.solve_combat(pol_a, pol_pk, full_combat=True)
+                                if sol_o is not None:
+                                    s_a, s_pks = int(sol_o[0]), [c for c in sol_o[1] if c >= 0]
+                                    if s_a == _ACT_REORDER_JOKERS:
+                                        ev.step((s_a, s_pks))
+                                        stepped_reorder = True
+                                        break
+                                    ok_kind = (s_a == _ACT_DISCARD) if o_is_disc else (s_a in _PLAY_ACTION_IDS)
+                                    if ok_kind:
+                                        pair = _decompose_via_joker_filter(
+                                            ev, inf, jslot, s_a, s_pks, o_pos,
+                                            sel_vmap, sel_ht, sel_pm_ht, gmap,
+                                            allow_discard_subset=o_disc_sub, allow_hc_shrink=o_hc_shr,
+                                        )
+                                        if pair:
+                                            samples.extend(pair)
+                                            cat_counts[o_pos] += 1
+                                            handled_outlier = True
+                                            break
+                                    if cat_counts[o_neg] < 1800:
+                                        neg = _pack_sample(ev, inf, s_a, s_pks, o_neg, sel_vmap, sel_ht, sel_pm_ht, gmap)
+                                        if neg:
+                                            samples.append(neg)
+                                            cat_counts[o_neg] += 1
+                                            handled_outlier = True
+                                            break
+                            if stepped_reorder:
+                                continue
+                            if handled_outlier:
+                                alive[ci] = False
+                                continue
                             # Stop after checking first SelectingHand step of this resample
                             alive[ci] = False
                             continue
@@ -775,7 +1021,8 @@ def _collect_solver_mechanic_augmentation(
                     ev.close()
             pbar.set_postfix_str(
                 f"tot={len(samples)} dna={cat_counts['dna_pos']} trd={cat_counts['trading_pos']} "
-                f"six={cat_counts['sixth_pos']} sq={cat_counts['square_pos']} bp={cat_counts['bp_utility_swap']}",
+                f"six={cat_counts['sixth_pos']} sq={cat_counts['square_pos']} fc={cat_counts['faceless_pos']} "
+                f"td={cat_counts['todo_pos']} rn={cat_counts['runner_pos']} htr={cat_counts['htr_pos']} cas={cat_counts['castle_pos']}",
                 refresh=False,
             )
     finally:
@@ -921,7 +1168,7 @@ def _build_or_load_dataset(args, groups, dev: torch.device) -> dict[str, Any]:
     # 2. Load base model for Rust solver augmentation + anchor replay
     base_net = build_policy(
         groups, dev, weights=args.weights, len_buckets=4,
-        joker_filters=True, joker_filter_direct=True, rc_skip_gate=True, compile_model=False,
+        joker_filters=True, joker_filter_direct=True, rc_skip_gate=True, luch_sell_gate=True, compile_model=False,
     )
     base_net.model.eval()
     base_net.model.requires_grad_(False)
@@ -983,21 +1230,40 @@ def _build_sampler_buckets(train_buf: dict[str, torch.Tensor]) -> list[tuple[str
     cids_np = train_buf["cat_id"].numpy()
     acts_np = train_buf["action"].numpy()
     is_jf = (acts_np >= _ACT_JOKER_FRONT_0) & (acts_np < _ACT_JOKER_FRONT_0 + 20)
-    filter_pos_cats = {"dna_pos", "trading_pos", "sixth_pos", "square_pos", "obelisk_pos"}
-    neg_cats = {"dna_neg", "trading_neg", "sixth_neg", "square_neg"}
+    filter_pos_cats = {
+        "dna_pos", "trading_pos", "sixth_pos", "square_pos", "obelisk_pos",
+        "faceless_pos", "todo_pos", "runner_pos", "htr_pos", "castle_pos", "superposition_pos",
+    }
+    neg_cats = {
+        "dna_neg", "trading_neg", "sixth_neg", "square_neg", "obelisk_neg",
+        "faceless_neg", "todo_neg", "runner_neg", "htr_neg", "castle_neg", "superposition_neg",
+    }
 
     s1_weights = {
         "dna_pos": 1.6,
         "trading_pos": 1.6,
         "sixth_pos": 1.8,
-        "square_pos": 0.30,
-        "obelisk_pos": 0.25,
+        "square_pos": 0.60,
+        "obelisk_pos": 0.35,
+        "faceless_pos": 1.25,
+        "todo_pos": 1.25,
+        "runner_pos": 1.05,
+        "htr_pos": 1.20,
+        "castle_pos": 1.15,
+        "superposition_pos": 1.05,
     }
     neg_weights = {
         "dna_neg": 0.55,
         "trading_neg": 0.55,
         "sixth_neg": 0.55,
-        "square_neg": 1.20,
+        "square_neg": 1.00,
+        "obelisk_neg": 0.85,
+        "faceless_neg": 0.75,
+        "todo_neg": 0.75,
+        "runner_neg": 0.70,
+        "htr_neg": 0.75,
+        "castle_neg": 0.70,
+        "superposition_neg": 0.70,
     }
 
     buckets: list[tuple[str, np.ndarray, float]] = []
@@ -1020,6 +1286,8 @@ def _build_sampler_buckets(train_buf: dict[str, torch.Tensor]) -> list[tuple[str
         elif cname == "red_card_skip":
             buckets.append((cname, idxs, 1.0 * min(1.0, math.sqrt(len(idxs) / 60.0))))
         elif cname == "red_card_pick":
+            buckets.append((cname, idxs, 1.1 * min(1.0, math.sqrt(len(idxs) / 60.0))))
+        elif cname == "luchador_keep":
             buckets.append((cname, idxs, 1.1 * min(1.0, math.sqrt(len(idxs) / 60.0))))
         else:
             buckets.append((cname, idxs, 1.0 * min(1.0, math.sqrt(len(idxs) / 60.0))))
@@ -1155,14 +1423,14 @@ def main(argv: list[str] | None = None) -> None:
     combat_anch_idxs = np.flatnonzero((anch_acts_np == _ACT_DISCARD) | np.isin(anch_acts_np, play_id_arr))
     print(f"[Warmstart] Anchor pool: total={n_anch:,} | dedicated combat play/discard={len(combat_anch_idxs):,}", flush=True)
 
-    # Load trainable model + identical frozen reference anchor with joker_filter_direct=True & rc_skip_gate=True!
+    # Load trainable model + identical frozen reference anchor with joker_filter_direct=True, rc_skip_gate=True & luch_sell_gate=True!
     net = build_policy(
         groups, dev, weights=args.weights, len_buckets=4,
-        joker_filters=True, joker_filter_direct=True, rc_skip_gate=True, compile_model=False,
+        joker_filters=True, joker_filter_direct=True, rc_skip_gate=True, luch_sell_gate=True, compile_model=False,
     )
     ref_net = build_policy(
         groups, dev, weights=args.weights, len_buckets=4,
-        joker_filters=True, joker_filter_direct=True, rc_skip_gate=True, compile_model=False,
+        joker_filters=True, joker_filter_direct=True, rc_skip_gate=True, luch_sell_gate=True, compile_model=False,
     )
     model = net.model
     ref_model = ref_net.model
@@ -1171,11 +1439,11 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.heads_only:
         # Freeze ALL 48M backbone + PickLoop + RustMaskGate + Critic weights!
-        # Train ONLY verb_head row 9 (JOKER_FRONT_) and rc_skip_gate -> 0.00pp drift on all non-target games!
+        # Train ONLY verb_head row 9 (JOKER_FRONT_), rc_skip_gate, and luch_sell_gate -> 0.00pp drift on all non-target games!
         from training.models.policy import VERBS
         jf_row = next(i for i, (pref, _) in enumerate(VERBS) if pref == "JOKER_FRONT_")
         for pname, param in model.named_parameters():
-            keep = pname.startswith("verb_head.") or pname.startswith("rc_skip_gate.")
+            keep = pname.startswith("verb_head.") or pname.startswith("rc_skip_gate.") or pname.startswith("luch_sell_gate.")
             param.requires_grad_(keep)
         row_mask_w = torch.zeros_like(model.verb_head.weight)
         row_mask_w[jf_row] = 1.0
@@ -1192,12 +1460,12 @@ def main(argv: list[str] | None = None) -> None:
         )
         print(
             f"[Warmstart] HEADS-ONLY surgical mode: trainable={sum(p.numel() for p in train_params):,} params "
-            f"(ONLY verb_head[{jf_row}] + rc_skip_gate, lr={args.lr:.1e})",
+            f"(ONLY verb_head[{jf_row}] + rc_skip_gate + luch_sell_gate, lr={args.lr:.1e})",
             flush=True,
         )
     elif args.optimizer == "adamw":
-        # Only boost newly-initialized verb_head & rc_skip_gate; NEVER boost pick_* or rust_mask (preserves normal discards/plays!)
-        head_prefixes = ("verb_head", "rc_skip_gate")
+        # Only boost newly-initialized verb_head, rc_skip_gate & luch_sell_gate; NEVER boost pick_* or rust_mask (preserves normal discards/plays!)
+        head_prefixes = ("verb_head", "rc_skip_gate", "luch_sell_gate")
         head_params, body_params = [], []
         for pname, param in model.named_parameters():
             if not param.requires_grad:

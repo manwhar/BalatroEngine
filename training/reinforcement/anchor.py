@@ -31,6 +31,7 @@ class AnchorPolicy:
         joker_filters: bool | None = None,
         joker_filter_direct: bool | None = None,
         rc_skip_gate: bool | None = None,
+        luch_sell_gate: bool | None = None,
         compile_model: bool = False,
         compile_mode: str = "default",
     ) -> None:
@@ -43,6 +44,7 @@ class AnchorPolicy:
             joker_filters=joker_filters,
             joker_filter_direct=joker_filter_direct,
             rc_skip_gate=rc_skip_gate,
+            luch_sell_gate=luch_sell_gate,
             compile_model=compile_model,
             compile_mode=compile_mode,
         )

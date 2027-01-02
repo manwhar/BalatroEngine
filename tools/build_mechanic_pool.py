@@ -36,6 +36,15 @@ TARGET_JOKERS: tuple[str, ...] = (
     "j_certificate",
     "j_perkeo",
     "j_luchador",
+    "j_faceless",
+    "j_todo_list",
+    "j_runner",
+    "j_castle",
+    "j_burnt",
+    "j_superposition",
+    "j_vagabond",
+    "j_diet_cola",
+    "j_invisible",
 )
 
 

@@ -121,6 +121,30 @@ fn held_card_value_from(vals: &[f64; MAX_HAND], nh: usize, played_mask: CardMask
 	(score / 5.0).clamp(0.0, 2.0)
 }
 
+#[inline]
+fn play_scaling_bonus(g: &Game, nh: usize, mask: CardMask, has_wee: bool, has_square: bool) -> i32 {
+	let mut bonus = 0i32;
+	if has_wee {
+		let mut twos = 0i32;
+		for i in mask.indices() {
+			if i < nh
+				&& let Some(c) = g.areas.hand.cards.get(i)
+				&& !c.core.face_down
+				&& !c.core.debuff
+				&& !c.is_stone()
+				&& c.rank == Rank::Two
+			{
+				twos += 1;
+			}
+		}
+		bonus += 2 * twos;
+	}
+	if has_square && mask.len() == 4 {
+		bonus += 1;
+	}
+	bonus
+}
+
 #[cfg(test)]
 /// Scores Econ/Planet/xMult value retained in hand outside `played_mask`
 /// (`Gold`, `Blue Seal`, `Steel`, `Baron` Kings, `Shoot the Moon` Queens,
@@ -331,6 +355,7 @@ fn shortlist_per_hand_type(
 		|| has_active(Joker::RaisedFist)
 		|| has_active(Joker::Half)
 		|| has_square
+		|| has_active(Joker::Wee)
 		|| has_active(Joker::Blueprint)
 		|| has_active(Joker::Brainstorm);
 
@@ -549,6 +574,16 @@ pub(super) fn write_tactical_preview_with_core(
 	let need = nan_to_zero(g.blind.chips - g.round.chips).max(0.0);
 	let mut scratch = Scratch::default();
 	let hc_ht = HandType::HighCard as usize;
+	let has_wee = g
+		.areas
+		.jokers
+		.iter()
+		.any(|j| !j.core.debuff && !(hide_face_down && j.core.face_down) && j.is_joker(Joker::Wee));
+	let has_square = g
+		.areas
+		.jokers
+		.iter()
+		.any(|j| !j.core.debuff && !(hide_face_down && j.core.face_down) && j.is_joker(Joker::Square));
 
 	// Scenario 0 evaluation for every shortlisted play; keep best candidate per HandType.
 	let mut best_s0: [Option<(CardMask, f64, bool)>; N_HAND_TYPES] = [None; N_HAND_TYPES];
@@ -563,11 +598,15 @@ pub(super) fn write_tactical_preview_with_core(
 			Some((prev_mask, prev_s0, prev_chance)) => {
 				let cur_leth = need > 0.0 && !chance && s0 >= need;
 				let prev_leth = need > 0.0 && !prev_chance && prev_s0 >= need;
+				let sb = play_scaling_bonus(scenarios.view(0), nh, mask, has_wee, has_square);
+				let prev_sb = play_scaling_bonus(scenarios.view(0), nh, prev_mask, has_wee, has_square);
 				if cur_leth && prev_leth {
 					let hv = held_card_value_from(&held_vals, nh, mask);
 					let prev_hv = held_card_value_from(&held_vals, nh, prev_mask);
 					if (hv - prev_hv).abs() > 1e-9 {
 						hv > prev_hv
+					} else if sb != prev_sb {
+						sb > prev_sb
 					} else {
 						mask.len() < prev_mask.len() || (mask.len() == prev_mask.len() && s0 > prev_s0)
 					}
@@ -582,8 +621,15 @@ pub(super) fn write_tactical_preview_with_core(
 				} else {
 					let hv = held_card_value_from(&held_vals, nh, mask);
 					let prev_hv = held_card_value_from(&held_vals, nh, prev_mask);
+					let close_10 = (s0 - prev_s0).abs() <= 0.10 * s0.max(prev_s0).max(1.0);
 					let score_close = (s0 - prev_s0).abs() <= 0.05 * s0.max(prev_s0).max(1.0);
-					if score_close && (hv - prev_hv).abs() > 1e-9 {
+					if close_10 && sb != prev_sb && (hv - prev_hv).abs() <= 1e-9 {
+						sb > prev_sb
+					} else if close_10 && sb > prev_sb && hv >= prev_hv - 1e-9 {
+						true
+					} else if close_10 && prev_sb > sb && prev_hv >= hv - 1e-9 {
+						false
+					} else if score_close && (hv - prev_hv).abs() > 1e-9 {
 						hv > prev_hv
 					} else {
 						s0 > prev_s0
@@ -1198,5 +1244,65 @@ mod tests {
 		assert_eq!(pair_row[2], 1.0, "Pair of 2s should be chosen as lethal play");
 		assert_eq!(pair_row[3], 1.0);
 		assert_eq!(pair_row[0], 0.0, "Blue Seal King must remain held in hand");
+	}
+
+	#[test]
+	fn wee_and_square_scaling_tiebreaks() {
+		// Case 1: Wee prefers Pair of 2s over Pair of 5s (within 10% non-lethal or both lethal).
+		let mut g = Game::new_run("TAC_WEE", Back::Red, Stake::White);
+		g.step(Action::SelectBlind).unwrap();
+		g.areas.jokers.clear();
+		g.inject(crate::inject::Inject::joker(Joker::Wee));
+		let suits = [
+			Suit::Spades,
+			Suit::Hearts,
+			Suit::Clubs,
+			Suit::Diamonds,
+			Suit::Spades,
+			Suit::Hearts,
+			Suit::Clubs,
+			Suit::Diamonds,
+		];
+		let ranks = [Rank::Five, Rank::Five, Rank::Two, Rank::Two, Rank::Three, Rank::Six, Rank::Eight, Rank::Ten];
+		for i in 0..8 {
+			let c = &mut g.areas.hand.cards[i];
+			c.rank = ranks[i];
+			c.suit = suits[i];
+			c.enhancement = Enhancement::Base;
+			c.core.edition = None;
+			c.seal = None;
+			c.core.debuff = false;
+			c.core.face_down = false;
+		}
+		// Non-lethal high blind (both Pair of 5s ~40 and Pair of 2s ~40 are close? With Wee +8*2 on 2s, Pair of 2s is actually higher/equal!).
+		g.blind.chips = 1_000_000.0;
+		let (mut pp, mut tc, mut pm) = zero_bufs();
+		write_tactical_preview(&g, true, &mut pp, &mut tc, &mut pm);
+		let pair_row = &pm[(HandType::Pair as usize) * PLAY_MASKS_F..(HandType::Pair as usize + 1) * PLAY_MASKS_F];
+		assert_eq!(pair_row[2], 1.0, "Wee must choose Pair of 2s (idx 2,3)");
+		assert_eq!(pair_row[3], 1.0);
+		assert_eq!(pair_row[0], 0.0);
+
+		// Case 2: Square prefers 4-card Pair over 2-card Pair when both lethal (equal held value).
+		let mut g2 = Game::new_run("TAC_SQUARE", Back::Red, Stake::White);
+		g2.step(Action::SelectBlind).unwrap();
+		g2.areas.jokers.clear();
+		g2.inject(crate::inject::Inject::joker(Joker::Square));
+		let r2 = [Rank::King, Rank::King, Rank::Three, Rank::Five, Rank::Seven, Rank::Nine, Rank::Jack, Rank::Ace];
+		for i in 0..8 {
+			let c = &mut g2.areas.hand.cards[i];
+			c.rank = r2[i];
+			c.suit = suits[i];
+			c.enhancement = Enhancement::Base;
+			c.core.edition = None;
+			c.seal = None;
+			c.core.debuff = false;
+			c.core.face_down = false;
+		}
+		g2.blind.chips = 20.0;
+		write_tactical_preview(&g2, true, &mut pp, &mut tc, &mut pm);
+		let pair_row2 = &pm[(HandType::Pair as usize) * PLAY_MASKS_F..(HandType::Pair as usize + 1) * PLAY_MASKS_F];
+		let n_sel: usize = pair_row2.iter().filter(|&&v| v > 0.5).count();
+		assert_eq!(n_sel, 4, "Square must prefer 4-card Pair when both lethal, got {n_sel}");
 	}
 }

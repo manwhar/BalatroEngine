@@ -54,7 +54,24 @@ _STRONG_SKIP_TAG_IDS: frozenset[int] = frozenset(
 _JOKER_FRONT_IDS = np.array(
     [i for i, a in enumerate(ACTIONS) if a.startswith("JOKER_FRONT_")], dtype=np.int32
 )
-_MECH_BIT_CAPS = np.array([5, 5, 5, 5, 3], dtype=np.int32)  # DNA, RedCard, Ceremonial, Trading, SixthSense
+_MECH_BIT_CAPS = np.array([5, 5, 5, 5, 3, 5, 5, 5, 5, 5, 5, 5, 2, 5], dtype=np.int32)
+_MECH_KEYS: tuple[str, ...] = (
+    "mech_dna",
+    "mech_rc",
+    "mech_dag",
+    "mech_trd",
+    "mech_six",
+    "mech_sq",
+    "mech_face",
+    "mech_todo",
+    "mech_run",
+    "mech_htr",
+    "mech_cas",
+    "mech_wee",
+    "mech_luch",
+    "mech_bp",
+)
+_N_MECH_BITS = len(_MECH_KEYS)
 _ACTION_CAT = np.zeros(len(ACTIONS), dtype=np.int32)
 for _aid, _aname in enumerate(ACTIONS):
     if _aname == "PLAY" or _aname.startswith("PLAY_"):
@@ -79,14 +96,14 @@ def _apply_mech_bonus(
     """Adds strictly-capped mechanic bonuses after `dyn_reward` and tracks raw per-bit trigger totals."""
     if mech_flags is None:
         return r, 0.0
-    flags = np.asarray(mech_flags, dtype=np.uint8)
+    flags = np.asarray(mech_flags, dtype=np.uint16)
     if not flags.any():
         return r, 0.0
     added_sum = 0.0
     do_pay = coef > 0.0 and ep_cap > 0.0
     coef_f = np.float32(coef)
     cap_f = np.float32(ep_cap)
-    for b in range(5):
+    for b in range(_N_MECH_BITS):
         fired = ((flags >> b) & 1) != 0
         if not fired.any():
             continue
@@ -187,7 +204,7 @@ class RolloutCollector:
         self.ep_blinds = np.zeros(env.n, dtype=np.int32)
         self.ep_ret = np.zeros(env.n, dtype=np.float32)
         self.ep_mech_bonus = np.zeros(env.n, dtype=np.float32)
-        self.ep_mech_counts = np.zeros((env.n, 5), dtype=np.int32)
+        self.ep_mech_counts = np.zeros((env.n, _N_MECH_BITS), dtype=np.int32)
         self.completed_blinds: list[int] = []
         self.completed_returns: list[float] = []
         self.o: dict[str, np.ndarray] = {}
@@ -278,7 +295,7 @@ class RolloutCollector:
         total_actions = 0
         solver_overrides = 0
         actor_active_steps = 0
-        mech_bit_totals = np.zeros(5, dtype=np.int64)
+        mech_bit_totals = np.zeros(_N_MECH_BITS, dtype=np.int64)
         mech_bonus_sum = 0.0
 
         self.completed_blinds.clear()
@@ -590,11 +607,7 @@ class RolloutCollector:
             "solver_override_share": float(solver_overrides / denom),
             "actor_active_share": float(actor_active_steps / denom),
             "mech_bonus_mean": float(mech_bonus_sum / denom),
-            "mech_dna": float(mech_bit_totals[0]),
-            "mech_rc": float(mech_bit_totals[1]),
-            "mech_dag": float(mech_bit_totals[2]),
-            "mech_trd": float(mech_bit_totals[3]),
-            "mech_six": float(mech_bit_totals[4]),
+            **{k: float(mech_bit_totals[bi]) for bi, k in enumerate(_MECH_KEYS)},
         }
 
 
@@ -676,7 +689,7 @@ class DoubleBufferedRolloutCollector:
         self.ep_blinds = [np.zeros(self.n_half, dtype=np.int32) for _ in range(2)]
         self.ep_ret = [np.zeros(self.n_half, dtype=np.float32) for _ in range(2)]
         self.ep_mech_bonus = [np.zeros(self.n_half, dtype=np.float32) for _ in range(2)]
-        self.ep_mech_counts = [np.zeros((self.n_half, 5), dtype=np.int32) for _ in range(2)]
+        self.ep_mech_counts = [np.zeros((self.n_half, _N_MECH_BITS), dtype=np.int32) for _ in range(2)]
         self.completed_blinds: list[int] = []
         self.completed_returns: list[float] = []
         self.os: list[dict[str, np.ndarray]] = [{}, {}]
@@ -800,7 +813,7 @@ class DoubleBufferedRolloutCollector:
         illegal = dead_ends = softlocks = reorder_unneeded = 0
         lethal_generic_misses = skip_blinds = skip_opps = blinds_step = games = 0
         act_play = act_disc = act_shop = act_jmove = act_jfilter = total_actions = 0
-        mech_bit_totals = np.zeros(5, dtype=np.int64)
+        mech_bit_totals = np.zeros(_N_MECH_BITS, dtype=np.int64)
         mech_bonus_sum = 0.0
         self.completed_blinds.clear()
         self.completed_returns.clear()
@@ -1025,9 +1038,5 @@ class DoubleBufferedRolloutCollector:
             "solver_override_share": 0.0,
             "actor_active_share": 1.0,
             "mech_bonus_mean": float(mech_bonus_sum / denom),
-            "mech_dna": float(mech_bit_totals[0]),
-            "mech_rc": float(mech_bit_totals[1]),
-            "mech_dag": float(mech_bit_totals[2]),
-            "mech_trd": float(mech_bit_totals[3]),
-            "mech_six": float(mech_bit_totals[4]),
+            **{k: float(mech_bit_totals[bi]) for bi, k in enumerate(_MECH_KEYS)},
         }

@@ -3959,14 +3959,14 @@ def test_mech_flags_and_capped_collector_bonus() -> None:
     assert abs(cfg.mech_bonus_at(1250) - 0.0025) < 1e-9
     assert cfg.mech_bonus_at(2500) == 0.0 and cfg.mech_bonus_at(5000) == 0.0
 
-    # 2. Verify strict per-bit caps [5,5,5,5,3] and global B_max=0.03 cap
-    ep_counts = np.zeros((2, 5), dtype=np.int32)
+    # 2. Verify strict per-bit caps [5,5,5,5,3,5,5,5,5,5,5,5,2,5] and global B_max=0.03 cap
+    ep_counts = np.zeros((2, 14), dtype=np.int32)
     ep_bonus = np.zeros(2, dtype=np.float32)
-    totals = np.zeros(5, dtype=np.int64)
-    # Fire SixthSense (bit 4, cap=3) 5 times on env 0, and DNA+RedCard (bits 0,1) 10 times on env 1
+    totals = np.zeros(14, dtype=np.int64)
+    # Fire SixthSense (bit 4, cap=3) 5 times on env 0, and DNA+RedCard (bits 0,1) 5 times on env 1
     for _ in range(5):
         r = np.zeros(2, dtype=np.float32)
-        flags = np.array([1 << 4, (1 << 0) | (1 << 1)], dtype=np.uint8)
+        flags = np.array([1 << 4, (1 << 0) | (1 << 1)], dtype=np.uint16)
         r, _ = _apply_mech_bonus(r, flags, ep_counts, ep_bonus, 0.005, 0.03, totals)
     assert int(ep_counts[0, 4]) == 3, f"SixthSense cap=3 violated: {ep_counts[0, 4]}"
     assert abs(float(ep_bonus[0]) - 0.015) < 1e-6
@@ -3974,13 +3974,26 @@ def test_mech_flags_and_capped_collector_bonus() -> None:
     assert abs(float(ep_bonus[1]) - 0.03) < 1e-6
     assert int(totals[4]) == 5 and int(totals[0]) == 5 and int(totals[1]) == 5
 
+    # Verify high uint16 bits: Luchador (bit 12, cap=2) and BP_UTIL (bit 13, cap=5)
+    ep_hi = np.zeros((2, 14), dtype=np.int32)
+    ep_b_hi = np.zeros(2, dtype=np.float32)
+    tot_hi = np.zeros(14, dtype=np.int64)
+    for _ in range(4):
+        r = np.zeros(2, dtype=np.float32)
+        flags = np.array([1 << 12, 1 << 13], dtype=np.uint16)
+        r, _ = _apply_mech_bonus(r, flags, ep_hi, ep_b_hi, 0.005, 0.05, tot_hi)
+    assert int(ep_hi[0, 12]) == 2, f"Luchador cap=2 violated: {ep_hi[0, 12]}"
+    assert abs(float(ep_b_hi[0]) - 0.010) < 1e-6
+    assert int(ep_hi[1, 13]) == 4 and abs(float(ep_b_hi[1]) - 0.020) < 1e-6
+    assert int(tot_hi[12]) == 4 and int(tot_hi[13]) == 4
+
     # When coef == 0.0, rewards are untouched while raw totals still accumulate
     r0 = np.zeros(2, dtype=np.float32)
-    r_after, added0 = _apply_mech_bonus(r0, np.array([1 << 0, 1 << 2], dtype=np.uint8), ep_counts, ep_bonus, 0.0, 0.03, totals)
+    r_after, added0 = _apply_mech_bonus(r0, np.array([1 << 0, 1 << 2], dtype=np.uint16), ep_counts, ep_bonus, 0.0, 0.03, totals)
     assert added0 == 0.0 and float(r_after.sum()) == 0.0
     assert int(totals[0]) == 6 and int(totals[2]) == 1
 
-    # 3. Verify Rust BalatroEnv & BalatroVecEnv emit mech_flags in info dict
+    # 3. Verify Rust BalatroEnv & BalatroVecEnv emit uint16 mech_flags in info dict
     ev = BalatroEnv(deck="b_red", stake=8, reorder_mask=True, joker_filters=True)
     try:
         ev.reset(seed=11)
@@ -3993,9 +4006,85 @@ def test_mech_flags_and_capped_collector_bonus() -> None:
         vec.reset()
         _, _, _, _, vinf = vec.step(np.array([ACTION_INDEX["SELECT_BLIND"]] * 2, dtype=np.int32))
         assert "mech_flags" in vinf and vinf["mech_flags"].shape == (2,)
+        assert vinf["mech_flags"].dtype == np.uint16, f"Expected uint16 mech_flags, got {vinf['mech_flags'].dtype}"
     finally:
         vec.close()
     print("PASS: test_mech_flags_and_capped_collector_bonus")
+
+
+def test_luch_sell_gate_adam_and_identity() -> None:
+    import math
+    from training.models.optim import build_optimizer
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    groups, _ = obs_layout()
+    net_off = build_policy(
+        groups, dev, preset="d256", joker_filters=True, joker_filter_direct=True,
+        rc_skip_gate=True, luch_sell_gate=False, embed_from="", len_buckets=1,
+    )
+    net_on = build_policy(
+        groups, dev, preset="d256", joker_filters=True, joker_filter_direct=True,
+        rc_skip_gate=True, luch_sell_gate=True, embed_from="", len_buckets=1,
+    )
+    # Copy shared parameters exactly so only luch_sell_gate differs
+    sd_off = net_off.model.state_dict()
+    net_on.model.load_state_dict(sd_off, strict=False)
+    net_off.model.eval()
+    net_on.model.eval()
+
+    # 1. Verify luch_sell_gate is routed to Adam, NEVER Muon
+    opt, _ = build_optimizer(
+        net_on.model, optimizer="muon", lr=1e-4, muon_wd=0.05, weight_decay=0.0,
+        embed_adam=True, fast_opt=False, dev=dev, emb_params=net_on.emb_params,
+    )
+    luch_param_ids = {id(net_on.model.luch_sell_gate.weight), id(net_on.model.luch_sell_gate.bias)}
+    for pg in opt.param_groups:
+        if pg.get("use_muon", False):
+            assert not (luch_param_ids & {id(p) for p in pg["params"]}), "luch_sell_gate must NOT be in Muon group!"
+
+    # 2. Verify bit-for-bit identity on non-Luchador / non-boss states
+    g = net_on.model.g
+    _, obs_dim = obs_layout()
+    x = torch.zeros((2, obs_dim), device=dev, dtype=torch.float32)
+    x[:, 1] = 1.0  # SelectingHand
+    x[:, 14] = 1.0  # discards > 0
+    pp_off, pp_r, pp_c = g["play_preview"]
+    x[:, pp_off] = 1.0  # at least one playable hand
+    # Row 0: no boss, no Luchador; Row 1: active boss, but joker is NOT Luchador
+    x[1, 18] = 1.0
+    x[1, 19] = 0.0
+    jk_off, jk_r, jk_c = g["jokers"]
+    x[1, jk_off] = 1.0
+    x[1, jk_off + 1] = 1.0  # j_joker, not j_luchador
+    with torch.no_grad():
+        lg_off = net_off.model(x, extra=False)[0]
+        lg_on = net_on.model(x, extra=False)[0]
+    assert torch.equal(lg_off, lg_on), "luch_sell_gate modified logits on non-Luchador/non-boss rows!"
+
+    # 3. Verify activation on active non-disabled boss + non-debuffed non-eternal Luchador (p ≈ 0.15)
+    x_l = x[:1].clone()
+    x_l[0, 18] = 1.0  # active boss
+    x_l[0, 19] = 0.0  # not disabled
+    x_l[0, jk_off + 0] = 1.0
+    x_l[0, jk_off + 1] = float(net_on.model.luchador_center_id)
+    x_l[0, jk_off + 6] = 0.0  # not debuffed
+    x_l[0, jk_off + 7] = 0.0  # not eternal
+    ec_off, ec_r, ec_c = g["joker_econ"]
+    x_l[0, ec_off + 0] = 1.0  # slot 0 active
+    x_l[0, ec_off + 3] = 1.0  # slot 0 sellable Luchador marker
+    with torch.no_grad():
+        lg_l = net_on.model(x_l, extra=False)[0][0].float()
+        c_ids = net_on.model.luch_combat_ids
+        c_ok = torch.zeros(len(c_ids), device=dev, dtype=torch.bool)
+        c_ok[0] = True   # PLAY_FLUSH_FIVE (pp_pres[:, 0])
+        c_ok[11] = True  # PLAY
+        c_ok[12] = True  # DISCARD
+        lse_c = torch.logsumexp(lg_l[c_ids].masked_fill(~c_ok, -1e9), dim=-1)
+        sell0 = lg_l[ACTION_INDEX["SELL_JOKER_0"]]
+        diff = float((sell0 - lse_c).item())
+        exp_diff = math.log(0.15 / 0.85)
+    assert abs(diff - exp_diff) < 1e-4, f"Expected luch_sell_gate logit diff {exp_diff:.4f}, got {diff:.4f}"
+    print(f"PASS: test_luch_sell_gate_adam_and_identity (diff={diff:.4f}, p={math.exp(diff)/(1+math.exp(diff)):.4f})")
 
 
 def test_curriculum_empty_deck_fallback_search_skip_pack_and_eval_deck_routing() -> None:
@@ -4097,5 +4186,6 @@ if __name__ == "__main__":
     test_custom_mechanic_start_pool_load()
     test_joker_filter_direct_lse_invariance_optim_and_anchor_parity()
     test_mech_flags_and_capped_collector_bonus()
+    test_luch_sell_gate_adam_and_identity()
     test_curriculum_empty_deck_fallback_search_skip_pack_and_eval_deck_routing()
     print("ALL PHASE 4 TESTS PASSED!")

@@ -34,7 +34,7 @@ fn interest_bracket(dollars: f64, cap: f64) -> f64 {
 }
 
 /// Resolves the non-copy joker target of a `Blueprint`/`Brainstorm` at `idx` (handles chains).
-fn resolve_copy_target(jokers: &[crate::card::Card], start: usize) -> Option<Joker> {
+pub(super) fn resolve_copy_target(jokers: &[crate::card::Card], start: usize) -> Option<Joker> {
 	let nj = jokers.len();
 	let mut cur = start;
 	let mut visited = 0u32;
@@ -111,7 +111,10 @@ fn structural_order_suboptimal(g: &Game) -> f32 {
 		let is_add = !is_mul
 			&& (c.core.edition == Some(Edition::Holo)
 				|| matches!(role.mult, Some((Pass::Main, Op::Add))));
-		if seen_mul && is_add {
+		let protected_cerem_or_fodder = g.flow.state == State::BlindSelect
+			&& (j == Joker::Ceremonial
+				|| (i > 0 && jokers[i - 1].is_joker(Joker::Ceremonial) && !jokers[i - 1].core.debuff));
+		if seen_mul && is_add && !protected_cerem_or_fodder {
 			return 1.0;
 		}
 		if is_mul {
@@ -156,6 +159,44 @@ fn structural_order_suboptimal(g: &Game) -> f32 {
 				};
 				if !target_is_scoring {
 					return 1.0;
+				}
+			}
+		}
+	}
+
+	// Ceremonial Dagger protection & fodder placement in BlindSelect.
+	if g.flow.state == State::BlindSelect {
+		let is_high_value_carry = |c: &crate::card::Card| -> bool {
+			if c.core.edition == Some(Edition::Polychrome) {
+				return true;
+			}
+			let Some(j) = c.joker() else {
+				return false;
+			};
+			let r = order_role(j);
+			r.special == Some(Special::Copies) || matches!(r.mult, Some((Pass::Main, Op::Mul)))
+		};
+		for (i, c) in jokers.iter().enumerate() {
+			if c.core.debuff || !c.is_joker(Joker::Ceremonial) {
+				continue;
+			}
+			if let Some(rn) = jokers.get(i + 1)
+				&& !rn.ab.eternal()
+				&& is_high_value_carry(rn)
+			{
+				return 1.0; // About to slice a non-eternal carry!
+			}
+			let right_blocked = i + 1 >= jokers.len() || jokers[i + 1].ab.eternal();
+			if right_blocked {
+				let has_fodder = jokers.iter().enumerate().any(|(k, oc)| {
+					k != i
+						&& !oc.ab.eternal()
+						&& !oc.is_joker(Joker::Ceremonial)
+						&& oc.core.sell_cost <= 3.0
+						&& !is_high_value_carry(oc)
+				});
+				if has_fodder {
+					return 1.0; // Cheap non-eternal fodder available but not right of Dagger!
 				}
 			}
 		}
@@ -891,5 +932,27 @@ mod tests {
 		assert!(!g_sm.blind.is_boss());
 		super::write_shop_econ(&g_sm, true, &mut out);
 		assert!(out.iter().all(|&v| v == 0.0), "non-boss blind leaves Luchador indicator zero");
+	}
+
+	#[test]
+	fn ceremonial_dagger_carry_protection_and_fodder_check() {
+		let mut gs = shop_game();
+		gs.areas.jokers.clear();
+		gs.inject(Inject::joker(Joker::Ceremonial));
+		gs.inject(Inject::joker(Joker::Cavendish)); // xMult carry right of Dagger
+		gs.step(Action::EndShop).expect("enter blind select");
+		assert_eq!(super::structural_order_suboptimal(&gs), 1.0, "Dagger about to slice Cavendish must flag suboptimal");
+
+		// Move Cavendish left of Dagger -> safe!
+		gs.areas.jokers.swap(0, 1);
+		assert_eq!(super::structural_order_suboptimal(&gs), 0.0, "Dagger rightmost with no fodder is safe");
+
+		// Add cheap non-eternal fodder left of Dagger -> should flag to feed fodder.
+		gs.inject(Inject::joker(Joker::Joker));
+		gs.areas.jokers[2].core.sell_cost = 2.0;
+		gs.areas.jokers.swap(1, 2); // [Cavendish, Joker($2), Dagger]
+		assert_eq!(super::structural_order_suboptimal(&gs), 1.0, "Available $2 fodder not right of Dagger must flag");
+		gs.areas.jokers.swap(1, 2); // [Cavendish, Dagger, Joker($2)]
+		assert_eq!(super::structural_order_suboptimal(&gs), 0.0, "Fodder right of Dagger is optimal");
 	}
 }

@@ -1402,6 +1402,7 @@ fn infos_vec_to_dict<'py>(py: Python<'py>, infos: &[BalStepInfo]) -> PyResult<Bo
 	let f32_col = |f: fn(&BalStepInfo) -> f32| PyArray1::from_iter(py, infos.iter().map(f));
 	let f64_col = |f: fn(&BalStepInfo) -> f64| PyArray1::from_iter(py, infos.iter().map(f));
 	let i32_col = |f: fn(&BalStepInfo) -> i32| PyArray1::from_iter(py, infos.iter().map(f));
+	let u16_col = |f: fn(&BalStepInfo) -> u16| PyArray1::from_iter(py, infos.iter().map(f));
 	let u8_col = |f: fn(&BalStepInfo) -> u8| PyArray1::from_iter(py, infos.iter().map(f));
 	let bool_col = |f: fn(&BalStepInfo) -> bool| PyArray1::from_iter(py, infos.iter().map(f));
 
@@ -1430,7 +1431,7 @@ fn infos_vec_to_dict<'py>(py: Python<'py>, infos: &[BalStepInfo]) -> PyResult<Bo
 	d.set_item("hand_score", f64_col(|s| s.hand_score))?;
 	d.set_item("deck_drop", f32_col(|s| s.deck_drop))?;
 	d.set_item("round_start", u8_col(|s| s.round_start))?;
-	d.set_item("mech_flags", u8_col(|s| s.mech_flags))?;
+	d.set_item("mech_flags", u16_col(|s| s.mech_flags))?;
 	let metrics: Vec<f32> = infos.iter().flat_map(|s| s.deck_metrics).collect();
 	d.set_item(
 		"deck_metrics",
