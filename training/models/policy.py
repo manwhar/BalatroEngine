@@ -370,6 +370,17 @@ class Policy(nn.Module):
             nn.init.zeros_(self.verb_head.weight[jf_v])
             if self.verb_head.bias is not None:
                 nn.init.constant_(self.verb_head.bias[jf_v], -3.5)
+            # Independent per-joker scalar bias for JOKER_FRONT_0..19 (zero-init, Adam-routed)
+            # so PPO updates on one filter joker never drag another joker's threshold.
+            self.jf_joker_bias: nn.Embedding | None = nn.Embedding(N_CENTER + 1, 1)
+            nn.init.zeros_(self.jf_joker_bias.weight)
+            self.register_buffer(
+                "jfront_ids",
+                torch.tensor([self.actions.index(f"JOKER_FRONT_{i}") for i in range(20)], dtype=torch.long),
+                persistent=False,
+            )
+        else:
+            self.jf_joker_bias = None
         if self.rc_skip_gate_enabled:
             self.rc_skip_gate: nn.Linear | None = nn.Linear(d, 1)
             nn.init.zeros_(self.rc_skip_gate.weight)
@@ -775,6 +786,13 @@ class Policy(nn.Module):
             logits = self.shop_econ.apply_action_bias(
                 logits, ec_ctx, ec_shop, ec_boost, ec_joker
             )
+        _logits_cloned = False
+        if self.jf_joker_bias is not None:
+            jok_cids = self.part(x, "jokers")[..., 1].long().clamp(0, N_CENTER)
+            jf_b = self.jf_joker_bias(jok_cids).squeeze(-1).to(logits.dtype)
+            logits = logits.clone()
+            _logits_cloned = True
+            logits[:, self.jfront_ids] = logits[:, self.jfront_ids] + jf_b
         if self.rc_skip_gate is not None:
             jok = self.part(x, "jokers")
             has_active_rc = (
@@ -791,7 +809,9 @@ class Policy(nn.Module):
             safe_pick = torch.where(has_pk[:, None], pick_l, torch.zeros_like(pick_l))
             lse_pick = torch.logsumexp(safe_pick, dim=-1)
             rc_logit = (lse_pick + self.rc_skip_gate(ro).squeeze(-1).float()).to(logits.dtype)
-            logits = logits.clone()
+            if not _logits_cloned:
+                logits = logits.clone()
+                _logits_cloned = True
             logits[:, self.skip_pack_id] = torch.where(apply_rc, rc_logit, logits[:, self.skip_pack_id])
         if self.luch_sell_gate is not None and ec_joker is not None and "play_preview" in self.g:
             jok = self.part(x, "jokers")
@@ -813,8 +833,9 @@ class Policy(nn.Module):
             safe_c = torch.where(has_c[:, None], c_logits, torch.zeros_like(c_logits))
             lse_c = torch.logsumexp(safe_c, dim=-1)
             luch_logit = (lse_c + self.luch_sell_gate(ro).squeeze(-1).float()).to(logits.dtype)
-            if self.rc_skip_gate is None:
+            if not _logits_cloned:
                 logits = logits.clone()
+                _logits_cloned = True
             cur_sell = logits[:, self.luch_sell_ids]
             logits[:, self.luch_sell_ids] = torch.where(
                 apply_luch & has_c[:, None], luch_logit[:, None].expand_as(cur_sell), cur_sell

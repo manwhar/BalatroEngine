@@ -21,25 +21,17 @@ import numpy as np
 import torch
 
 from training.models.io import build_policy
-from training.sim.env import ACTIONS, BalatroEnv, obs_layout
+from training.sim.env import ACTIONS, BalatroEnv, IDS, obs_layout
 
 DEFAULT_POOL_JSONL = Path("training/weights/mechanic_start_pool/pool_states.jsonl")
 JF_JOKERS: tuple[str, ...] = (
     "j_dna",
     "j_trading",
     "j_sixth_sense",
-    "j_square",
-    "j_obelisk",
     "j_faceless",
-    "j_todo_list",
-    "j_runner",
     "j_hit_the_road",
-    "j_castle",
     "j_superposition",
-    "j_ride_the_bus",
-    "j_blackboard",
-    "j_trousers",
-    "j_card_sharp",
+    "j_obelisk",
 )
 JOKER_FRONT_IDS = [ACTIONS.index(f"JOKER_FRONT_{i}") for i in range(16)]
 SKIP_PACK_ID = ACTIONS.index("SKIP_PACK")
@@ -196,15 +188,19 @@ def probe_checkpoint(
     jf_summary: dict[str, Any] = {}
     all_p_jf: list[float] = []
     all_gate: list[float] = []
+    jf_bias_mod = getattr(model, "jf_joker_bias", None)
     for jk, s in jf_stats.items():
+        cid = int(IDS["center"][jk]) + 1 if jk in IDS["center"] else 0
+        jfb = float(jf_bias_mod.weight[cid, 0].item()) if (jf_bias_mod is not None and cid > 0) else 0.0
         if s["n"] == 0:
-            jf_summary[jk] = {"n": 0, "gate_mean": 0.0, "p_jf_mean": 0.0, "p_jf_median": 0.0, "greedy_rate": 0.0, "sample_rate": 0.0}
+            jf_summary[jk] = {"n": 0, "gate_mean": 0.0, "jf_bias": jfb, "p_jf_mean": 0.0, "p_jf_median": 0.0, "greedy_rate": 0.0, "sample_rate": 0.0}
             continue
         all_p_jf.extend(s["p_jf"])
         all_gate.extend(s["gate"])
         jf_summary[jk] = {
             "n": s["n"],
             "gate_mean": float(np.mean(s["gate"])),
+            "jf_bias": jfb,
             "p_jf_mean": float(np.mean(s["p_jf"])),
             "p_jf_median": float(np.median(s["p_jf"])),
             "greedy_rate": s["greedy_jf"] / float(s["n"]),
@@ -248,7 +244,7 @@ def _print_summary(res: dict[str, Any]) -> None:
     print(f"  Overall TRIGGER_JOKER (n={oj['n_obs']}): {gate_lbl}={oj['gate_mean']:.3f}  p_mean={oj['p_jf_mean']:.5f}  p_med={oj['p_jf_median']:.5f}")
     for jk, s in res["joker_filters_by_joker"].items():
         print(
-            f"    {jk:<16s} n={s['n']:>2d} | {gate_lbl}={s['gate_mean']:>6.2f} | "
+            f"    {jk:<16s} n={s['n']:>2d} | {gate_lbl}={s['gate_mean']:>6.2f} jfb={s.get('jf_bias', 0.0):>+5.2f} | "
             f"p_mean={s['p_jf_mean']:.5f} p_med={s['p_jf_median']:.5f} | "
             f"greedy={s['greedy_rate']*100:5.1f}% samp={s['sample_rate']*100:5.1f}%"
         )

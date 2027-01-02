@@ -7,7 +7,7 @@
 
 use super::hand_eval::{MAX_HAND, core_ctx_filtered, core_rule};
 use super::obs::MAX_JOKERS;
-use crate::card::{Kind, PlayingCard, SuitTest};
+use crate::card::{Kind, PlayingCard};
 use crate::data::{BlindKind, HandType, Joker};
 use crate::game::{Game, State};
 use crate::num;
@@ -91,7 +91,6 @@ pub(crate) fn joker_filter_for(
 		(1u32 << nh) - 1
 	};
 	let pareidolia = g.areas.pareidolia();
-	let smeared = g.areas.smeared();
 	let has_discards = g.round.discards_left > 0.5;
 
 	let play_filter = |lo: i32, hi: i32, elig: u32, ht_mask: u16| -> Option<JokerFilter> {
@@ -126,7 +125,11 @@ pub(crate) fn joker_filter_for(
 	};
 
 	match jk {
-		// Play cardinality / solo triggers (exact with (lo, hi, elig, ht_mask))
+		// Exact 7 true outlier jokers that cannot be played reliably without zero-turn filtering
+		// (All 12 already-native / trap jokers — Square, Half, RideTheBus, Blackboard, Baron,
+		// ShootTheMoon, ReservedParking, CardSharp, Trousers, TodoList, Runner, Castle — are
+		// intentionally excluded so their ~90% negative JOKER_FRONT pressure never drags
+		// shared joker-token trunk embeddings downward during PPO.)
 		Joker::Dna if g.round.hands_played < 0.5 => play_filter(1, 1, all_hand, 1u16 << 12),
 		Joker::SixthSense if g.round.hands_played < 0.5 => {
 			let has_room = num::float(g.areas.consumables.len()) < g.areas.limits.consumables.limit;
@@ -136,67 +139,7 @@ pub(crate) fn joker_filter_for(
 			let sixes = hand_bits_for(g, hide_face_down, |pc| card_rank_id(pc) == Some(6));
 			play_filter(1, 1, sixes, 1u16 << 12)
 		}
-		Joker::Square => play_filter(4, 4, all_hand, ALL_PLAY_HT),
-		Joker::Half => play_filter(1, 3, all_hand, ALL_PLAY_HT),
-
-		// Discard cardinality trigger (exact)
 		Joker::Trading if g.round.discards_used < 0.5 => disc_filter(1, 1, all_hand),
-
-		// Play exclusion / anti-reset / held-value preservation (exact)
-		Joker::RideTheBus => {
-			let safe = hand_bits_for(g, hide_face_down, |pc| !is_scoring_face(pc, pareidolia));
-			play_filter(1, 5, safe, ALL_PLAY_HT)
-		}
-		Joker::Blackboard => {
-			// Select non-black cards to play out of hand so all remaining held cards are black.
-			// Uses exact `pc.is_black(smeared)` matching `sim/src/joker/scoring.rs` (debuffed Spades/Clubs count as black).
-			let mut non_black = 0u32;
-			let mut any_hidden = false;
-			for (i, pc) in g.areas.hand.cards.iter().take(nh).enumerate() {
-				if card_hidden(pc, hide_face_down) {
-					any_hidden = true;
-				} else if !pc.is_black(smeared) {
-					non_black |= 1u32 << i;
-				}
-			}
-			let n_nb = non_black.count_ones().cast_signed();
-			if !any_hidden && n_nb >= 1 && n_nb <= 5 {
-				play_filter(n_nb, n_nb, non_black, ALL_PLAY_HT)
-			} else {
-				None
-			}
-		}
-		Joker::Baron => {
-			// Keep non-debuffed non-stone Kings in hand by excluding them from played cards.
-			let keep_out = hand_bits_for(g, hide_face_down, |pc| card_rank_id(pc) == Some(13));
-			play_filter(1, 5, all_hand & !keep_out, ALL_PLAY_HT)
-		}
-		Joker::ShootTheMoon => {
-			let keep_out = hand_bits_for(g, hide_face_down, |pc| card_rank_id(pc) == Some(12));
-			play_filter(1, 5, all_hand & !keep_out, ALL_PLAY_HT)
-		}
-		Joker::ReservedParking => {
-			let keep_out = hand_bits_for(g, hide_face_down, |pc| is_scoring_face(pc, pareidolia));
-			play_filter(1, 5, all_hand & !keep_out, ALL_PLAY_HT)
-		}
-
-		// Play hand-type triggers (exact; when HighCard is the only allowed hand, restrict to 1..1 so
-		// ACT_PLAY cannot accidentally make a forbidden Pair/Flush)
-		Joker::CardSharp => {
-			let mut ht_mask = 0u16;
-			for (h, ht) in HandType::ALL.into_iter().enumerate().take(11) {
-				if g.hands[ht].played_this_round > 0.5 {
-					ht_mask |= 1u16 << h;
-				}
-			}
-			if ht_mask != 0 {
-				play_filter(1, 5, all_hand, ht_mask)
-			} else if g.hands[HandType::HighCard].played_this_round > 0.5 {
-				play_filter(1, 1, all_hand, 1u16 << 12)
-			} else {
-				None
-			}
-		}
 		Joker::Obelisk => {
 			// Exact match to `joker/scoring.rs::played_most`: only a STRICT unique max visible hand resets Obelisk.
 			let mut unique_max: Option<HandType> = None;
@@ -234,22 +177,6 @@ pub(crate) fn joker_filter_for(
 				None
 			}
 		}
-		Joker::Trousers => {
-			let ht_mask = (1u16 << (HandType::TwoPair as usize))
-				| (1u16 << (HandType::FullHouse as usize))
-				| (1u16 << (HandType::FlushHouse as usize));
-			play_filter(1, 5, all_hand, ht_mask)
-		}
-		Joker::TodoList => match j.ab.to_do {
-			Some(HandType::HighCard) => play_filter(1, 1, all_hand, 1u16 << 12),
-			Some(ht) => play_filter(1, 5, all_hand, 1u16 << (ht as usize)),
-			None => None,
-		},
-		Joker::Runner => {
-			let ht_mask = (1u16 << (HandType::Straight as usize))
-				| (1u16 << (HandType::StraightFlush as usize));
-			play_filter(1, 5, all_hand, ht_mask)
-		}
 		Joker::Superposition => {
 			let has_room = num::float(g.areas.consumables.len()) < g.areas.limits.consumables.limit;
 			let has_ace = hand_bits_for(g, hide_face_down, |pc| card_rank_id(pc) == Some(14)) != 0;
@@ -260,8 +187,6 @@ pub(crate) fn joker_filter_for(
 				| (1u16 << (HandType::StraightFlush as usize));
 			play_filter(1, 5, all_hand, ht_mask)
 		}
-
-		// Discard economy / scaling triggers (exact)
 		Joker::Faceless => {
 			let faces = hand_bits_for(g, hide_face_down, |pc| is_scoring_face(pc, pareidolia));
 			if faces.count_ones() >= 3 {
@@ -273,13 +198,6 @@ pub(crate) fn joker_filter_for(
 		Joker::HitTheRoad => {
 			let jacks = hand_bits_for(g, hide_face_down, |pc| card_rank_id(pc) == Some(11));
 			disc_filter(1, 5, jacks)
-		}
-		Joker::Castle => {
-			let cs = g.round.castle_suit;
-			let ccards = hand_bits_for(g, hide_face_down, |pc| {
-				!pc.core.debuff && pc.is_suit(cs, SuitTest::Scoring, smeared)
-			});
-			disc_filter(1, 5, ccards)
 		}
 
 		_ => None,
@@ -476,23 +394,22 @@ mod tests {
 	}
 
 	#[test]
-	fn test_dna_sixth_trading_square_half_psychic() {
-		let mut env = setup_selecting_hand(&[Joker::Dna, Joker::Trading, Joker::Square, Joker::Half], BlindKind::Small);
+	fn test_dna_sixth_trading_and_psychic() {
+		let mut env = setup_selecting_hand(&[Joker::Dna, Joker::Trading], BlindKind::Small);
 		let tm = triggerable_mask(&env.g, 0, 0, true);
 		assert_ne!(tm & 1, 0, "DNA should be triggerable on hand 1");
 		assert_ne!(tm & 2, 0, "Trading should be triggerable on discard 1");
-		assert_ne!(tm & 4, 0, "Square should be triggerable");
-		assert_ne!(tm & 8, 0, "Half should be triggerable on Small blind");
+
+		// Psychic (must play 5) makes DNA (max 1) infeasible / not triggerable
+		env.g.blind.kind = Some(BlindKind::Psychic);
+		assert!((triggerable_mask(&env.g, 0, 0, true) & 1) == 0);
+		env.g.blind.kind = Some(BlindKind::Small);
 
 		// Hand 2 disables DNA; Discard 2 disables Trading
 		env.g.round.hands_played = 1.0;
 		env.g.round.discards_used = 1.0;
 		assert!(joker_filter_for(&env.g, 0, true).is_none());
 		assert!(joker_filter_for(&env.g, 1, true).is_none());
-
-		// Psychic (must play 5) makes Half (max 3) infeasible / not triggerable
-		env.g.blind.kind = Some(BlindKind::Psychic);
-		assert!((triggerable_mask(&env.g, 0, 0, true) & 8) == 0);
 
 		// SixthSense triggers only when a 6 is held on hand 1
 		let mut e6 = setup_selecting_hand(&[Joker::SixthSense], BlindKind::Small);
@@ -508,17 +425,17 @@ mod tests {
 	}
 
 	#[test]
-	fn test_rtb_blackboard_cardsharp_obelisk_and_compose() {
+	fn test_obelisk_and_filter_compose() {
 		let mut env = setup_selecting_hand(
-			&[Joker::RideTheBus, Joker::Blackboard, Joker::CardSharp, Joker::Obelisk, Joker::Square],
+			&[Joker::Obelisk, Joker::Dna, Joker::Faceless, Joker::HitTheRoad],
 			BlindKind::Small,
 		);
-		// Build controlled 5-card hand: 0=King(Hearts), 1=2(Clubs), 2=3(Spades), 3=4(Clubs), 4=5(Spades)
+		// Build controlled 5-card hand: 0=King(Hearts), 1=Queen(Clubs), 2=Jack(Spades), 3=4(Clubs), 4=5(Spades)
 		env.g.areas.hand.cards.truncate(5);
 		for (i, (r, s)) in [
 			(Rank::King, Suit::Hearts),
-			(Rank::Two, Suit::Clubs),
-			(Rank::Three, Suit::Spades),
+			(Rank::Queen, Suit::Clubs),
+			(Rank::Jack, Suit::Spades),
 			(Rank::Four, Suit::Clubs),
 			(Rank::Five, Suit::Spades),
 		]
@@ -532,118 +449,80 @@ mod tests {
 			c.core.debuff = false;
 			c.core.face_down = false;
 		}
-		// RideTheBus excludes index 0 (King)
-		let rtb = joker_filter_for(&env.g, 0, true).unwrap();
-		assert_eq!(rtb.elig, 0b11110);
-		// Blackboard selects only index 0 (non-black King of Hearts) to clear hand
-		let bb = joker_filter_for(&env.g, 1, true).unwrap();
-		assert_eq!((bb.lo, bb.hi, bb.elig), (1, 1, 0b00001));
 
-		// CardSharp: mark Pair played this round
-		env.g.hands[HandType::Pair].played_this_round = 1.0;
-		let cs = joker_filter_for(&env.g, 2, true).unwrap();
-		assert_eq!(cs.ht_mask, 1u16 << (HandType::Pair as usize));
-
-		// Obelisk: Flush most played -> on a high-card-only hand [K,2,3,4,5], falls back to safe solo HighCard (lo=1,hi=1,bit 12)
+		// Obelisk: Flush most played -> on a high-card-only hand, falls back to safe solo HighCard (lo=1,hi=1,bit 12)
 		env.g.hands[HandType::Flush].played = 5.0;
-		let ob = joker_filter_for(&env.g, 3, true).unwrap();
+		let ob = joker_filter_for(&env.g, 0, true).unwrap();
 		assert_eq!((ob.lo, ob.hi, ob.ht_mask), (1, 1, 1u16 << 12));
-		// With a Pair in hand (e.g. two Twos), Obelisk exposes safe non-HighCard hands excluding Flush
-		env.g.areas.hand.cards[2].rank = Rank::Two;
-		let ob_p = joker_filter_for(&env.g, 3, true).unwrap();
+		// With a Pair in hand, Obelisk exposes safe non-HighCard hands excluding Flush
+		env.g.areas.hand.cards[4].rank = Rank::Four;
+		let ob_p = joker_filter_for(&env.g, 0, true).unwrap();
 		assert_eq!((ob_p.ht_mask >> (HandType::Flush as usize)) & 1, 0);
 		assert_eq!((ob_p.ht_mask >> (HandType::Pair as usize)) & 1, 1);
 		// Tie for max (Flush=5, Pair=5) -> neither resets Obelisk, so filter returns None
 		env.g.hands[HandType::Pair].played = 5.0;
-		assert!(joker_filter_for(&env.g, 3, true).is_none());
+		assert!(joker_filter_for(&env.g, 0, true).is_none());
 		env.g.hands[HandType::Pair].played = 0.0;
-		env.g.areas.hand.cards[2].rank = Rank::Three;
 
-		// Compose RideTheBus (elig=0b11110) + Square (lo=4, hi=4) -> exactly cards {1,2,3,4}
+		// Step DNA filter (slot 1) -> masks Discard and plays 1 card cleanly -> clears active_joker_filters
 		env.refresh_core();
-		let info1 = env.step_select(num::id(ACT_JOKER_FRONT + 0), &[]);
+		let info1 = env.step_select(num::id(ACT_JOKER_FRONT + 1), &[]);
 		assert_eq!(info1.illegal, 0);
-		assert_eq!(env.active_joker_filters, 1);
-		let info2 = env.step_select(num::id(ACT_JOKER_FRONT + 4), &[]);
-		assert_eq!(info2.illegal, 0);
-		assert_eq!(env.active_joker_filters, (1 << 0) | (1 << 4));
+		assert_eq!(env.active_joker_filters, 1 << 1);
 
 		let mut m = [0u8; N_ACTIONS];
 		env.mask(&mut m);
 		assert_eq!(m[ACT_DISCARD], 0, "Play filter must mask Discard");
 		assert_eq!(m[ACT_PLAY], 1);
-		// Play the 4 non-face cards {1,2,3,4} -> clears active_joker_filters
-		let info_p = env.step_select(num::id(ACT_PLAY), &[1, 2, 3, 4]);
+		let info_p = env.step_select(num::id(ACT_PLAY), &[0]);
 		assert_eq!(info_p.illegal, 0);
 		assert_eq!(env.active_joker_filters, 0);
 		let _ = ACT_PLAY_HAND;
 	}
 
 	#[test]
-	fn test_v2_pruning_smeared_blackboard_highcard_and_trousers() {
-		// 1. Pruned kicker-banning scoring jokers must return None.
+	fn test_v4_pruned_native_jokers_return_none() {
 		let env_pruned = setup_selecting_hand(
-			&[Joker::Photograph, Joker::Mail, Joker::Wee, Joker::EvenSteven],
+			&[
+				Joker::Photograph,
+				Joker::Mail,
+				Joker::Wee,
+				Joker::EvenSteven,
+				Joker::Square,
+				Joker::Half,
+				Joker::RideTheBus,
+				Joker::Blackboard,
+				Joker::Baron,
+				Joker::ShootTheMoon,
+				Joker::ReservedParking,
+				Joker::CardSharp,
+				Joker::Trousers,
+				Joker::TodoList,
+				Joker::Runner,
+				Joker::Castle,
+			],
 			BlindKind::Small,
 		);
-		for j in 0..4 {
-			assert!(joker_filter_for(&env_pruned.g, j, true).is_none(), "pruned joker idx={j} should not expose filter");
+		for j in 0..16 {
+			assert!(
+				joker_filter_for(&env_pruned.g, j, true).is_none(),
+				"pruned native joker idx={j} must not expose JOKER_FRONT filter"
+			);
 		}
-
-		// 2. Blackboard + Smeared must NOT treat Hearts/Diamonds as black!
-		let mut env_bb = setup_selecting_hand(&[Joker::Blackboard, Joker::Smeared], BlindKind::Small);
-		env_bb.g.areas.hand.cards.truncate(3);
-		for (i, s) in [Suit::Hearts, Suit::Spades, Suit::Clubs].into_iter().enumerate() {
-			let c = &mut env_bb.g.areas.hand.cards[i];
-			c.rank = Rank::Five;
-			c.suit = s;
-			c.enhancement = crate::data::Enhancement::Base;
-			c.core.debuff = false;
-			c.core.face_down = false;
-		}
-		let bb = joker_filter_for(&env_bb.g, 0, true).expect("Heart is non-black even with Smeared");
-		assert_eq!((bb.lo, bb.hi, bb.elig), (1, 1, 0b001));
-
-		// 3. CardSharp HighCard-only must restrict lo=1, hi=1 so ACT_PLAY cannot form forbidden hands.
-		let mut env_cs = setup_selecting_hand(&[Joker::CardSharp, Joker::Trousers], BlindKind::Small);
-		env_cs.g.hands[HandType::HighCard].played_this_round = 1.0;
-		let cs = joker_filter_for(&env_cs.g, 0, true).expect("CardSharp HighCard-only");
-		assert_eq!((cs.lo, cs.hi, cs.ht_mask), (1, 1, 1u16 << 12));
-
-		// 4. Trousers must include TwoPair, FullHouse, and FlushHouse.
-		let tr = joker_filter_for(&env_cs.g, 1, true).expect("Trousers filter");
-		assert_ne!(tr.ht_mask & (1u16 << (HandType::FlushHouse as usize)), 0);
-
-		// 5. Pareidolia + Stone: Stone card IS a face card, so RideTheBus must exclude it!
-		let mut env_par = setup_selecting_hand(&[Joker::RideTheBus, Joker::Pareidolia], BlindKind::Small);
-		env_par.g.areas.hand.cards.truncate(2);
-		env_par.g.areas.hand.cards[0].enhancement = crate::data::Enhancement::Stone;
-		env_par.g.areas.hand.cards[0].core.debuff = false;
-		env_par.g.areas.hand.cards[0].core.face_down = false;
-		env_par.g.areas.hand.cards[1].rank = Rank::Five;
-		env_par.g.areas.hand.cards[1].enhancement = crate::data::Enhancement::Base;
-		env_par.g.areas.hand.cards[1].core.debuff = true; // debuffed card is NOT a face card
-		env_par.g.areas.hand.cards[1].core.face_down = false;
-		let rtb_par = joker_filter_for(&env_par.g, 0, true).expect("debuffed card safe, stone excluded");
-		assert_eq!(rtb_par.elig, 0b10, "Under Pareidolia, non-debuffed Stone card must be excluded by RideTheBus");
 	}
 
 	#[test]
-	fn test_v3_outlier_filters() {
+	fn test_v4_seven_outlier_filters() {
 		let mut env = setup_selecting_hand(
 			&[
-				Joker::TodoList,
-				Joker::Runner,
 				Joker::Superposition,
 				Joker::Faceless,
 				Joker::HitTheRoad,
-				Joker::Castle,
 			],
 			BlindKind::Small,
 		);
 		env.g.areas.consumables.clear();
 		env.g.round.discards_left = 2.0;
-		env.g.round.castle_suit = Suit::Hearts;
 		env.g.areas.hand.cards.truncate(6);
 		let specs = [
 			(Suit::Hearts, Rank::Ace),
@@ -661,47 +540,26 @@ mod tests {
 			c.core.debuff = false;
 			c.core.face_down = false;
 		}
-
-		// TodoList HighCard -> lo=1, hi=1, bit 12
-		env.g.areas.jokers[0].ab.to_do = Some(HandType::HighCard);
-		let td_hc = joker_filter_for(&env.g, 0, true).expect("TodoList HighCard");
-		assert_eq!((td_hc.mode, td_hc.lo, td_hc.hi, td_hc.ht_mask), (FilterMode::Play, 1, 1, 1u16 << 12));
-		// TodoList Pair -> lo=1, hi=5, Pair bit
-		env.g.areas.jokers[0].ab.to_do = Some(HandType::Pair);
-		let td_p = joker_filter_for(&env.g, 0, true).expect("TodoList Pair");
-		assert_eq!((td_p.lo, td_p.hi, td_p.ht_mask), (1, 5, 1u16 << (HandType::Pair as usize)));
-		// TodoList None -> None
-		env.g.areas.jokers[0].ab.to_do = None;
-		assert!(joker_filter_for(&env.g, 0, true).is_none());
-
-		// Runner -> Straight | StraightFlush
-		let rn = joker_filter_for(&env.g, 1, true).expect("Runner");
 		let st_mask = (1u16 << (HandType::Straight as usize)) | (1u16 << (HandType::StraightFlush as usize));
-		assert_eq!((rn.mode, rn.ht_mask), (FilterMode::Play, st_mask));
 
 		// Superposition -> requires Ace + consumable room
-		let sp = joker_filter_for(&env.g, 2, true).expect("Superposition with Ace + room");
+		let sp = joker_filter_for(&env.g, 0, true).expect("Superposition with Ace + room");
 		assert_eq!((sp.mode, sp.ht_mask), (FilterMode::Play, st_mask));
 		env.g.areas.hand.cards[0].rank = Rank::Nine;
-		assert!(joker_filter_for(&env.g, 2, true).is_none(), "Superposition requires Ace");
+		assert!(joker_filter_for(&env.g, 0, true).is_none(), "Superposition requires Ace");
 		env.g.areas.hand.cards[0].rank = Rank::Ace;
 
 		// Faceless -> 3 faces (K=1, Q=2, J=3) -> lo=3, hi=5, elig=0b001110
-		let fc = joker_filter_for(&env.g, 3, true).expect("Faceless with 3 faces");
+		let fc = joker_filter_for(&env.g, 1, true).expect("Faceless with 3 faces");
 		assert_eq!((fc.mode, fc.lo, fc.hi, fc.elig), (FilterMode::Discard, 3, 5, 0b001110));
 		env.g.areas.hand.cards[1].rank = Rank::Eight;
-		assert!(joker_filter_for(&env.g, 3, true).is_none(), "Faceless needs >=3 faces");
+		assert!(joker_filter_for(&env.g, 1, true).is_none(), "Faceless needs >=3 faces");
 
 		// HitTheRoad -> Jack at slot 3
-		let htr = joker_filter_for(&env.g, 4, true).expect("HitTheRoad with Jack");
+		let htr = joker_filter_for(&env.g, 2, true).expect("HitTheRoad with Jack");
 		assert_eq!((htr.mode, htr.lo, htr.hi, htr.elig), (FilterMode::Discard, 1, 5, 0b001000));
-
-		// Castle -> Hearts at slots 0, 1
-		let cas = joker_filter_for(&env.g, 5, true).expect("Castle with Hearts");
-		assert_eq!((cas.mode, cas.lo, cas.hi, cas.elig), (FilterMode::Discard, 1, 5, 0b000011));
 		// No discards left -> Discard filters return None
 		env.g.round.discards_left = 0.0;
-		assert!(joker_filter_for(&env.g, 4, true).is_none());
-		assert!(joker_filter_for(&env.g, 5, true).is_none());
+		assert!(joker_filter_for(&env.g, 2, true).is_none());
 	}
 }

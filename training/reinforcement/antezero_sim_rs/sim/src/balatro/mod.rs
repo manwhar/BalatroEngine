@@ -2261,7 +2261,7 @@ mod mech_flag_and_solver_tests {
 
 	#[test]
 	fn test_solve_combat_returns_none_when_joker_filter_active() {
-		let mut env = mk_env_selecting(&[Joker::Square]);
+		let mut env = mk_env_selecting(&[Joker::Dna]);
 		let info_f = env.step_select(num::id(ACT_JOKER_FRONT + 0), &[]);
 		assert_eq!(info_f.illegal, 0);
 		assert_ne!(env.active_joker_filters, 0);

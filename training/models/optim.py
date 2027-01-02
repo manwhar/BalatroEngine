@@ -41,7 +41,7 @@ def muon_params(model: nn.Module, *, embed_adam: bool = True, emb_params=()):
     """Selects 2D hidden transformer weight matrices suitable for Muon orthogonalized updates."""
     emb_ids = {id(q) for q in emb_params}
     table_ids = {id(m.weight) for m in model.modules() if isinstance(m, nn.Embedding)}
-    heads = ("verb_head.", "glob_head.", "v.", "v_dist.", "aux.", "rust_mask.", "shop_preview.", "shop_econ.", "center_enc.", "rc_skip_gate.", "luch_sell_gate.", "jmove_gate.")
+    heads = ("verb_head.", "glob_head.", "v.", "v_dist.", "aux.", "rust_mask.", "shop_preview.", "shop_econ.", "center_enc.", "rc_skip_gate.", "luch_sell_gate.", "jf_joker_bias.", "jmove_gate.")
     return [
         p
         for n, p in model.named_parameters()

@@ -66,18 +66,10 @@ _FILTER_JOKER_KEYS: tuple[str, ...] = (
     "j_dna",
     "j_trading",
     "j_sixth_sense",
-    "j_square",
-    "j_obelisk",
-    "j_ride_the_bus",
     "j_faceless",
-    "j_todo_list",
-    "j_runner",
-    "j_superposition",
     "j_hit_the_road",
-    "j_castle",
-    "j_blackboard",
-    "j_trousers",
-    "j_card_sharp",
+    "j_superposition",
+    "j_obelisk",
 )
 _FILTER_JOKER_PRIORITY: dict[str, int] = {k: i for i, k in enumerate(_FILTER_JOKER_KEYS)}
 _BP_UTIL_TARGETS: frozenset[str] = frozenset(
@@ -88,17 +80,12 @@ _ALL_TARGET_JOKERS: frozenset[str] = frozenset(
         "j_dna",
         "j_trading",
         "j_sixth_sense",
-        "j_square",
         "j_obelisk",
-        "j_ride_the_bus",
         "j_red_card",
         "j_ceremonial",
         "j_wee",
         "j_hit_the_road",
         "j_faceless",
-        "j_todo_list",
-        "j_runner",
-        "j_castle",
         "j_superposition",
         "j_luchador",
         "j_blueprint",
@@ -717,9 +704,8 @@ def _collect_solver_mechanic_augmentation(
             st = json.loads(row["state_json"])
             jks = set(_joker_keys_from_state_dict(st))
             for jk in (
-                "j_dna", "j_trading", "j_sixth_sense", "j_square", "j_obelisk",
-                "j_faceless", "j_todo_list", "j_runner", "j_castle",
-                "j_hit_the_road", "j_superposition", "j_wee",
+                "j_dna", "j_trading", "j_sixth_sense", "j_obelisk",
+                "j_faceless", "j_hit_the_road", "j_superposition", "j_wee",
                 "j_brainstorm", "j_certificate", "j_perkeo", "j_luchador", "j_ceremonial",
             ):
                 if jk in jks:
@@ -1231,45 +1217,41 @@ def _build_sampler_buckets(train_buf: dict[str, torch.Tensor]) -> list[tuple[str
     acts_np = train_buf["action"].numpy()
     is_jf = (acts_np >= _ACT_JOKER_FRONT_0) & (acts_np < _ACT_JOKER_FRONT_0 + 20)
     filter_pos_cats = {
-        "dna_pos", "trading_pos", "sixth_pos", "square_pos", "obelisk_pos",
-        "faceless_pos", "todo_pos", "runner_pos", "htr_pos", "castle_pos", "superposition_pos",
+        "dna_pos", "trading_pos", "sixth_pos", "obelisk_pos",
+        "faceless_pos", "htr_pos", "superposition_pos",
     }
     neg_cats = {
-        "dna_neg", "trading_neg", "sixth_neg", "square_neg", "obelisk_neg",
-        "faceless_neg", "todo_neg", "runner_neg", "htr_neg", "castle_neg", "superposition_neg",
+        "dna_neg", "trading_neg", "sixth_neg", "obelisk_neg",
+        "faceless_neg", "htr_neg", "superposition_neg",
+    }
+    skip_cats = {
+        "rtb_pos", "square_pos", "square_neg", "todo_pos", "todo_neg",
+        "runner_pos", "runner_neg", "castle_pos", "castle_neg",
     }
 
     s1_weights = {
-        "dna_pos": 1.60,
-        "trading_pos": 1.60,
-        "sixth_pos": 1.80,
-        "square_pos": 0.25,
-        "obelisk_pos": 0.25,
-        "faceless_pos": 1.00,
-        "todo_pos": 0.05,
-        "runner_pos": 0.30,
-        "htr_pos": 1.10,
-        "castle_pos": 0.15,
-        "superposition_pos": 0.75,
+        "dna_pos": 1.50,
+        "trading_pos": 1.50,
+        "sixth_pos": 1.70,
+        "obelisk_pos": 0.45,
+        "faceless_pos": 1.15,
+        "htr_pos": 1.25,
+        "superposition_pos": 0.90,
     }
     neg_weights = {
         "dna_neg": 0.55,
         "trading_neg": 0.55,
         "sixth_neg": 0.55,
-        "square_neg": 1.50,
         "obelisk_neg": 1.10,
         "faceless_neg": 0.90,
-        "todo_neg": 2.20,
-        "runner_neg": 1.40,
         "htr_neg": 0.85,
-        "castle_neg": 1.80,
-        "superposition_neg": 1.00,
+        "superposition_neg": 0.95,
     }
 
     buckets: list[tuple[str, np.ndarray, float]] = []
     for ci, cname in enumerate(CATEGORIES):
-        if cname == "rtb_pos":
-            # Skip rtb_pos: Ride the Bus already wins 85.9% natively and forcing non-face filter without lethal negatives caused -13 net losses/1k!
+        if cname in skip_cats:
+            # Skip pruned native jokers (now handled natively / via Rust discard & tactical previews)
             continue
         idxs = np.flatnonzero(cids_np == ci)
         if idxs.size == 0:
@@ -1439,12 +1421,23 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.heads_only:
         # Freeze ALL 48M backbone + PickLoop + RustMaskGate + Critic weights!
-        # Train ONLY verb_head row 9 (JOKER_FRONT_), rc_skip_gate, and luch_sell_gate -> 0.00pp drift on all non-target games!
+        # Train ONLY verb_head row 9 (JOKER_FRONT_), jf_joker_bias, rc_skip_gate, and luch_sell_gate -> 0.00pp drift on non-target games!
         from training.models.policy import VERBS
         jf_row = next(i for i, (pref, _) in enumerate(VERBS) if pref == "JOKER_FRONT_")
+        jf_bias_params, other_head_params = [], []
         for pname, param in model.named_parameters():
-            keep = pname.startswith("verb_head.") or pname.startswith("rc_skip_gate.") or pname.startswith("luch_sell_gate.")
+            keep = (
+                pname.startswith("verb_head.")
+                or pname.startswith("jf_joker_bias.")
+                or pname.startswith("rc_skip_gate.")
+                or pname.startswith("luch_sell_gate.")
+            )
             param.requires_grad_(keep)
+            if keep:
+                if pname.startswith("jf_joker_bias."):
+                    jf_bias_params.append(param)
+                else:
+                    other_head_params.append(param)
         row_mask_w = torch.zeros_like(model.verb_head.weight)
         row_mask_w[jf_row] = 1.0
         model.verb_head.weight.register_hook(lambda g, m=row_mask_w: g * m)
@@ -1452,20 +1445,22 @@ def main(argv: list[str] | None = None) -> None:
             row_mask_b = torch.zeros_like(model.verb_head.bias)
             row_mask_b[jf_row] = 1.0
             model.verb_head.bias.register_hook(lambda g, m=row_mask_b: g * m)
-        train_params = [p for p in model.parameters() if p.requires_grad]
         opt = torch.optim.AdamW(
-            [{"params": train_params, "lr": args.lr, "lr_scale": 1.0, "weight_decay": 0.0}],
+            [
+                {"params": other_head_params, "lr": args.lr, "lr_scale": 1.0, "weight_decay": 0.0},
+                {"params": jf_bias_params, "lr": args.lr * 2.0, "lr_scale": 2.0, "weight_decay": 0.0},
+            ],
             betas=(0.9, 0.99),
             fused=(dev.type == "cuda"),
         )
         print(
-            f"[Warmstart] HEADS-ONLY surgical mode: trainable={sum(p.numel() for p in train_params):,} params "
-            f"(ONLY verb_head[{jf_row}] + rc_skip_gate + luch_sell_gate, lr={args.lr:.1e})",
+            f"[Warmstart] HEADS-ONLY surgical mode: trainable={sum(p.numel() for p in other_head_params + jf_bias_params):,} params "
+            f"(ONLY verb_head[{jf_row}] + jf_joker_bias(2x) + rc_skip_gate + luch_sell_gate, lr={args.lr:.1e})",
             flush=True,
         )
     elif args.optimizer == "adamw":
-        # Only boost newly-initialized verb_head, rc_skip_gate & luch_sell_gate; NEVER boost pick_* or rust_mask (preserves normal discards/plays!)
-        head_prefixes = ("verb_head", "rc_skip_gate", "luch_sell_gate")
+        # Only boost newly-initialized verb_head, jf_joker_bias, rc_skip_gate & luch_sell_gate; NEVER boost pick_* or rust_mask
+        head_prefixes = ("verb_head", "jf_joker_bias", "rc_skip_gate", "luch_sell_gate")
         head_params, body_params = [], []
         for pname, param in model.named_parameters():
             if not param.requires_grad:
@@ -1586,12 +1581,20 @@ def main(argv: list[str] | None = None) -> None:
         if (not args.heads_only) and args.critic_kl_coef > 0.0:
             loss_crit = _critic_aux_kl_loss(model, ref_model, ax[:256], amp=amp)
 
+        # Gentle L2 penalty on ONLY verb_head[jf_row].weight in --heads-only so ||w_9|| stays compact (~0.35-0.55)
+        # instead of acting as a 1.6x gradient amplifier into the Muon Transformer trunk during PPO, while
+        # jf_joker_bias[center_id] cleanly carries each outlier joker's independent baseline threshold.
+        loss_w9_l2 = torch.zeros((), device=dev, dtype=torch.float32)
+        if args.heads_only:
+            loss_w9_l2 = 0.05 * (model.verb_head.weight[jf_row].float() ** 2).sum()
+
         loss = (
             loss_mech
             + float(args.anch_kl_coef) * anch_kl
             + float(args.anch_pick_coef) * anch_pick
             + float(args.anch_gate_coef) * gate_mse
             + float(args.critic_kl_coef) * loss_crit
+            + loss_w9_l2
         )
         if not torch.isfinite(loss):
             raise RuntimeError(

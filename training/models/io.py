@@ -174,6 +174,8 @@ def unblock_joker_filters(model: Policy, target_prob: float = 0.08) -> None:
             model.verb_head.weight[jf_v].zero_()
             if model.verb_head.bias is not None:
                 model.verb_head.bias[jf_v].fill_(offset)
+            if getattr(model, "jf_joker_bias", None) is not None:
+                model.jf_joker_bias.weight.zero_()
         else:
             model.jmove_gate.weight.zero_()
             model.jmove_gate.bias.fill_(offset)
@@ -411,6 +413,7 @@ def load_checkpoint(
         "center_enc.",
         "rc_skip_gate.",
         "luch_sell_gate.",
+        "jf_joker_bias.",
         "seal_tok_proj.",
         "seal_tok_emb.",
     )
@@ -428,6 +431,8 @@ def load_checkpoint(
             model.verb_head.weight[jf_v].zero_()
             if model.verb_head.bias is not None:
                 model.verb_head.bias[jf_v].fill_(-3.5)
+            if getattr(model, "jf_joker_bias", None) is not None:
+                model.jf_joker_bias.weight.zero_()
         print(
             f"[Checkpoint] Migrated joker_filter_direct=False -> True on {p.name} "
             f"(verb_head[{jf_v}].weight=0, bias=-3.5, jmove_gate frozen)",

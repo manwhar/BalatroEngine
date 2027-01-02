@@ -4032,15 +4032,39 @@ def test_luch_sell_gate_adam_and_identity() -> None:
     net_off.model.eval()
     net_on.model.eval()
 
-    # 1. Verify luch_sell_gate is routed to Adam, NEVER Muon
+    # 1. Verify luch_sell_gate & jf_joker_bias are routed to Adam, NEVER Muon
     opt, _ = build_optimizer(
         net_on.model, optimizer="muon", lr=1e-4, muon_wd=0.05, weight_decay=0.0,
         embed_adam=True, fast_opt=False, dev=dev, emb_params=net_on.emb_params,
     )
     luch_param_ids = {id(net_on.model.luch_sell_gate.weight), id(net_on.model.luch_sell_gate.bias)}
+    assert net_on.model.jf_joker_bias is not None, "Expected jf_joker_bias when joker_filter_direct=True"
+    luch_param_ids.add(id(net_on.model.jf_joker_bias.weight))
     for pg in opt.param_groups:
         if pg.get("use_muon", False):
-            assert not (luch_param_ids & {id(p) for p in pg["params"]}), "luch_sell_gate must NOT be in Muon group!"
+            assert not (luch_param_ids & {id(p) for p in pg["params"]}), "luch_sell_gate / jf_joker_bias must NOT be in Muon group!"
+
+    # 1b. Verify jf_joker_bias shifts ONLY the matching joker slot's JOKER_FRONT logit
+    from training.sim.env import IDS as _IDS_T
+    dna_cid = int(_IDS_T["center"]["j_dna"]) + 1
+    trd_cid = int(_IDS_T["center"]["j_trading"]) + 1
+    _, _obs_dim_t = obs_layout()
+    x_jf = torch.zeros((1, _obs_dim_t), device=dev, dtype=torch.float32)
+    x_jf[0, 1] = 1.0
+    _jk_off, _, _jk_c = net_on.model.g["jokers"]
+    x_jf[0, _jk_off + 0] = 1.0
+    x_jf[0, _jk_off + 1] = float(dna_cid)
+    x_jf[0, _jk_off + _jk_c + 0] = 1.0
+    x_jf[0, _jk_off + _jk_c + 1] = float(trd_cid)
+    with torch.no_grad():
+        lg_base = net_on.model(x_jf, extra=False)[0].clone()
+        net_on.model.jf_joker_bias.weight[dna_cid, 0] = 2.5
+        lg_shifted = net_on.model(x_jf, extra=False)[0].clone()
+        net_on.model.jf_joker_bias.weight.zero_()
+    jf0_id = ACTION_INDEX["JOKER_FRONT_0"]
+    jf1_id = ACTION_INDEX["JOKER_FRONT_1"]
+    assert abs(float((lg_shifted[0, jf0_id] - lg_base[0, jf0_id]).item()) - 2.5) < 1e-4
+    assert abs(float((lg_shifted[0, jf1_id] - lg_base[0, jf1_id]).item())) < 1e-6, "jf_joker_bias bled into another joker slot!"
 
     # 2. Verify bit-for-bit identity on non-Luchador / non-boss states
     g = net_on.model.g
