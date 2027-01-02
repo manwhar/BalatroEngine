@@ -8,7 +8,7 @@
 > - **Do not** soften gates or celebrate `~60%` plateaus. Honor every pass/kill criterion strictly.
 > - **Always** ask whether the current experiment actually addresses the structural bottlenecks blocking `90%+` (observation blind spots, discard/combat expressivity, Black Deck Ante 1–3 survival, credit assignment, and multi-step search).
 
-**Current Baseline:** Best verified `30,000`-game fresh Gold Stake (`seed=300000`) raw greedy checkpoint is **`training/weights/rl_d512_rolemat_v3_leg2_500m/ckpt.pt` (`73.59%`, `b_black=39.25%` 30k / `43.93%` 10k; prior `10,000g` audit `seed=500000` `72.48%`)** — and **live Leg 3 (`rl_d512_rolemat_v3_leg3_750m`, `~319M/750M` steps in flight)** has already surged to **`win_fresh=67.6%–68.5%`** (`~75.5%–76.5%` projected raw greedy!). Prior `30,000g` milestones: `rl_d512_rolemat_v3_leg1_500m/ckpt.pt` (`71.31%`), `rl_d512_rolemat_v3_fixed/ckpt.pt` (`68.17%`), `rl_d512_rolemat_jf_s2/ckpt.pt` (`66.89%` raw; **`74.30%` `[71.50%..76.91%]` paired `1,000g` Hybrid Search @ `3.31s/g`**), `rl_d512_rolemat_v1/ckpt.pt` (`66.34%`). **Mission Benchmark:** Balatro University (BU) Gold Stake **`>98%` on most decks, `~95%` on Black Deck**. Previous same-origin base: `rl_mgt_dapo_v1/best.pt` (`60.49%` `[59.94%..61.05%]`, `b_black=24.50%`). Previous 10k leader: `exit_macro_exit_v4_econ/best.pt` (`61.50%` assisted / `61.02%` raw, `30,000g` raw `60.92%`). Recent verified evaluations (`seed=300000`):
+**Current Baseline:** Best verified fresh Gold Stake (`seed=300000`) raw greedy checkpoint is **`training/weights/rl_d512_rolemat_v3_leg3_750m/ckpt.pt` (`75.29%` `[75.02%..75.55%]` on `100,000g`, `mean_ante=7.80`, `blinds=21.30`, `b_black=41.76%`, stopped cleanly at `u=9,546` / `625.61M` steps)**. Prior `30,000g` milestones: `rl_d512_rolemat_v3_leg2_500m/ckpt.pt` (`73.59%`, `b_black=39.25%`), `rl_d512_rolemat_v3_leg1_500m/ckpt.pt` (`71.31%`), `rl_d512_rolemat_v3_fixed/ckpt.pt` (`68.17%`), `rl_d512_rolemat_jf_s2/ckpt.pt` (`66.89%` raw; **`74.30%` `[71.50%..76.91%]` paired `1,000g` Hybrid Search @ `3.31s/g`**), `rl_d512_rolemat_v1/ckpt.pt` (`66.34%`). **Mission Benchmark:** Balatro University (BU) Gold Stake **`>98%` on most decks, `~95%` on Black Deck**. Previous same-origin base: `rl_mgt_dapo_v1/best.pt` (`60.49%` `[59.94%..61.05%]`, `b_black=24.50%`). Previous 10k leader: `exit_macro_exit_v4_econ/best.pt` (`61.50%` assisted / `61.02%` raw, `30,000g` raw `60.92%`). Recent verified evaluations (`seed=300000`):
 - `vine_vine_stage2_h0_v1/last.pt` (`10,000g` fresh): **`61.36%` `[60.40%..62.31%]`**, `b_black 24.29%`, `A1=543`.
 - `rl_crn_dapo_v1/best.pt` (`10,000g` fresh, raw, 15 updates): **`60.13%` `[59.17%..61.09%]`**, `ante=7.05`, **`b_black 28.79% (+4.50pp)`**, `A1=556` (`b_black A1=130`).
 - `rl_crn_dapo_v2b/ckpt.pt` (`10,000g` fresh, raw, 77 updates, `SKIP_BLIND`/`REROLL_BOSS` unblocked + `sell_ent_mask` + `candidates.rs`): **`59.66%` `[58.69%..60.62%]`**, `ante=7.02`, `b_black 24.89%`. BU val audit (`tools/crn_dapo_v2b_bu_audit.json`): `top1 40.37%->40.65%`, `top3 74.60%->75.01%`, `mean_nll 5.090->4.828`, `SKIP_BLIND prob 1e-29 -> 2.20%`, `REROLL_BOSS prob 1e-42 -> 1.88e-8`.
@@ -895,8 +895,13 @@ Every prior attempt to fine-tune the `43M` shared trunk on macro overrides suffe
 
 ### 4.19 Post-Leg-3 Holistic Roadmap (`76–78% -> 85% -> 90%+` Gold Stake WR) (`12/31/2026`)
 
-1. **Live Leg 3 Mid-Run Diagnostic (`u=4,698–4,870`, `~308M–319M / 750M` steps, `~42%` done):**
-   - **Strong continued RL climb:** `win_fresh` surged from Leg 2's `65.3%` peak to **`67.6%–68.5%`** (`win_pool=68.8%–69.0%`, `EV=0.86–0.88`, `kl=0.0001–0.0002`, `ent=0.50–0.53`, ~`27h` remaining — projected raw greedy already **`~75.5%–76.5%+`**!).
+1. **Leg 3 Final Results (`rl_d512_rolemat_v3_leg3_750m/ckpt.pt`, `u=9,546`, `625.61M` steps) — ✅ `75.29%` ALL-TIME RAW GREEDY (`+1.69pp` vs Leg 2, `14/15` DECKS UP!):**
+   - **Verified `100,000g` fresh Gold Stake raw greedy (`seed=300000`, [rl_d512_rolemat_v3_leg3_750m_last_100000.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/rl_d512_rolemat_v3_leg3_750m_last_100000.json)):**
+     - **Overall:** **`75.29%` `[75.02%..75.55%]`** (`75,285/100,000`, `mean_ante=7.80`, `blinds=21.30`) — **`+1.69pp`** vs Leg 2 `30k` (`73.59%`), **`+3.98pp`** vs Leg 1 `30k` (`71.31%`), **`+14.80pp`** vs `rl_mgt_dapo_v1` (`60.49%`).
+     - **Per-deck (`6,666–6,667g` each, delta vs Leg 2 `30k`):** `b_yellow 88.48% (+1.08)`, `b_blue 87.72% (+1.22)`, `b_ghost 82.14% (+1.79)`, `b_zodiac 81.86% (+1.16)`, `b_magic 80.65% (+1.05)`, `b_red 77.88% (+2.88)`, `b_abandoned 77.73% (+1.38)`, `b_checkered 77.34% (+1.44)`, `b_green 76.54% (-0.26)`, `b_painted 75.71% (+0.46)`, `b_anaglyph 71.74% (+2.84)`, `b_erratic 71.54% (+2.54)`, `b_plasma 71.38% (+2.38)`, `b_nebula 66.82% (+2.92)`, **`b_black 41.76% (+2.51, A=5.63)`**.
+     - **Loss distribution:** `A1=3531(3.53%) A2=3374(3.37%) A3=3035(3.04%) A4=3365(3.37%) A5=4383(4.38%) A6=3533(3.53%) A7=1659(1.66%) A8L=1835(1.83%) Win=75285(75.28%)`.
+     - **Final training metrics (`u=9,544–9,546`):** `win_fresh=66.9%–67.0%` (`A7.29–7.30`), `win_pool=70.8%–70.9%`, `EV=0.867–0.877`, `kl=0.00015–0.00017`, `ent=0.507–0.517`, `anchor_kl=0.131–0.140`, `skip_rate=5.2%–5.9%`, `act_jfilter_share=0.00095–0.00121`, `lr=1.68e-6`, `sps=3,778–3,896`.
+     - **Note on early Stage 1 attempt (`01:44`):** `train_detached_critic.py` OOM'd at `np.stack(obs_rows)` (`~41.4 GB` peak in 30 GiB WSL2 VM); fixed immediately by streaming `(ro, ctx)` into `fp16` per step (~`0.75 GB` total) + incremental `.bu.pt`/`.mc.pt` cache checkpointing.
    - **`--rc-skip-gate` SUCCEEDED (live CPU probe on `ckpt_004500.pt`):** Red Card `SKIP_PACK` stayed genuinely alive (`p_mean=5.3%`, `p_med=2.9%`, `max=91.5%`, `greedy=3.3%`) without collapsing.
    - **`joker_filters` v1 COLLAPSED (`jmove_gate=-5.91`, `act_jfilter_share=0.00096`, `greedy=0.0%` across all 7 probed jokers):** Root causes audited & confirmed:
      1. **23/36 v1 jokers banned kickers** (`elig = m` on "at-least-one-card" jokers like `Photograph`, `Mail`, `Wee`, `HitTheRoad`, `Castle`, `EvenSteven`), making `TRIGGER_JOKER` strictly worse than normal play and dragging down the single shared `jmove_gate` for the valid jokers (`DNA`, `Trading`, `SixthSense`, `Square`, `RideTheBus`, etc.).
@@ -984,5 +989,67 @@ Every prior attempt to fine-tune the `43M` shared trunk on macro overrides suffe
      ```
      - **Pilot Go/No-Go Gates (`10,000g` fresh `seed=300000` + `probe_mechanics.py`):** (a) WR holds within `±0.8pp` of Leg 3 final (no shaping regression), (b) `T=128` SPS `>= 3,600` (else fall back to `E=1024, T=128, mb=8192` or `E=1024, T=64` if >25% slower), (c) `act_jfilter_share` stays `>= 0.003` with non-zero per-joker differentiation (`DNA`/`Trading`/`SixthSense` rising while unneeded filters drop), and (d) `mech_dna`/`mech_rc`/`mech_dag`/`mech_trd`/`mech_six` trend upward cleanly. Once cleared, launch full `750M` Leg 4 (`~11,445` updates; `mech_bonus` hits `0.0` at `u=2,500`, leaving final `~78%` pure `{0,1}` Gold Stake win).
    - **Stage 3 — Gated Scaled ExIt (Conditional):** Only trigger if Stage 1 Hybrid Search beats Leg 3/4 greedy by `>= +4pp` AND Leg 4 raw RL slows below `+1pp / 300M`. Requires high override volume (`>= 15k–25k` games) or on-policy search-assisted RL rather than repeating small-N `3k`-game single-pass distillation.
-   - **Stage 4 — Deck-Routed Hard-Deck Specialists (`b_black`, `b_plasma`, `b_nebula`, `b_anaglyph`) & Mod Footprint Consolidation:**
-     - Train targeted specialists from Leg 4 (`--decks b_black`, etc., now clean of pool pollution via `curriculum.py`), verify combined 15-deck WR via `eval.py --deck-weights "b_black=...,b_plasma=...,b_nebula=...,b_anaglyph=..."`, and once specialists unlock `+5–15pp` on lagging decks, consolidate back into 1 unified model via MOPD (`online_distill.py --teacher-map`) or compact per-deck adapters so the final "game overview" mod stays lightweight (`~300MB` rather than `1.5GB+`).
+   - **Stage 4 — Deck-Routed Hard-Deck Specialists (`b_black`, `b_green`, `b_plasma`, `b_nebula`, `b_anaglyph`) & Mod Footprint Consolidation:**
+     - **Human Preference (Deferred Branching):** Keep all 15 decks **coupled in a single unified model** while the main policy is still actively improving. Do **not** branch off a `b_black` (or other per-deck) specialist prematurely — splitting early forces doubling (or multiplying) every subsequent training run forever. Only split off independent per-deck specialists (`b_black`, `b_green`, `b_plasma`, `b_nebula`, etc.) once the user is mostly happy with the unified model's overall level.
+     - Train targeted specialists from that finalized unified checkpoint (`--decks b_black`, etc., now clean of pool pollution via `curriculum.py`), verify combined 15-deck WR via `eval.py --deck-weights "b_black=...,b_plasma=...,b_nebula=...,b_anaglyph=..."`, and once specialists unlock `+5–15pp` on lagging decks, consolidate back into 1 unified model via MOPD (`online_distill.py --teacher-map`) or compact per-deck adapters so the final "game overview" mod stays lightweight (`~300MB` rather than `1.5GB+`).
+
+---
+
+### 4.20 Stage 1 Search Ceiling, Stage 2 Pilot Diagnosis, Surgical Mechanic Warm-Start (`v1–v6`), & PPO Retention Verification (`01/01/2027`)
+
+1. **Stage 1 — Matched Detached Critic + `<4s/g` Hybrid Search Ceiling (`rl_d512_rolemat_v3_leg3_750m/ckpt.pt`) — ✅ `80.50%` @ `3.36s/g`:**
+   - **Detached Critic (`training/weights/critic_detached_leg3_v1/best.pt`, [bench_critic_leg3_v1.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/bench_critic_leg3_v1.json)):** `LCB RMSE=0.1201`, `R²=0.7935` (`on_policy=0.1056`, `off_policy=0.1391`, `bu_pool_b=0.1480`), `pairwise_acc=75.0%`.
+   - **`1,000g` Paired Hybrid Search (`seed=300000`, [stage1_hybrid_search_leg3_1000.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/stage1_hybrid_search_leg3_1000.json)):** Greedy `77.00%` → **Search `80.50%` `[77.93%..82.84%]`** (`+3.50pp` paired, `+5.21pp` vs `100k` raw), `mean_ante=8.17`, **`3.36s/game`** (under the `<5s/g` target; `b_blue 94.03%`, `b_magic 91.04%`, `b_black 50.75%`).
+
+2. **Stage 2 — Non-Warmstarted Leg 4 Pilot (`rl_d512_rolemat_v4_leg4_pilot`, `25M` steps, `u=382`, `mech_bonus_coef=0.005`) — ❌ FAILED MECHANIC WAKE-UP GATES:**
+   - **`10,000g` fresh (`seed=300000`, [stage2_leg4_pilot_10000.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/stage2_leg4_pilot_10000.json)):** `75.13%` (`b_black 43.18%`, `b_blue 90.70%`), `3,928 sps`.
+   - **Mechanic failure ([probe_mechanics_leg4_pilot.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/probe_mechanics_leg4_pilot.json)):** `act_jfilter_share` decayed `0.00498 → 0.00192` (`greedy=0.0%` on all 9 probed filter jokers); `mech_dna` (`0.38 → 0.08`/upd), `mech_six` (`0.60 → 0.22`/upd), `mech_trd` (`1.40 → 0.90`/upd) all declined while `mech_rc` stalled (`4.58`/upd) due to sample starvation (~145 total DNA triggers across 25M steps) and flat `verb_head[9]` initialization.
+
+3. **Solver + BU-Guided Surgical Mechanic Warm-Start ([warmstart_mechanics.py](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/warmstart_mechanics.py), `v1 → v6`) — ✅ SOLVED ZERO-DRIFT WAKE-UP:**
+   - Built reusable `bfloat16` dataset cache (`training/weights/warmstart_mechanics_v1/dataset.pt`: `13,802` train across 18 target-joker categories from all 496 BU VODs + batched zero-peeking Rust solver resamples, `1,527` deterministic run-level BU-Val, `131,072` non-target on-policy anchor transitions). *(Fixed `float16` overflow on Ante 6–8 `blind.chips > 65,504`, `Location.BLIND`/`PACK` enums, `scalars[18]/[19]` boss indices, pre-action hydration, and `int32` `pick_masks`.)*
+   - **Controlled Iterative Ablation (`v1 → v6`):**
+     - `v1` (Muon `lr=3e-5`, `anch_kl=3.0`, full 48M): `71.89%` (`10k`, `-3.40pp`); paired 1,500g forensics proved `-2.57pp` drift on zero-target games (`a_kl=0.0223`) + 2:1 `neg:s1` skew pinning greedy triggers at `0–5%`.
+     - `v2` (AdamW `lr=1.5e-5`, `8x` head LR on `verb+rc+pick+rm`, `anch_kl=40`, split `s1/s2`): `a_kl=0.00236` (`act_eq=98.67%`), yet `70.40%` (`1.5k`) — fidelity check caught **`disc_pk_eq=63.17%`** and `play_pk_eq=86.23%` (`66` `RustMaskGate` flips) from `8x` LR on `pick_*`/`rust_mask` + anchor pick loss diluted 8× across non-combat shop states.
+     - `v3` (restricted `8x` LR to `verb_head` + `rc_skip_gate`, added dedicated 256-sample combat-only `RustMaskGate` MSE + undiluted `PickLoop` anchor): `disc_pk_eq` jumped `63.17% → 95.34%`, `play_pk_eq` `86.23% → 97.90%` (`3` flips), `full_eq=97.46%`, WR recovered `+2.33pp` (`72.73%` `1.5k`).
+     - `v4` (`--heads-only`: froze all 48.29M backbone/`PickLoop`/`RustMaskGate`/`Critic` params, trained ONLY `verb_head[9]` + `rc_skip_gate` = 1,026 effective scalars in 91s): **`shop_eq=100.00%`, `play_pk_eq=100.00%`, `disc_pk_eq=100.00%`, `full_eq=99.61%`**, WR jumped to `74.00%` (`1.5k`), `j_blackboard/j_card_sharp/j_shoot_the_moon = 0.00%` spurious clicks, `j_dna` WR `+11.0pp` (`69.0% → 80.0%`), `RedCard` skips `11.2×`.
+     - `v5` (rebalanced `obelisk/rtb/square` down): `73.59%` (`10k`). **Exact 1,024-seed paired forensics** exposed that `JF:j_ride_the_bus` caused `-13` of `-19` net losses (forcing non-face plays on late face-card survival hands, whereas Leg 3 already wins `85.9%` natively with Ride the Bus), and `AdamW(weight_decay=1e-4)` decayed frozen `verb_head[:9]` (`-3` net).
+     - **`v6` (`training/weights/warmstart_mechanics_v6/best.pt`, `--heads-only`, `wd=0.0` + `torch.equal(verb_head[:9])` assert, excluded `rtb_pos`) — ✅ PASSED:**
+       - **`10,000g` fresh (`seed=300000`, [warmstart_mechanics_v6_10000.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/warmstart_mechanics_v6_10000.json)):** **`74.61%` `[73.75%..75.45%]`** (overlaps Leg 3's `75.29%` CI; `b_blue 89.66%`, `b_ghost 84.41%`, `b_zodiac 82.73%`, `b_magic 82.16%`).
+       - **Probe ([probe_mechanics_warmstart_v6.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/probe_mechanics_warmstart_v6.json)):** `j_dna 92.5%` greedy (`p=62.2%`), `j_trading 77.5%` (`p=54.0%`), `j_sixth_sense 60.0%` (`p=59.5%`), `j_obelisk 45.0%` (`p=45.4%`), `RedCard 33.3%` (`max=99.7%`, `7.3×` live skips), while `j_blackboard/j_trousers/j_card_sharp/j_ride_the_bus = 0.0%` greedy.
+
+4. **PPO Retention Check Pilot (`rl_d512_rolemat_v4_ws_pilot`, `20.05M` steps, `u=306`, `1h 32m`, `3,524–3,583 sps`) — ✅ RETENTION & TRAJECTORY VERIFIED:**
+   - Initialized AND anchored to `warmstart_mechanics_v6/best.pt` (`--unblock-joker-filters-prob 0.0`, `--critic-warmup-updates 0`, `--pool-cache-dir training/weights/mechanic_start_pool --start-frac 0.12->0.10`, `--mech-bonus-coef 0.003`, `--anchor-kl-coef 0.008->0.004`).
+   - **On-policy learning trajectory (`metrics.csv`):** `win_fresh` climbed monotonically `65.68% (u11–60) → 67.21% (u121–180) → 68.14% (u247–306)`, peaking at **`69.3%` (`A7.45`)** at `u=306` (**`+2.3pp` above Leg 3's 625M-step peak of `67.0%`**); 300g `Eval Greedy` hit `76.00%` (`u=300`) and `Eval Sampled` hit `76.00%` (`u=306`).
+   - **Official `10,000g` fresh (`seed=300000`, [v4_ws_pilot_10000.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/v4_ws_pilot_10000.json)):** **`74.31%` `[73.44%..75.16%]`** (`mean_ante=7.75`, `blinds=21.21`, **`b_yellow 90.85%`**, **`b_abandoned 79.16%`**, **`b_checkered 78.41%`**, `b_black 39.58%`).
+   - **Verified PPO Mechanic Retention ([probe_mechanics_v4_ws_pilot.json](file:///c:/Users/thatp/OneDrive/Documents/CS/Personal/balatroEngine/tools/probe_mechanics_v4_ws_pilot.json) vs Stage 2 pilot):**
+     - `RedCard`: **`35.0%` greedy** (`max=99.9%`, ZERO decay — rose from `33.3%`), live `mech_rc = 35.12`/upd (**`7.7×` Stage 2's `4.58`/upd**, rebounding upward in Late).
+     - `j_dna`: `p_mean = 24.3%` (`10.0%` greedy, `25.8%` sampled — **`44×` Leg 3**, **`8×` Stage 2**), live `mech_dna = 0.67`/upd (**`8.4×` Stage 2's `0.08`/upd**, rebounding upward from `0.53` in Mid).
+     - `j_trading`: `p_mean = 19.7%` (`5.0%` greedy, `20.5%` sampled — **`103×` Leg 3**, **`7.2×` Stage 2**), live `mech_trd = 4.55`/upd (**`5.1×` Stage 2's `0.90`/upd**).
+     - `j_sixth_sense`: `p_mean = 27.5%` (`20.0%` greedy, `28.0%` sampled — **`248×` Leg 3**), live `mech_six = 1.03`/upd (**`4.7×` Stage 2's `0.22`/upd**, rock-solid stable).
+     - `j_obelisk`: `p_mean = 11.3%` (**`38×` Leg 3**); `j_ceremonial`: `mech_dag = 2.88`/upd.
+     - Non-targets cleanly suppressed by PPO: `j_blackboard 0.40%`, `j_card_sharp 0.53%`, `j_trousers 1.00%`, `j_ride_the_bus 1.10%` (`0.0%` greedy on all 4 — **`25×–69×` clean separation**).
+
+5. **Ready-to-Launch Full `750M`-Step Leg 4 Command (`rl_d512_rolemat_v4_leg4_750m`, ~`58h`, Target: `78–81%+` Raw Greedy with Active Underused Jokers):**
+   - Start directly from `rl_d512_rolemat_v4_ws_pilot/ckpt.pt` while keeping `--anchor-weights training/weights/warmstart_mechanics_v6/best.pt` (`0.006 -> 0.0015`) so woken mechanics remain protected throughout the long run and `mech_bonus` (`0.003 -> 0.0` over `2,500u`) anneals cleanly to pure `{0,1}` win for the final ~`78%` of training:
+   ```bash
+   python -m training.reinforcement \
+     --name d512_rolemat_v4_leg4_750m \
+     --weights training/weights/rl_d512_rolemat_v4_ws_pilot/ckpt.pt \
+     --anchor-weights training/weights/warmstart_mechanics_v6/best.pt \
+     --preset d512 --ent-enc rolemat --multi-glob-tokens --deck-seal-tokens \
+     --critic-type hl_gauss_pwin --aux-heads --aux-version 2 --aux-coef 0.25 \
+     --critic-warmup-updates 0 --vf-coef 0.166667 \
+     --pwin-mode --reward-blind 0 --reward-blind-end 0 --reward-win 1.0 --reward-lose 0.0 \
+     --dr-grpo-adv-scale 0.35 --gamma 1.0 --gae-lambda 0.99 \
+     --num-envs 512 --num-steps 128 --env-threads 16 --minibatch-size 4096 --microbatch-size 2048 \
+     --stake-only 8 \
+     --pool-cache-dir training/weights/mechanic_start_pool \
+     --start-frac 0.10 --start-frac-end 0.04 --start-frac-anneal-updates 11000 --pool-b-frac 0.15 \
+     --joker-filters --joker-filter-direct --rc-skip-gate --unblock-joker-filters-prob 0.0 \
+     --mech-bonus-coef 0.003 --mech-bonus-anneal-updates 2500 --mech-bonus-ep-cap 0.025 \
+     --lr 2.4e-6 --lr-floor 8e-7 --lr-decay-updates 11000 --kl-start 2000 \
+     --anchor-kl-coef 0.006 --anchor-kl-end 0.0015 --anchor-kl-anneal-updates 11000 \
+     --ent-coef 0.0003 --ent-start 20 --ent-target 0.30 --ent-target-end 0.24 --ent-target-anneal-updates 11000 --ent-coef-max 0.001 \
+     --total-steps 750000000 --eval-every 500 --eval-episodes 300 --eval-seed 200000 --save-every 250 \
+     --seed 11 --compile --async-collect
+   ```

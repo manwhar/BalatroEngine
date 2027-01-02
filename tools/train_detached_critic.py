@@ -212,6 +212,7 @@ def _sample_bu_pool_states(
 
 def _collect_mc_and_pairs(
     net: Any,
+    critic_proto: DetachedEnsembleCritic,
     dev: torch.device,
     *,
     n_games: int,
@@ -223,8 +224,14 @@ def _collect_mc_and_pairs(
     amp: bool = True,
     greedy: bool = True,
     combat_solver: bool = False,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Collects on/off-policy full-game MC trajectories + counterfactual sibling CRN pairs."""
+    mc_cache_path: Path | None = None,
+    cache_meta: dict[str, Any] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Collects MC `(ro, ctx)` trajectories in fp16 + counterfactual sibling CRN pairs.
+
+    Extracts `(ro, ctx)` directly into fp16 per step instead of buffering raw 9.5k-float
+    observations in RAM (~27x smaller: ~0.75 GB vs ~41 GB peak on 2,400 games).
+    """
     rng = np.random.default_rng(seed + 4242)
     cap = min(max(32, batch_games), max(32, n_games))
     decks_cycle = list(DECKS) + ["b_black", "b_nebula", "b_anaglyph", "b_plasma"]
@@ -233,13 +240,16 @@ def _collect_mc_and_pairs(
     model = net.model
     model.eval()
 
-    obs_rows: list[np.ndarray] = []
+    ro_chunks: list[np.ndarray] = []
+    ctx_chunks: list[np.ndarray] = []
     y_rows: list[float] = []
     sf_rows: list[int] = []
     wt_rows: list[float] = []
+    n_mc_rows = 0
     cf_pairs: list[tuple[BalatroEnv, np.ndarray, BalatroEnv, np.ndarray, int]] = []
 
-    ep_obs: list[list[np.ndarray]] = [[] for _ in range(cap)]
+    ep_ro: list[list[np.ndarray]] = [[] for _ in range(cap)]
+    ep_ctx: list[list[np.ndarray]] = [[] for _ in range(cap)]
     ep_wt: list[list[float]] = [[] for _ in range(cap)]
     ep_gid: list[int] = list(range(cap))
     ep_steps = np.zeros(cap, dtype=np.int32)
@@ -264,16 +274,18 @@ def _collect_mc_and_pairs(
                 antes = np.rint(obs_raw[:, sc_off + 10]).astype(np.int32)
                 is_macro = np.isin(st_ids, (0, 3, 4, 5, 6, 7, 8))  # BlindSelect, Shop, Pack
 
-                # Record macro states (100%) and subsampled combat (15%)
+                # Select macro states (100%) and subsampled combat (15%) for fp16 feature extraction
+                rec_slots: list[int] = []
+                rec_wt: list[float] = []
                 for s_i in range(cap):
                     if ep_gid[s_i] >= n_games:
                         continue
                     if is_macro[s_i]:
-                        ep_obs[s_i].append(full_obs[s_i].astype(np.float32).copy())
-                        ep_wt[s_i].append(1.0)
+                        rec_slots.append(s_i)
+                        rec_wt.append(1.0)
                     elif float(rng.random()) < 0.15:
-                        ep_obs[s_i].append(full_obs[s_i].astype(np.float32).copy())
-                        ep_wt[s_i].append(0.5)
+                        rec_slots.append(s_i)
+                        rec_wt.append(0.5)
 
                 # Harvest counterfactual sibling pairs on Ante 1-6 Shop/BlindSelect
                 if len(cf_pairs) < n_pairs:
@@ -322,10 +334,22 @@ def _collect_mc_and_pairs(
                 hctx_np = vec._hctx
                 hctx_t = torch.from_numpy(hctx_np).to(dev, non_blocking=True)
                 with torch.inference_mode():
+                    if rec_slots:
+                        r_idx = torch.tensor(rec_slots, dtype=torch.long, device=dev)
+                        x_rec = x_t.index_select(0, r_idx)
+                        with torch.autocast("cuda", torch.bfloat16, enabled=amp):
+                            ro_rec = model(x_rec, extra=True)[3][:, 0].float()
+                        ctx_rec = critic_proto.extract_ctx(x_rec).float()
+                        ro_rec_np = ro_rec.half().cpu().numpy()
+                        ctx_rec_np = ctx_rec.half().cpu().numpy()
+                        for k, s_i in enumerate(rec_slots):
+                            ep_ro[s_i].append(ro_rec_np[k])
+                            ep_ctx[s_i].append(ctx_rec_np[k])
+                            ep_wt[s_i].append(rec_wt[k])
                     a_t, _, _, pk_t, _, _ = model.act(
                         x_t, m_t, sp_t, hctx_t, hctx_np,
                         amp=amp, pick_fn=net.pick_roll, greedy=greedy,
-                        action_temp=(1.0 if not greedy else 1.0),
+                        action_temp=1.0,
                     )
                 a_np = a_t.cpu().numpy().astype(np.int32)
                 pk_np = pk_t.cpu().numpy().astype(np.int32)
@@ -342,18 +366,22 @@ def _collect_mc_and_pairs(
                 for s_i in np.flatnonzero(done):
                     si = int(s_i)
                     gid = ep_gid[si]
-                    if gid < n_games and ep_obs[si]:
+                    if gid < n_games and ep_ro[si]:
                         y_val = 1.0 if bool(ep_won[si]) else 0.0
                         if y_val > 0.5:
                             wins += 1
-                        obs_rows.extend(ep_obs[si])
-                        y_rows.extend([y_val] * len(ep_obs[si]))
-                        sf_rows.extend([int(seed + gid)] * len(ep_obs[si]))
+                        k_len = len(ep_ro[si])
+                        ro_chunks.append(np.stack(ep_ro[si], axis=0))
+                        ctx_chunks.append(np.stack(ep_ctx[si], axis=0))
+                        y_rows.extend([y_val] * k_len)
+                        sf_rows.extend([int(seed + gid)] * k_len)
                         wt_rows.extend(ep_wt[si])
+                        n_mc_rows += k_len
                         done_games += 1
                         pbar.update(1)
-                        pbar.set_postfix_str(f"wr={wins / max(1, done_games):.1%} st={len(obs_rows)} pr={len(cf_pairs)}", refresh=False)
-                    ep_obs[si].clear()
+                        pbar.set_postfix_str(f"wr={wins / max(1, done_games):.1%} st={n_mc_rows} pr={len(cf_pairs)}", refresh=False)
+                    ep_ro[si].clear()
+                    ep_ctx[si].clear()
                     ep_wt[si].clear()
                     ep_steps[si] = 0
                     ep_won[si] = False
@@ -374,6 +402,33 @@ def _collect_mc_and_pairs(
             pbar.close()
     finally:
         vec.close()
+
+    if ro_chunks:
+        mc_ro = np.concatenate(ro_chunks, axis=0)
+        mc_ctx = np.concatenate(ctx_chunks, axis=0)
+        ro_chunks.clear()
+        ctx_chunks.clear()
+    else:
+        mc_ro = np.empty((0, critic_proto.d_ro), dtype=np.float16)
+        mc_ctx = np.empty((0, critic_proto.d_ctx), dtype=np.float16)
+    mc_y = np.asarray(y_rows, dtype=np.float32)
+    mc_sf = np.asarray(sf_rows, dtype=np.int64)
+    mc_wt = np.asarray(wt_rows, dtype=np.float32)
+
+    if mc_cache_path is not None:
+        mc_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = dict(cache_meta or {})
+        payload.update(
+            {
+                "mc_ro": torch.from_numpy(mc_ro),
+                "mc_ctx": torch.from_numpy(mc_ctx),
+                "mc_y": torch.from_numpy(mc_y),
+                "mc_sf": torch.from_numpy(mc_sf),
+                "mc_wt": torch.from_numpy(mc_wt),
+            }
+        )
+        torch.save(payload, mc_cache_path)
+        print(f"[DetachedCritic] Checkpointed MC features ({len(mc_y)} rows) -> {mc_cache_path}", flush=True)
 
     # Roll out counterfactual pairs with shared CRN worlds
     p_envs: list[BalatroEnv] = []
@@ -404,22 +459,17 @@ def _collect_mc_and_pairs(
         for e1, _, e2, _, _ in cf_pairs:
             e1.close()
             e2.close()
+        p_ro1, p_ctx1 = _extract_ro_ctx_batched(net.model, critic_proto, p_o1, dev, amp=amp)
+        p_ro2, p_ctx2 = _extract_ro_ctx_batched(net.model, critic_proto, p_o2, dev, amp=amp)
     else:
-        p_o1 = np.empty((0, 0), dtype=np.float32)
-        p_o2 = np.empty((0, 0), dtype=np.float32)
+        p_ro1 = np.empty((0, critic_proto.d_ro), dtype=np.float16)
+        p_ctx1 = np.empty((0, critic_proto.d_ctx), dtype=np.float16)
+        p_ro2 = np.empty((0, critic_proto.d_ro), dtype=np.float16)
+        p_ctx2 = np.empty((0, critic_proto.d_ctx), dtype=np.float16)
         p_q = np.empty((0, 2), dtype=np.float32)
         p_sf = np.empty(0, dtype=np.int64)
 
-    return (
-        np.stack(obs_rows, axis=0),
-        np.asarray(y_rows, dtype=np.float32),
-        np.asarray(sf_rows, dtype=np.int64),
-        np.asarray(wt_rows, dtype=np.float32),
-        p_o1,
-        p_o2,
-        p_q,
-        p_sf,
-    )
+    return mc_ro, mc_ctx, mc_y, mc_sf, mc_wt, p_ro1, p_ctx1, p_ro2, p_ctx2, p_q, p_sf
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -487,37 +537,72 @@ def main(argv: list[str] | None = None) -> None:
         rng = np.random.default_rng(args.seed)
         print(f"[DetachedCritic] Collecting BU Reanalyze ({args.n_bu} x K={args.bu_worlds}) + MC ({args.n_games}g) + Pairs ({args.n_pairs} x K={args.pair_worlds})...", flush=True)
         use_jf = bool(getattr(net.model, "joker_filters", False))
-        bu_envs, bu_obs, bu_sf = _sample_bu_pool_states(Path(args.pool_jsonl), args.n_bu, rng, joker_filters=use_jf)
-        bu_roll_envs: list[BalatroEnv] = []
-        bu_roll_seeds: list[int] = []
-        for ev in bu_envs:
-            for w in range(args.bu_worlds):
-                bu_roll_envs.append(ev)
-                bu_roll_seeds.append(int(rng.integers(1, 2**31 - 1)))
-        if bu_roll_envs:
-            bu_out = _batched_rollout_outcomes(
-                bu_roll_envs,
-                bu_roll_seeds,
-                net,
-                dev,
-                batch_size=min(1024, len(bu_roll_envs)),
-                threads=args.threads,
-                amp=amp,
-                greedy=not args.no_greedy,
-                combat_solver=bool(args.combat_solver),
-                desc="BU Reanalyze",
-            ).reshape(len(bu_envs), args.bu_worlds)
-            bu_y = bu_out.mean(axis=1).astype(np.float32)
-            for ev in bu_envs:
-                ev.close()
-            bu_ro, bu_ctx = _extract_ro_ctx_batched(net.model, critic, bu_obs, dev, amp=amp)
-        else:
-            bu_ro = np.empty((0, critic.d_ro), dtype=np.float16)
-            bu_ctx = np.empty((0, critic.d_ctx), dtype=np.float16)
-            bu_y = np.empty(0, dtype=np.float32)
+        cache_meta = {"weights": str(args.weights), "greedy": req_greedy, "combat_solver": req_solver}
+        bu_cache_p = cache_p.with_suffix(".bu.pt") if cache_p is not None else None
+        mc_cache_p = cache_p.with_suffix(".mc.pt") if cache_p is not None else None
 
-        mc_obs, mc_y, mc_sf, mc_wt, p_o1, p_o2, p_q, p_sf = _collect_mc_and_pairs(
+        bu_loaded = False
+        if bu_cache_p is not None and bu_cache_p.exists():
+            bu_ck = torch.load(bu_cache_p, map_location="cpu", weights_only=False)
+            if (
+                str(bu_ck.get("weights", "")) == str(args.weights)
+                and bool(bu_ck.get("greedy", req_greedy)) == req_greedy
+                and bool(bu_ck.get("combat_solver", req_solver)) == req_solver
+            ):
+                bu_ro = bu_ck["bu_ro"].numpy()
+                bu_ctx = bu_ck["bu_ctx"].numpy()
+                bu_y = bu_ck["bu_y"].numpy()
+                bu_sf = bu_ck["bu_sf"].numpy()
+                bu_loaded = True
+                print(f"[DetachedCritic] Resumed cached BU features ({len(bu_y)} rows) from {bu_cache_p}", flush=True)
+
+        if not bu_loaded:
+            bu_envs, bu_obs, bu_sf = _sample_bu_pool_states(Path(args.pool_jsonl), args.n_bu, rng, joker_filters=use_jf)
+            bu_roll_envs: list[BalatroEnv] = []
+            bu_roll_seeds: list[int] = []
+            for ev in bu_envs:
+                for w in range(args.bu_worlds):
+                    bu_roll_envs.append(ev)
+                    bu_roll_seeds.append(int(rng.integers(1, 2**31 - 1)))
+            if bu_roll_envs:
+                bu_out = _batched_rollout_outcomes(
+                    bu_roll_envs,
+                    bu_roll_seeds,
+                    net,
+                    dev,
+                    batch_size=min(1024, len(bu_roll_envs)),
+                    threads=args.threads,
+                    amp=amp,
+                    greedy=not args.no_greedy,
+                    combat_solver=bool(args.combat_solver),
+                    desc="BU Reanalyze",
+                ).reshape(len(bu_envs), args.bu_worlds)
+                bu_y = bu_out.mean(axis=1).astype(np.float32)
+                for ev in bu_envs:
+                    ev.close()
+                bu_ro, bu_ctx = _extract_ro_ctx_batched(net.model, critic, bu_obs, dev, amp=amp)
+                del bu_obs
+            else:
+                bu_ro = np.empty((0, critic.d_ro), dtype=np.float16)
+                bu_ctx = np.empty((0, critic.d_ctx), dtype=np.float16)
+                bu_y = np.empty(0, dtype=np.float32)
+            if bu_cache_p is not None:
+                bu_cache_p.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(
+                    {
+                        **cache_meta,
+                        "bu_ro": torch.from_numpy(bu_ro),
+                        "bu_ctx": torch.from_numpy(bu_ctx),
+                        "bu_y": torch.from_numpy(bu_y),
+                        "bu_sf": torch.from_numpy(bu_sf),
+                    },
+                    bu_cache_p,
+                )
+                print(f"[DetachedCritic] Checkpointed BU features ({len(bu_y)} rows) -> {bu_cache_p}", flush=True)
+
+        mc_ro, mc_ctx, mc_y, mc_sf, mc_wt, p_ro1, p_ctx1, p_ro2, p_ctx2, p_q, p_sf = _collect_mc_and_pairs(
             net,
+            critic,
             dev,
             n_games=args.n_games,
             n_pairs=args.n_pairs,
@@ -527,21 +612,12 @@ def main(argv: list[str] | None = None) -> None:
             amp=amp,
             greedy=not args.no_greedy,
             combat_solver=bool(args.combat_solver),
+            mc_cache_path=mc_cache_p,
+            cache_meta=cache_meta,
         )
-        mc_ro, mc_ctx = _extract_ro_ctx_batched(net.model, critic, mc_obs, dev, amp=amp)
-        if len(p_q) > 0:
-            p_ro1, p_ctx1 = _extract_ro_ctx_batched(net.model, critic, p_o1, dev, amp=amp)
-            p_ro2, p_ctx2 = _extract_ro_ctx_batched(net.model, critic, p_o2, dev, amp=amp)
-        else:
-            p_ro1 = np.empty((0, critic.d_ro), dtype=np.float16)
-            p_ctx1 = np.empty((0, critic.d_ctx), dtype=np.float16)
-            p_ro2 = np.empty((0, critic.d_ro), dtype=np.float16)
-            p_ctx2 = np.empty((0, critic.d_ctx), dtype=np.float16)
 
         cache = {
-            "weights": str(args.weights),
-            "greedy": req_greedy,
-            "combat_solver": req_solver,
+            **cache_meta,
             "bu_ro": torch.from_numpy(bu_ro),
             "bu_ctx": torch.from_numpy(bu_ctx),
             "bu_y": torch.from_numpy(bu_y),
@@ -561,6 +637,9 @@ def main(argv: list[str] | None = None) -> None:
         if cache_p is not None:
             cache_p.parent.mkdir(parents=True, exist_ok=True)
             torch.save(cache, cache_p)
+            for tmp_p in (bu_cache_p, mc_cache_p):
+                if tmp_p is not None and tmp_p.exists():
+                    tmp_p.unlink()
             print(f"[DetachedCritic] Saved cache to {cache_p} ({time.perf_counter() - t0:.1f}s)", flush=True)
 
     # Assemble combined training tensors (keep on GPU since fp16 features are tiny: ~300-700 MB!)
